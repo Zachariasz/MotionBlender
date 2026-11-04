@@ -66,8 +66,11 @@ TOOLBAR_BUTTON_SPECS = (
     ("release_all_pins", "HIKCharacterToolReleaseAll.svg", "Temporarily bypass all pinning"),
     ("pinning_presets", "HIKCharacterToolPinningPreset.svg", "Pinning preset menu"),
     ("stance_pose", "HIKCharacterToolStancePose.svg", "Stance Pose"),
+    ("walk_in_place", "HIKCharacterToolWalkInPlace.svg", "Toggle Walk In Place / Root Motion (lossless)"),
 )
 CUSTOM_PINNING_PRESET_SUFFIX = ".custom_full_body_picker.json"
+WALK_IN_PLACE_PROPERTY_NAME = "MTM Walk In Place State"
+WALK_IN_PLACE_STATE_VERSION = 1
 
 IK_SIZE = 13.0
 IK_SMALL_SIZE = 9.0
@@ -114,6 +117,7 @@ _TOOL = None
 _PICKER_DATA = None
 _LAST_UI_KEYING_MODE = None
 _FK_MODEL_CACHE = {"control_set": None, "models": {}, "updated_at": 0.0}
+_WALK_IN_PLACE_MEMORY_STATE = {}
 _NATIVE_WIDGET = None
 _UNSET = object()
 
@@ -2428,6 +2432,823 @@ def plot_current_character(plot_where, plot_to_skeleton=False, settings=None):
     return bool(character.PlotAnimation(plot_where, options))
 
 
+def toolbar_icon_for_filename(resource_dir, icon_filename):
+    candidates = []
+    if resource_dir:
+        candidates.append(os.path.join(resource_dir, icon_filename))
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    candidates.append(os.path.join(script_dir, "custom", "icons", icon_filename))
+    for candidate in candidates:
+        if os.path.isfile(candidate):
+            icon = QtGui.QIcon(candidate)
+            if not icon.isNull():
+                return icon
+    return QtGui.QIcon()
+
+
+def current_take_or_default(take=None):
+    if take is not None:
+        return take
+    try:
+        return FBSystem().CurrentTake
+    except Exception:
+        return None
+
+
+def walk_in_place_state_property(take, create=False):
+    if take is None:
+        return None
+    try:
+        prop_list = take.PropertyList
+        prop = prop_list.Find(WALK_IN_PLACE_PROPERTY_NAME)
+    except Exception:
+        prop = None
+    if prop is not None or not create:
+        return prop
+    try:
+        prop = take.PropertyCreate(
+            WALK_IN_PLACE_PROPERTY_NAME,
+            FBPropertyType.kFBPT_charptr,
+            "String",
+            False,
+            True,
+            None,
+        )
+    except Exception:
+        prop = None
+    return prop
+
+
+def read_walk_in_place_take_state(take):
+    if take is None:
+        return {"version": WALK_IN_PLACE_STATE_VERSION, "characters": {}}
+    prop = walk_in_place_state_property(take, create=False)
+    raw_text = ""
+    if prop is not None:
+        try:
+            raw_text = str(prop.Data or "")
+        except Exception:
+            raw_text = ""
+    if not raw_text:
+        take_key = component_name(take) or str(id(take))
+        cached = _WALK_IN_PLACE_MEMORY_STATE.get(take_key)
+        if isinstance(cached, dict):
+            return cached
+        return {"version": WALK_IN_PLACE_STATE_VERSION, "characters": {}}
+    try:
+        parsed = json.loads(raw_text)
+    except Exception:
+        parsed = None
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("characters"), dict):
+        return {"version": WALK_IN_PLACE_STATE_VERSION, "characters": {}}
+    return parsed
+
+
+def write_walk_in_place_take_state(take, state):
+    if take is None or not isinstance(state, dict):
+        return False
+    take_key = component_name(take) or str(id(take))
+    _WALK_IN_PLACE_MEMORY_STATE[take_key] = state
+    prop = walk_in_place_state_property(take, create=True)
+    if prop is None:
+        return True
+    try:
+        prop.Data = json.dumps(state, separators=(",", ":"), sort_keys=True)
+        return True
+    except Exception:
+        return True
+
+
+def is_walk_in_place_active(character=None, take=None):
+    character = get_current_character() if character is None else character
+    take = current_take_or_default(take)
+    if character is None or take is None:
+        return False
+    char_key = component_name(character)
+    if not char_key:
+        return False
+    state = read_walk_in_place_take_state(take)
+    char_state = state.get("characters", {}).get(char_key)
+    return bool(isinstance(char_state, dict) and char_state.get("active"))
+
+
+def translation_sub_nodes(model):
+    prop = find_property(model, "Lcl Translation")
+    if prop is None:
+        return None
+    try:
+        anim_node = prop.GetAnimationNode()
+    except Exception:
+        anim_node = None
+    if anim_node is None:
+        return None
+    try:
+        nodes = list(anim_node.Nodes)
+    except Exception:
+        nodes = []
+    if len(nodes) < 3:
+        return None
+    return nodes[0], nodes[1], nodes[2]
+
+
+def serialize_fcurve_keys(fcurve):
+    if fcurve is None:
+        return []
+    try:
+        keys = list(fcurve.Keys)
+    except Exception:
+        return []
+    serialized = []
+    for key in keys:
+        try:
+            entry = {
+                "t": int(key.Time.Get()),
+                "v": float(key.Value),
+            }
+        except Exception:
+            continue
+        for short_name, attr_name, cast_type in (
+            ("interp", "Interpolation", int),
+            ("tm", "TangentMode", int),
+            ("tcm", "TangentClampMode", int),
+            ("tconst", "TangentConstantMode", int),
+            ("ld", "LeftDerivative", float),
+            ("rd", "RightDerivative", float),
+            ("lbt", "LeftBezierTangent", float),
+            ("rbt", "RightBezierTangent", float),
+            ("ltw", "LeftTangentWeight", float),
+            ("rtw", "RightTangentWeight", float),
+        ):
+            try:
+                entry[short_name] = cast_type(getattr(key, attr_name))
+            except Exception:
+                pass
+        serialized.append(entry)
+    return serialized
+
+
+def apply_serialized_key_attributes(key, entry):
+    for short_name, attr_name in (
+        ("interp", "Interpolation"),
+        ("tm", "TangentMode"),
+        ("tcm", "TangentClampMode"),
+        ("tconst", "TangentConstantMode"),
+        ("ld", "LeftDerivative"),
+        ("rd", "RightDerivative"),
+        ("lbt", "LeftBezierTangent"),
+        ("rbt", "RightBezierTangent"),
+        ("ltw", "LeftTangentWeight"),
+        ("rtw", "RightTangentWeight"),
+    ):
+        if short_name not in entry:
+            continue
+        try:
+            setattr(key, attr_name, entry[short_name])
+        except Exception:
+            pass
+
+
+def restore_serialized_fcurve_keys(fcurve, serialized_keys):
+    if fcurve is None or serialized_keys is None:
+        return False
+    try:
+        fcurve.EditBegin()
+    except Exception:
+        pass
+    try:
+        try:
+            current_keys = list(fcurve.Keys)
+            current_times = [int(k.Time.Get()) for k in current_keys]
+        except Exception:
+            current_keys = []
+            current_times = []
+        target_times = [int(entry["t"]) for entry in serialized_keys]
+        if len(current_keys) != len(serialized_keys) or current_times != target_times:
+            delete_all_fcurve_keys(fcurve)
+            for entry in serialized_keys:
+                try:
+                    fcurve.KeyAdd(FBTime(int(entry["t"])), float(entry["v"]))
+                except Exception:
+                    pass
+            try:
+                current_keys = list(fcurve.Keys)
+            except Exception:
+                current_keys = []
+        for index, entry in enumerate(serialized_keys):
+            if index >= len(current_keys):
+                break
+            key = current_keys[index]
+            try:
+                key.Value = float(entry["v"])
+            except Exception:
+                try:
+                    fcurve.KeySetValue(index, float(entry["v"]))
+                except Exception:
+                    pass
+        for index, entry in enumerate(serialized_keys):
+            if index >= len(current_keys):
+                break
+            apply_serialized_key_attributes(current_keys[index], entry)
+    finally:
+        try:
+            fcurve.EditEnd()
+        except Exception:
+            pass
+    return True
+
+
+def fcurve_matches_wip_snapshot(fcurve, wip_pairs):
+    if fcurve is None or not isinstance(wip_pairs, list):
+        return False
+    try:
+        keys = list(fcurve.Keys)
+    except Exception:
+        return False
+    if len(keys) != len(wip_pairs):
+        return False
+    for key, pair in zip(keys, wip_pairs):
+        if not isinstance(pair, (list, tuple)) or len(pair) < 2:
+            return False
+        try:
+            if int(key.Time.Get()) != int(pair[0]):
+                return False
+            if abs(float(key.Value) - float(pair[1])) > 0.001:
+                return False
+        except Exception:
+            return False
+    return True
+
+
+def evaluate_fcurve_at_ticks(fcurve, ticks, fallback=0.0):
+    if fcurve is None:
+        return float(fallback)
+    try:
+        if len(fcurve.Keys) == 0:
+            return float(fallback)
+    except Exception:
+        return float(fallback)
+    try:
+        return float(fcurve.Evaluate(FBTime(int(ticks))))
+    except Exception:
+        pass
+    try:
+        keys = list(fcurve.Keys)
+        if not keys:
+            return float(fallback)
+        target = int(ticks)
+        if target <= int(keys[0].Time.Get()):
+            return float(keys[0].Value)
+        if target >= int(keys[-1].Time.Get()):
+            return float(keys[-1].Value)
+        for index in range(len(keys) - 1):
+            t0 = int(keys[index].Time.Get())
+            t1 = int(keys[index + 1].Time.Get())
+            if t0 <= target <= t1:
+                v0 = float(keys[index].Value)
+                v1 = float(keys[index + 1].Value)
+                if t1 == t0:
+                    return v0
+                ratio = float(target - t0) / float(t1 - t0)
+                return v0 + (v1 - v0) * ratio
+    except Exception:
+        pass
+    return float(fallback)
+
+
+def parent_world_rotation_matrix(model):
+    identity = ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
+    if model is None:
+        return identity
+    try:
+        parent = model.Parent
+    except Exception:
+        parent = None
+    if parent is None:
+        return identity
+    try:
+        matrix = FBMatrix()
+        parent.GetMatrix(matrix, FBModelTransformationType.kModelRotation, True)
+        return (
+            (float(matrix[0]), float(matrix[4]), float(matrix[8])),
+            (float(matrix[1]), float(matrix[5]), float(matrix[9])),
+            (float(matrix[2]), float(matrix[6]), float(matrix[10])),
+        )
+    except Exception:
+        return identity
+
+
+def rotate_vector_by_matrix(matrix, vector):
+    return (
+        matrix[0][0] * vector[0] + matrix[0][1] * vector[1] + matrix[0][2] * vector[2],
+        matrix[1][0] * vector[0] + matrix[1][1] * vector[1] + matrix[1][2] * vector[2],
+        matrix[2][0] * vector[0] + matrix[2][1] * vector[1] + matrix[2][2] * vector[2],
+    )
+
+
+def rotate_vector_by_transpose(matrix, vector):
+    return (
+        matrix[0][0] * vector[0] + matrix[1][0] * vector[1] + matrix[2][0] * vector[2],
+        matrix[0][1] * vector[0] + matrix[1][1] * vector[1] + matrix[2][1] * vector[2],
+        matrix[0][2] * vector[0] + matrix[1][2] * vector[1] + matrix[2][2] * vector[2],
+    )
+
+
+def walk_in_place_character_models(character):
+    if character is None:
+        return [], [], {}
+    skeleton_roots = []
+    for enum_name in ("kFBReferenceNodeId", "kFBHipsTranslationNodeId", "kFBHipsNodeId"):
+        try:
+            node_id = getattr(FBBodyNodeId, enum_name)
+            model = character.GetModel(node_id)
+        except Exception:
+            model = None
+        if model is not None:
+            skeleton_roots.append(model)
+    skeleton_roots = unique_models(skeleton_roots)
+
+    control_roots = []
+    control_set = get_current_control_set(character)
+    if control_set is not None:
+        try:
+            ref_model = control_set.GetReferenceModel()
+            if ref_model is not None:
+                control_roots.append(ref_model)
+        except Exception:
+            pass
+    for enum_name in ("kFBHipsEffectorId", "kFBReferenceEffectorId"):
+        try:
+            eff_id = getattr(FBEffectorId, enum_name)
+            eff_model = character.GetEffectorModel(eff_id)
+        except Exception:
+            eff_model = None
+        if eff_model is not None:
+            control_roots.append(eff_model)
+    for enum_name in ("kFBHipsNodeId", "kFBReferenceNodeId"):
+        try:
+            node_id = getattr(FBBodyNodeId, enum_name)
+            fk_model = character.GetCtrlRigModel(node_id)
+        except Exception:
+            fk_model = None
+        if fk_model is not None:
+            control_roots.append(fk_model)
+    control_roots = unique_models(control_roots)
+
+    control_effectors = []
+    for effector_id in picker_effector_ids(character, False):
+        try:
+            eff_model = character.GetEffectorModel(effector_id)
+        except Exception:
+            eff_model = None
+        if eff_model is not None and not any(same_component(eff_model, root) for root in control_roots):
+            control_effectors.append(eff_model)
+    for aux_model in all_auxiliary_models(character):
+        if aux_model is not None and not any(same_component(aux_model, root) for root in control_roots):
+            control_effectors.append(aux_model)
+    control_effectors = unique_models(control_effectors)
+
+    by_name = {}
+    for model in skeleton_roots + control_roots + control_effectors:
+        name = component_name(model)
+        if name and name not in by_name:
+            by_name[name] = model
+    return skeleton_roots, control_roots, control_effectors, by_name
+
+
+def model_has_translation_keys(model):
+    sub_nodes = translation_sub_nodes(model)
+    if sub_nodes is None:
+        return False
+    for node in sub_nodes:
+        try:
+            if node.FCurve is not None and len(node.FCurve.Keys) > 0:
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def model_horizontal_span(model, anchor_ticks):
+    sub_nodes = translation_sub_nodes(model)
+    if sub_nodes is None:
+        return 0.0
+    rot = parent_world_rotation_matrix(model)
+    curves = [ getattr(node, "FCurve", None) for node in sub_nodes ]
+    times = set()
+    for curve in curves:
+        if curve is None:
+            continue
+        try:
+            for key in curve.Keys:
+                times.add(int(key.Time.Get()))
+        except Exception:
+            pass
+    if not times:
+        return 0.0
+    base_local = tuple(evaluate_fcurve_at_ticks(curves[i], anchor_ticks, 0.0) for i in range(3))
+    max_dist = 0.0
+    for tick in times:
+        cur_local = tuple(evaluate_fcurve_at_ticks(curves[i], tick, base_local[i]) for i in range(3))
+        delta_local = (
+            cur_local[0] - base_local[0],
+            cur_local[1] - base_local[1],
+            cur_local[2] - base_local[2],
+        )
+        world_delta = rotate_vector_by_matrix(rot, delta_local)
+        dist = (world_delta[0] ** 2 + world_delta[2] ** 2) ** 0.5
+        if dist > max_dist:
+            max_dist = dist
+    return max_dist
+
+
+def choose_driver_model(candidates, anchor_ticks):
+    best_model = None
+    best_span = -1.0
+    for model in candidates:
+        if not model_has_translation_keys(model):
+            continue
+        span = model_horizontal_span(model, anchor_ticks)
+        if span > best_span:
+            best_span = span
+            best_model = model
+    return best_model
+
+
+def evaluate_driver_world_xz_delta(driver_model, driver_rot, driver_base_local, ticks):
+    sub_nodes = translation_sub_nodes(driver_model)
+    if sub_nodes is None:
+        return 0.0, 0.0
+    cur_local = tuple(
+        evaluate_fcurve_at_ticks(getattr(sub_nodes[i], "FCurve", None), ticks, driver_base_local[i])
+        for i in range(3)
+    )
+    delta_local = (
+        cur_local[0] - driver_base_local[0],
+        cur_local[1] - driver_base_local[1],
+        cur_local[2] - driver_base_local[2],
+    )
+    world_delta = rotate_vector_by_matrix(driver_rot, delta_local)
+    return float(world_delta[0]), float(world_delta[2])
+
+
+def interpolate_trajectory_xz(trajectory, ticks):
+    if not trajectory:
+        return 0.0, 0.0
+    target = int(ticks)
+    if target <= int(trajectory[0][0]):
+        return float(trajectory[0][1]), float(trajectory[0][2])
+    if target >= int(trajectory[-1][0]):
+        return float(trajectory[-1][1]), float(trajectory[-1][2])
+    for index in range(len(trajectory) - 1):
+        t0, dx0, dz0 = int(trajectory[index][0]), float(trajectory[index][1]), float(trajectory[index][2])
+        t1, dx1, dz1 = int(trajectory[index + 1][0]), float(trajectory[index + 1][1]), float(trajectory[index + 1][2])
+        if t0 <= target <= t1:
+            if t1 == t0:
+                return dx0, dz0
+            ratio = float(target - t0) / float(t1 - t0)
+            return dx0 + (dx1 - dx0) * ratio, dz0 + (dz1 - dz0) * ratio
+    return 0.0, 0.0
+
+
+def enable_walk_in_place(character=None, take=None):
+    character = get_current_character() if character is None else character
+    take = current_take_or_default(take)
+    if character is None or take is None:
+        return False
+    char_key = component_name(character)
+    if not char_key:
+        return False
+
+    try:
+        anchor_ticks = int(take.LocalTimeSpan.GetStart().Get())
+    except Exception:
+        anchor_ticks = 0
+
+    skeleton_roots, control_roots, control_effectors, _by_name = walk_in_place_character_models(character)
+    source_kind, _source_comp = character_source_state(character)
+    if source_kind == "control_rig":
+        primary_groups = [
+            (control_roots, control_roots + control_effectors),
+            (skeleton_roots, skeleton_roots),
+        ]
+    else:
+        primary_groups = [
+            (skeleton_roots, skeleton_roots),
+            (control_roots, control_roots + control_effectors),
+        ]
+
+    try:
+        original_layer = int(take.GetCurrentLayer())
+        layer_count = max(1, int(take.GetLayerCount()))
+    except Exception:
+        original_layer = 0
+        layer_count = 1
+
+    layers_snapshot = {}
+    any_modified = False
+
+    scene = getattr(FBSystem(), "Scene", None)
+    if scene is not None:
+        try:
+            scene.TransactionBegin("Enable Walk In Place")
+        except Exception:
+            pass
+    try:
+        for layer_index in range(layer_count):
+            try:
+                take.SetCurrentLayer(layer_index)
+            except Exception:
+                pass
+
+            layer_entry = {"models": {}, "trajectories": {}}
+            for driver_candidates, group_models in primary_groups:
+                driver = choose_driver_model(driver_candidates, anchor_ticks)
+                if driver is None:
+                    continue
+                driver_nodes = translation_sub_nodes(driver)
+                if driver_nodes is None:
+                    continue
+                driver_rot = parent_world_rotation_matrix(driver)
+                driver_base_local = tuple(
+                    evaluate_fcurve_at_ticks(getattr(driver_nodes[i], "FCurve", None), anchor_ticks, 0.0)
+                    for i in range(3)
+                )
+
+                # Collect all key timestamps across the driver and group models BEFORE mutating any curve
+                all_group_times = set()
+                for group_model in [driver] + list(group_models):
+                    g_nodes = translation_sub_nodes(group_model)
+                    if g_nodes is None:
+                        continue
+                    for i in range(3):
+                        fcurve = getattr(g_nodes[i], "FCurve", None)
+                        if fcurve is not None:
+                            try:
+                                for key in fcurve.Keys:
+                                    all_group_times.add(int(key.Time.Get()))
+                            except Exception:
+                                pass
+                if not all_group_times:
+                    continue
+                sorted_driver_times = sorted(all_group_times)
+                trajectory = []
+                driver_xz_by_tick = {}
+                for tick in sorted_driver_times:
+                    dx, dz = evaluate_driver_world_xz_delta(
+                        driver, driver_rot, driver_base_local, tick
+                    )
+                    trajectory.append([int(tick), float(dx), float(dz)])
+                    driver_xz_by_tick[int(tick)] = (float(dx), float(dz))
+
+                for model in group_models:
+                    model_name = component_name(model)
+                    if not model_name or model_name in layer_entry["models"]:
+                        continue
+                    if not model_has_translation_keys(model):
+                        continue
+                    sub_nodes = translation_sub_nodes(model)
+                    if sub_nodes is None:
+                        continue
+
+                    model_rot = parent_world_rotation_matrix(model)
+                    axis_names = ("X", "Y", "Z")
+                    saved_curves = {}
+                    wip_curves = {}
+                    for axis_index, axis_name in enumerate(axis_names):
+                        fcurve = getattr(sub_nodes[axis_index], "FCurve", None)
+                        saved_curves[axis_name] = serialize_fcurve_keys(fcurve)
+
+                    # Compute local deltas at every key timestamp on this model
+                    model_times = set()
+                    for axis_name in axis_names:
+                        for key_dict in saved_curves[axis_name]:
+                            model_times.add(int(key_dict["t"]))
+                    if not same_component(model, driver):
+                        model_times.update(sorted_driver_times)
+                    sorted_model_times = sorted(model_times)
+
+                    local_deltas_by_axis = {0: {}, 1: {}, 2: {}}
+                    max_abs_delta = [0.0, 0.0, 0.0]
+                    for tick in sorted_model_times:
+                        dx_w, dz_w = driver_xz_by_tick.get(
+                            int(tick),
+                            interpolate_trajectory_xz(trajectory, tick),
+                        )
+                        local_delta = rotate_vector_by_transpose(
+                            model_rot, (dx_w, 0.0, dz_w)
+                        )
+                        for axis_index in range(3):
+                            val = float(local_delta[axis_index])
+                            local_deltas_by_axis[axis_index][tick] = val
+                            if abs(val) > max_abs_delta[axis_index]:
+                                max_abs_delta[axis_index] = abs(val)
+
+                    is_primary_driver = same_component(model, driver)
+                    for axis_index, axis_name in enumerate(axis_names):
+                        fcurve = getattr(sub_nodes[axis_index], "FCurve", None)
+                        if fcurve is None:
+                            wip_curves[axis_name] = []
+                            continue
+                        if max_abs_delta[axis_index] <= 1e-6:
+                            wip_curves[axis_name] = [
+                                [int(k["t"]), float(k["v"])]
+                                for k in saved_curves[axis_name]
+                            ]
+                            continue
+
+                        try:
+                            fcurve.EditBegin()
+                        except Exception:
+                            pass
+                        try:
+                            # If secondary effector has fewer keys than the driver trajectory,
+                            # ensure keys exist at sorted_model_times so treadmill motion stays locked.
+                            existing_keys = list(fcurve.Keys)
+                            existing_times = [int(k.Time.Get()) for k in existing_keys]
+                            if not is_primary_driver and existing_times != sorted_model_times and existing_keys:
+                                sampled_values = [
+                                    (
+                                        tick,
+                                        evaluate_fcurve_at_ticks(fcurve, tick, 0.0)
+                                        - local_deltas_by_axis[axis_index].get(tick, 0.0),
+                                    )
+                                    for tick in sorted_model_times
+                                ]
+                                delete_all_fcurve_keys(fcurve)
+                                for tick, new_val in sampled_values:
+                                    try:
+                                        fcurve.KeyAdd(FBTime(int(tick)), float(new_val))
+                                    except Exception:
+                                        pass
+                                existing_keys = list(fcurve.Keys)
+                            else:
+                                for key_index, key in enumerate(existing_keys):
+                                    tick = int(key.Time.Get())
+                                    new_val = float(key.Value) - local_deltas_by_axis[axis_index].get(tick, 0.0)
+                                    try:
+                                        key.Value = new_val
+                                    except Exception:
+                                        try:
+                                            fcurve.KeySetValue(key_index, new_val)
+                                        except Exception:
+                                            pass
+                                    if is_primary_driver:
+                                        for deriv_attr in ("LeftDerivative", "RightDerivative"):
+                                            try:
+                                                setattr(key, deriv_attr, 0.0)
+                                            except Exception:
+                                                pass
+
+                            wip_curves[axis_name] = [
+                                [int(k.Time.Get()), float(k.Value)]
+                                for k in list(fcurve.Keys)
+                            ]
+                            any_modified = True
+                        finally:
+                            try:
+                                fcurve.EditEnd()
+                            except Exception:
+                                pass
+
+                    layer_entry["models"][model_name] = {
+                        "curves": saved_curves,
+                        "wip_curves": wip_curves,
+                        "trajectory": trajectory,
+                    }
+
+            if layer_entry["models"]:
+                layers_snapshot[str(layer_index)] = layer_entry
+    finally:
+        try:
+            take.SetCurrentLayer(original_layer)
+        except Exception:
+            pass
+        if scene is not None:
+            try:
+                scene.TransactionEnd()
+            except Exception:
+                pass
+
+    state = read_walk_in_place_take_state(take)
+    state.setdefault("version", WALK_IN_PLACE_STATE_VERSION)
+    state.setdefault("characters", {})[char_key] = {
+        "active": True,
+        "anchor_time": int(anchor_ticks),
+        "layers": layers_snapshot,
+    }
+    write_walk_in_place_take_state(take, state)
+    evaluate_scene()
+    return True
+
+
+def disable_walk_in_place(character=None, take=None):
+    character = get_current_character() if character is None else character
+    take = current_take_or_default(take)
+    if character is None or take is None:
+        return False
+    char_key = component_name(character)
+    if not char_key:
+        return False
+
+    state = read_walk_in_place_take_state(take)
+    char_state = state.get("characters", {}).get(char_key)
+    if not isinstance(char_state, dict) or not char_state.get("active"):
+        return False
+
+    _skeleton_roots, _control_roots, _control_effectors, models_by_name = walk_in_place_character_models(character)
+    layers_snapshot = char_state.get("layers", {})
+
+    try:
+        original_layer = int(take.GetCurrentLayer())
+    except Exception:
+        original_layer = 0
+
+    scene = getattr(FBSystem(), "Scene", None)
+    if scene is not None:
+        try:
+            scene.TransactionBegin("Disable Walk In Place")
+        except Exception:
+            pass
+    try:
+        for layer_key, layer_entry in layers_snapshot.items():
+            try:
+                layer_index = int(layer_key)
+                take.SetCurrentLayer(layer_index)
+            except Exception:
+                pass
+            models_data = layer_entry.get("models", {}) if isinstance(layer_entry, dict) else {}
+            for model_name, model_data in models_data.items():
+                model = models_by_name.get(model_name)
+                if model is None:
+                    continue
+                sub_nodes = translation_sub_nodes(model)
+                if sub_nodes is None:
+                    continue
+                saved_curves = model_data.get("curves", {})
+                wip_curves = model_data.get("wip_curves", {})
+                trajectory = model_data.get("trajectory", [])
+                model_rot = parent_world_rotation_matrix(model)
+                for axis_index, axis_name in enumerate(("X", "Y", "Z")):
+                    fcurve = getattr(sub_nodes[axis_index], "FCurve", None)
+                    if fcurve is None or axis_name not in saved_curves:
+                        continue
+                    if fcurve_matches_wip_snapshot(fcurve, wip_curves.get(axis_name)):
+                        restore_serialized_fcurve_keys(fcurve, saved_curves[axis_name])
+                    elif trajectory:
+                        # User edited keys while in Walk-In-Place mode: preserve edits and add trajectory back
+                        try:
+                            fcurve.EditBegin()
+                        except Exception:
+                            pass
+                        try:
+                            for key_index, key in enumerate(list(fcurve.Keys)):
+                                tick = int(key.Time.Get())
+                                dx_w, dz_w = interpolate_trajectory_xz(trajectory, tick)
+                                local_delta = rotate_vector_by_transpose(
+                                    model_rot, (dx_w, 0.0, dz_w)
+                                )
+                                new_val = float(key.Value) + float(local_delta[axis_index])
+                                try:
+                                    key.Value = new_val
+                                except Exception:
+                                    try:
+                                        fcurve.KeySetValue(key_index, new_val)
+                                    except Exception:
+                                        pass
+                        finally:
+                            try:
+                                fcurve.EditEnd()
+                            except Exception:
+                                pass
+                    else:
+                        restore_serialized_fcurve_keys(fcurve, saved_curves[axis_name])
+    finally:
+        try:
+            take.SetCurrentLayer(original_layer)
+        except Exception:
+            pass
+        if scene is not None:
+            try:
+                scene.TransactionEnd()
+            except Exception:
+                pass
+
+    state.get("characters", {}).pop(char_key, None)
+    write_walk_in_place_take_state(take, state)
+    evaluate_scene()
+    return False
+
+
+def toggle_walk_in_place(character=None, take=None):
+    character = get_current_character() if character is None else character
+    take = current_take_or_default(take)
+    if character is None or take is None:
+        return False
+    if is_walk_in_place_active(character, take):
+        return disable_walk_in_place(character, take)
+    return enable_walk_in_place(character, take)
+
+
 class PickerChevronButton(QtWidgets.QToolButton):
     """Small tail-less chevron used to collapse/expand the selector area."""
 
@@ -3634,7 +4455,7 @@ class FullBodyPickerWidget(QtWidgets.QWidget):
         checkable_names = {
             "ik_visibility", "fk_visibility", "skeleton_visibility",
             "key_full_body", "key_full_body_no_pull", "key_body_part", "key_selection",
-            "pin_translation", "pin_rotation", "release_all_pins",
+            "pin_translation", "pin_rotation", "release_all_pins", "walk_in_place",
         }
         keying_names = {
             "key_full_body", "key_full_body_no_pull", "key_body_part", "key_selection",
@@ -3646,7 +4467,7 @@ class FullBodyPickerWidget(QtWidgets.QWidget):
             button.setAutoRaise(False)
             button.setCheckable(name in checkable_names)
             button.setStyleSheet(self.toolbar_button_style())
-            button.setIcon(QtGui.QIcon(os.path.join(resource_dir, icon_filename)))
+            button.setIcon(toolbar_icon_for_filename(resource_dir, icon_filename))
             if name in keying_names:
                 self.keying_button_group.addButton(button)
             self.toolbar_buttons[name] = button
@@ -3680,6 +4501,7 @@ class FullBodyPickerWidget(QtWidgets.QWidget):
         )
         self.toolbar_buttons["release_all_pins"].toggled.connect(self.on_pin_bypass_toggled)
         self.toolbar_buttons["stance_pose"].clicked.connect(self.go_to_stance_pose)
+        self.toolbar_buttons["walk_in_place"].toggled.connect(self.on_walk_in_place_toggled)
 
         self.pinning_preset_menu = QtWidgets.QMenu(self)
         self.pinning_preset_menu.setStyleSheet(
@@ -3696,6 +4518,12 @@ class FullBodyPickerWidget(QtWidgets.QWidget):
         vertical = self.picker_ui_is_vertical()
         count = max(1, len(TOOLBAR_BUTTON_SPECS))
         background_top = self.logical_background_top()
+        button_width = 18.0 if count > 12 else 19.0
+        horizontal_step = (
+            float(BACKGROUND_WIDTH - button_width) / float(max(1, count - 1))
+            if count > 1
+            else 0.0
+        )
         for index, (name, _icon_filename, _tooltip) in enumerate(TOOLBAR_BUTTON_SPECS):
             button = self.toolbar_buttons.get(name)
             if button is None:
@@ -3708,8 +4536,11 @@ class FullBodyPickerWidget(QtWidgets.QWidget):
                 button.setGeometry(self.logical_geometry(left, top, button_size, button_size))
                 logical_icon_size = 18
             else:
-                button.setGeometry(self.logical_geometry(index * 21, self.logical_toolbar_top(), 19, TOOLBAR_HEIGHT))
-                logical_icon_size = 17
+                left = index * horizontal_step
+                button.setGeometry(
+                    self.logical_geometry(left, self.logical_toolbar_top(), button_width, TOOLBAR_HEIGHT)
+                )
+                logical_icon_size = 16 if count > 12 else 17
             icon_size = max(6, int(round(logical_icon_size * self.logical_scale())))
             button.setIconSize(QtCore.QSize(icon_size, icon_size))
 
@@ -3735,6 +4566,10 @@ class FullBodyPickerWidget(QtWidgets.QWidget):
         self.set_toolbar_checked("skeleton_visibility", character_visibility(character, "GetSkeletonVisibility"))
         bypassing_current_character = self.pin_bypass_active and same_component(character, self.pin_bypass_character)
         self.set_toolbar_checked("release_all_pins", bypassing_current_character)
+        self.set_toolbar_checked(
+            "walk_in_place",
+            is_walk_in_place_active(character) if has_character else False,
+        )
 
         mode = keying_mode
         if mode is None and character is not None:
@@ -3910,6 +4745,21 @@ class FullBodyPickerWidget(QtWidgets.QWidget):
             evaluate_scene()
         except Exception:
             FBMessageBox(TOOL_NAME, traceback.format_exc(), "OK")
+        self.update()
+
+    def on_walk_in_place_toggled(self, checked):
+        character = get_current_character()
+        if character is None:
+            self.set_toolbar_checked("walk_in_place", False)
+            return
+        try:
+            if checked:
+                enable_walk_in_place(character)
+            else:
+                disable_walk_in_place(character)
+        except Exception:
+            FBMessageBox(TOOL_NAME, traceback.format_exc(), "OK")
+        self.refresh_toolbar_ui()
         self.update()
 
     def rebuild_pinning_preset_menu(self):
