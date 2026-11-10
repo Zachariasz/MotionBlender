@@ -293,7 +293,10 @@ is a discovery and geometry reference only. It is never an ownership parent.
 2. Locate the native row by an exact signature, preferably its accessible name
    plus the accessible names of its direct child controls. For the Viewer row,
    the validated MotionBuilder 2026 signature is `ButtonBarWithRightBar` with
-   direct children `View`, `Display`, and `Renderer`.
+   direct children `View`, `Display`, and `Renderer`. For the native Character
+   Controls tab row, match the `QTabBar` (`hasattr(row, "tabRect")` and not
+   `hasattr(row, "tabBar")`) containing `"Definition"` and `"Controls"` tabs
+   inside the `KtCharacterTab` (`QtTabRegion`) host pane.
 3. Read the row, target control, and stable parent pane inside
    `try...except RuntimeError`. Validate every wrapper with the matching
    Shiboken `isValid()` implementation before access.

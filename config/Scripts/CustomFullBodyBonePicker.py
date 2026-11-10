@@ -1,12 +1,14 @@
 """Custom Full Body Bone Picker for Autodesk MotionBuilder.
 
-Provides interactive IK/FK selection, auxiliary effector controls, and adaptive
-rig element resolution (including neck, fingers, toe base, and toe tips) across
-MotionBuilder 2024-2027.
+Provides interactive IK/FK selection, auxiliary effector controls, adaptive
+rig element resolution (including neck, fingers, toe base, and toe tips), and
+a lossless Walk-In-Place / Root Motion toggle synchronized between the picker
+toolbar and the native Character Controls window across MotionBuilder 2024-2027.
 """
 
 from pyfbsdk import *
 from pyfbsdk_additions import *
+import builtins
 import json
 import os
 import time
@@ -71,6 +73,23 @@ TOOLBAR_BUTTON_SPECS = (
 CUSTOM_PINNING_PRESET_SUFFIX = ".custom_full_body_picker.json"
 WALK_IN_PLACE_PROPERTY_NAME = "MTM Walk In Place State"
 WALK_IN_PLACE_STATE_VERSION = 1
+CHARACTER_CONTROLS_WIP_CONTAINER_NAME = "mobu_tools_manager_character_controls_wip_container"
+CHARACTER_CONTROLS_WIP_BUTTON_NAME = "mobu_tools_manager_character_controls_walk_in_place"
+CHARACTER_CONTROLS_WIP_BUTTON_SIZE = 22
+CHARACTER_CONTROLS_WIP_BUTTON_GAP = 6
+CHARACTER_CONTROLS_WIP_RIGHT_MARGIN = 4
+CHARACTER_CONTROLS_WIP_RETRY_MS = 500
+CHARACTER_CONTROLS_WIP_MAX_RETRIES = 10
+CHARACTER_CONTROLS_WIP_BUILTIN_ATTR = "_mtm_character_controls_wip_controller"
+TOOLBAR_BUTTON_STYLE = (
+    "QToolButton { background: #333333; border: 1px solid #555555; padding: 0px; }"
+    "QToolButton:hover { background: #494949; border-color: #8a8a8a; }"
+    "QToolButton:pressed { background: #202020; }"
+    "QToolButton:checked { background: #3e6683; border-color: #86c9f5; }"
+    "QToolButton#character_control_release_all_pins:checked { background: #9d2525; border-color: #ff6b6b; }"
+    "QToolButton:disabled { background: #252525; border-color: #3b3b3b; }"
+    "QToolButton::menu-indicator { image: none; }"
+)
 
 IK_SIZE = 13.0
 IK_SMALL_SIZE = 9.0
@@ -119,6 +138,7 @@ _LAST_UI_KEYING_MODE = None
 _FK_MODEL_CACHE = {"control_set": None, "models": {}, "updated_at": 0.0}
 _WALK_IN_PLACE_MEMORY_STATE = {}
 _NATIVE_WIDGET = None
+_CHARACTER_CONTROLS_WIP_CONTROLLER = None
 _UNSET = object()
 
 
@@ -3181,6 +3201,7 @@ def enable_walk_in_place(character=None, take=None):
     }
     write_walk_in_place_take_state(take, state)
     evaluate_scene()
+    refresh_character_controls_walk_in_place_button(character)
     return True
 
 
@@ -3286,6 +3307,7 @@ def disable_walk_in_place(character=None, take=None):
     state.get("characters", {}).pop(char_key, None)
     write_walk_in_place_take_state(take, state)
     evaluate_scene()
+    refresh_character_controls_walk_in_place_button(character)
     return False
 
 
@@ -3297,6 +3319,577 @@ def toggle_walk_in_place(character=None, take=None):
     if is_walk_in_place_active(character, take):
         return disable_walk_in_place(character, take)
     return enable_walk_in_place(character, take)
+
+
+def _valid_qt_widget(widget):
+    if widget is None:
+        return False
+    try:
+        return bool(isValid(widget))
+    except Exception:
+        try:
+            widget.objectName()
+            return True
+        except Exception:
+            return False
+
+
+def _visible_qt_widget(widget):
+    if not _valid_qt_widget(widget):
+        return False
+    try:
+        return bool(widget.isVisible())
+    except Exception:
+        return False
+
+
+def _qt_event_value(name):
+    value = getattr(QtCore.QEvent, name, None)
+    if value is not None:
+        return value
+    scoped = getattr(QtCore.QEvent, "Type", None)
+    return getattr(scoped, name, None)
+
+
+def _normalized_widget_label(value):
+    return " ".join(str(value or "").replace("&", "").strip().lower().split())
+
+
+def _widget_label_candidates(widget):
+    labels = []
+    for getter_name in ("text", "accessibleName", "windowTitle", "objectName", "toolTip"):
+        try:
+            raw_value = getattr(widget, getter_name)()
+        except Exception:
+            raw_value = ""
+        normalized = _normalized_widget_label(raw_value)
+        if normalized and normalized not in labels:
+            labels.append(normalized)
+    return tuple(labels)
+
+
+def _is_native_character_controls_widget(widget):
+    if not _valid_qt_widget(widget):
+        return False
+    found_character_controls = False
+    current = widget
+    while _valid_qt_widget(current):
+        try:
+            class_name = str(current.metaObject().className() or "").lower()
+        except Exception:
+            class_name = type(current).__name__.lower()
+        labels = _widget_label_candidates(current)
+        combined = " ".join(labels + (class_name,))
+        if (
+            "custom full body bone picker" in combined
+            or "customfullbodybonepicker" in combined
+            or DOCK_OBJECT_NAME.lower() in combined
+        ):
+            return False
+        if (
+            "character controls" in combined
+            or "charactercontrols" in combined
+            or "ktcharactertab" in combined
+        ):
+            found_character_controls = True
+        try:
+            current = current.parentWidget()
+        except Exception:
+            break
+    return found_character_controls
+
+
+def _tabbar_definition_controls_right(row_widget):
+    if (
+        not hasattr(row_widget, "count")
+        or not hasattr(row_widget, "tabText")
+        or not hasattr(row_widget, "tabRect")
+        or hasattr(row_widget, "tabBar")
+    ):
+        return None
+    try:
+        tab_count = int(row_widget.count())
+    except Exception:
+        return None
+    if tab_count < 2:
+        return None
+    tab_names = set()
+    tabs_right = 0
+    for index in range(tab_count):
+        try:
+            tab_text = _normalized_widget_label(row_widget.tabText(index))
+        except Exception:
+            tab_text = ""
+        if tab_text:
+            tab_names.add(tab_text)
+        try:
+            rect = row_widget.tabRect(index)
+            if int(rect.width()) > 0:
+                tabs_right = max(tabs_right, int(rect.right()) + 1)
+        except Exception:
+            pass
+    if not {"definition", "controls"}.issubset(tab_names):
+        return None
+    if tabs_right <= 0:
+        try:
+            tabs_right = max(0, int(row_widget.geometry().width()))
+        except Exception:
+            tabs_right = 0
+    return tabs_right
+
+
+def _children_definition_controls_right(row_widget):
+    try:
+        if int(row_widget.geometry().height()) > 48:
+            return None
+        direct_children = [
+            child
+            for child in row_widget.children()
+            if isinstance(child, QtWidgets.QWidget) and _visible_qt_widget(child)
+        ]
+    except Exception:
+        return None
+    definition_child = None
+    controls_child = None
+    for child in direct_children:
+        labels = _widget_label_candidates(child)
+        if "definition" in labels and definition_child is None:
+            definition_child = child
+        if "controls" in labels and controls_child is None:
+            controls_child = child
+    if definition_child is None or controls_child is None:
+        return None
+    try:
+        return max(
+            int(definition_child.geometry().right()) + 1,
+            int(controls_child.geometry().right()) + 1,
+        )
+    except Exception:
+        return None
+
+
+def _default_ui_context():
+    try:
+        from mobu_tools_manager import get_manager
+
+        manager = get_manager()
+        if manager is not None and getattr(manager, "runtime", None) is not None:
+            return getattr(manager.runtime, "ui", None)
+    except Exception:
+        pass
+    return None
+
+
+class CharacterControlsWalkInPlaceController(QtCore.QObject):
+    """Own reload-safe Walk-In-Place toggle button in native Character Controls."""
+
+    REFRESH_EVENTS = tuple(
+        value
+        for value in (
+            _qt_event_value("FocusIn"),
+            _qt_event_value("WindowActivate"),
+            _qt_event_value("Show"),
+            _qt_event_value("ShowToParent"),
+            _qt_event_value("Hide"),
+            _qt_event_value("Resize"),
+            _qt_event_value("ChildAdded"),
+            _qt_event_value("ChildRemoved"),
+            _qt_event_value("LayoutRequest"),
+            _qt_event_value("MouseButtonRelease"),
+        )
+        if value is not None
+    )
+
+    def __init__(self, ui_context=None):
+        QtCore.QObject.__init__(self)
+        self.ui_context = ui_context if ui_context is not None else _default_ui_context()
+        self.container = None
+        self.button = None
+        self.character_controls_host = None
+        self.refresh_pending = False
+        self.started = False
+        self.retry_attempts = 0
+        self._installed_app_filter = False
+        self.retry_timer = QtCore.QTimer(self)
+        self.retry_timer.setSingleShot(True)
+        self.retry_timer.timeout.connect(self._on_retry_timeout)
+
+    def _app(self):
+        if self.ui_context is not None and hasattr(self.ui_context, "app"):
+            try:
+                app = self.ui_context.app
+                if app is not None:
+                    return app
+            except Exception:
+                pass
+        try:
+            return QtWidgets.QApplication.instance()
+        except Exception:
+            return None
+
+    def start(self):
+        if self.started:
+            return self
+        self.started = True
+        self.retry_attempts = 0
+        if self.ui_context is not None and hasattr(self.ui_context, "add_event_observer"):
+            self.ui_context.add_event_observer(self._on_ui_event)
+        else:
+            app = self._app()
+            if app is not None:
+                try:
+                    app.installEventFilter(self)
+                    self._installed_app_filter = True
+                except Exception:
+                    self._installed_app_filter = False
+        self.ensure_button()
+        return self
+
+    def stop(self):
+        if not self.started and not _valid_qt_widget(self.container):
+            return
+        self.started = False
+        self.refresh_pending = False
+        try:
+            self.retry_timer.stop()
+        except Exception:
+            pass
+        if self.ui_context is not None and hasattr(self.ui_context, "remove_event_observer"):
+            try:
+                self.ui_context.remove_event_observer(self._on_ui_event)
+            except Exception:
+                pass
+        if self._installed_app_filter:
+            app = self._app()
+            if app is not None:
+                try:
+                    app.removeEventFilter(self)
+                except Exception:
+                    pass
+            self._installed_app_filter = False
+        self._detach_controls()
+        self.character_controls_host = None
+
+    def eventFilter(self, watched, event):
+        self._on_ui_event(watched, event)
+        return QtCore.QObject.eventFilter(self, watched, event)
+
+    def _on_ui_event(self, watched, event):
+        del watched
+        try:
+            if event.type() in self.REFRESH_EVENTS:
+                self._schedule_refresh()
+        except Exception:
+            pass
+        return False
+
+    def _schedule_refresh(self):
+        if not self.started or self.refresh_pending:
+            return
+        self.refresh_pending = True
+        QtCore.QTimer.singleShot(0, self._refresh)
+
+    def _schedule_retry(self):
+        if not self.started or self.retry_timer.isActive():
+            return
+        if self.retry_attempts >= CHARACTER_CONTROLS_WIP_MAX_RETRIES:
+            return
+        self.retry_attempts += 1
+        self.retry_timer.start(CHARACTER_CONTROLS_WIP_RETRY_MS)
+
+    def _on_retry_timeout(self):
+        self.ensure_button()
+
+    def _current_character_controls_host(self):
+        if _valid_qt_widget(self.container):
+            try:
+                host = self.container.parentWidget()
+            except Exception:
+                host = None
+            if _valid_qt_widget(host):
+                self.character_controls_host = host
+                return host
+        if _valid_qt_widget(self.character_controls_host):
+            return self.character_controls_host
+        self.character_controls_host = None
+        return None
+
+    def _find_character_controls_row(self):
+        app = self._app()
+        if app is None:
+            return None
+        try:
+            top_levels = tuple(app.topLevelWidgets())
+        except Exception:
+            return None
+        for top_level in top_levels:
+            if not _valid_qt_widget(top_level):
+                continue
+            try:
+                descendants = tuple(top_level.findChildren(QtWidgets.QWidget))
+            except Exception:
+                descendants = ()
+            for row in (top_level,) + descendants:
+                if not _visible_qt_widget(row):
+                    continue
+                try:
+                    if str(row.objectName() or "") == CHARACTER_CONTROLS_WIP_CONTAINER_NAME:
+                        continue
+                except RuntimeError:
+                    continue
+                if not _is_native_character_controls_widget(row):
+                    continue
+                try:
+                    tabs_right = _tabbar_definition_controls_right(row)
+                    if tabs_right is None:
+                        tabs_right = _children_definition_controls_right(row)
+                    if tabs_right is None:
+                        continue
+                    host = row.parentWidget()
+                    if not _valid_qt_widget(host):
+                        continue
+                    row_geometry = row.geometry()
+                    row_snapshot = {
+                        "x": int(row_geometry.x()),
+                        "y": int(row_geometry.y()),
+                        "tabs_right": int(tabs_right),
+                        "row_height": max(1, int(row_geometry.height())),
+                        "host_width": max(0, int(host.width())),
+                    }
+                    current_host = None
+                    if _valid_qt_widget(self.container):
+                        try:
+                            current_host = self.container.parentWidget()
+                        except RuntimeError:
+                            current_host = None
+                    if not _valid_qt_widget(self.container) or current_host is not host:
+                        self._attach_controls(host, row_snapshot["row_height"])
+                    self.character_controls_host = host
+                except RuntimeError:
+                    self._detach_controls()
+                    continue
+                return row_snapshot
+        return None
+
+    def _detach_controls(self):
+        container = self.container
+        self.container = None
+        self.button = None
+        if not _valid_qt_widget(container):
+            return
+        try:
+            container.hide()
+            container.setParent(None)
+            container.deleteLater()
+        except Exception:
+            pass
+
+    def _remove_stale_containers(self, host=None):
+        roots = []
+        if _valid_qt_widget(host):
+            roots.append(host)
+        app = self._app()
+        if app is not None:
+            try:
+                for top_level in app.topLevelWidgets():
+                    if _valid_qt_widget(top_level) and top_level not in roots:
+                        roots.append(top_level)
+            except Exception:
+                pass
+        for root in roots:
+            try:
+                children = tuple(root.findChildren(QtWidgets.QWidget))
+            except Exception:
+                children = ()
+            for child in children:
+                if not _valid_qt_widget(child) or child is self.container:
+                    continue
+                try:
+                    if str(child.objectName() or "") == CHARACTER_CONTROLS_WIP_CONTAINER_NAME:
+                        child.hide()
+                        child.setParent(None)
+                        child.deleteLater()
+                except Exception:
+                    pass
+
+    def _attach_controls(self, host, row_height):
+        self._detach_controls()
+        self._remove_stale_containers(host)
+        control_height = min(max(int(row_height), 18), 22)
+        container = QtWidgets.QWidget(host)
+        container.setObjectName(CHARACTER_CONTROLS_WIP_CONTAINER_NAME)
+        container.setAccessibleName("Managed Character Controls Walk In Place toggle")
+        container.setFixedSize(CHARACTER_CONTROLS_WIP_BUTTON_SIZE, control_height)
+        layout = QtWidgets.QHBoxLayout(container)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+
+        resource_dir = ""
+        if isinstance(_PICKER_DATA, dict) and _PICKER_DATA.get("background_path"):
+            resource_dir = os.path.dirname(_PICKER_DATA["background_path"])
+
+        button = QtWidgets.QToolButton(container)
+        button.setObjectName(CHARACTER_CONTROLS_WIP_BUTTON_NAME)
+        button.setToolTip("Toggle Walk In Place / Root Motion (lossless)")
+        button.setAutoRaise(False)
+        button.setCheckable(True)
+        focus_policy = getattr(QtCore.Qt, "NoFocus", None)
+        if focus_policy is None:
+            focus_policy = getattr(getattr(QtCore.Qt, "FocusPolicy", None), "NoFocus", None)
+        if focus_policy is not None:
+            button.setFocusPolicy(focus_policy)
+        button.setFixedSize(CHARACTER_CONTROLS_WIP_BUTTON_SIZE, control_height)
+        button.setStyleSheet(TOOLBAR_BUTTON_STYLE)
+        button.setIcon(toolbar_icon_for_filename(resource_dir, "HIKCharacterToolWalkInPlace.svg"))
+        button.setIconSize(QtCore.QSize(16, 16))
+        button.clicked.connect(self._on_button_clicked)
+        layout.addWidget(button)
+
+        self.container = container
+        self.button = button
+        self.sync_button_state()
+        container.show()
+        container.raise_()
+
+    def _position_controls(self, row_snapshot):
+        if not _valid_qt_widget(self.container):
+            return
+        try:
+            min_x = (
+                int(row_snapshot["x"])
+                + int(row_snapshot["tabs_right"])
+                + CHARACTER_CONTROLS_WIP_BUTTON_GAP
+            )
+            host_width = int(row_snapshot["host_width"])
+            if host_width > 0:
+                max_x = max(
+                    0,
+                    host_width
+                    - int(self.container.width())
+                    - CHARACTER_CONTROLS_WIP_RIGHT_MARGIN,
+                )
+                x_pos = min(max(min_x, max_x), max_x)
+            else:
+                x_pos = min_x
+            y_pos = int(row_snapshot["y"]) + max(
+                0,
+                (int(row_snapshot["row_height"]) - int(self.container.height())) // 2,
+            )
+            self.container.move(x_pos, y_pos)
+            self.container.show()
+            self.container.raise_()
+        except RuntimeError:
+            self._detach_controls()
+
+    def sync_button_state(self, character=_UNSET):
+        if not _valid_qt_widget(self.button):
+            return
+        if character is _UNSET:
+            character = get_current_character()
+        has_character = character is not None
+        active = is_walk_in_place_active(character) if has_character else False
+        try:
+            self.button.setEnabled(has_character)
+            self.button.blockSignals(True)
+            self.button.setChecked(bool(active))
+            self.button.blockSignals(False)
+        except RuntimeError:
+            self._detach_controls()
+
+    def _on_button_clicked(self, checked=False):
+        del checked
+        character = get_current_character()
+        if character is None:
+            self.sync_button_state(None)
+            return
+        try:
+            toggle_walk_in_place(character)
+        except Exception:
+            FBMessageBox(TOOL_NAME, traceback.format_exc(), "OK")
+        self.sync_button_state(character)
+        if _valid_qt_widget(_NATIVE_WIDGET):
+            try:
+                _NATIVE_WIDGET.refresh_bake_ui(character)
+                _NATIVE_WIDGET.refresh_toolbar_ui(character)
+                _NATIVE_WIDGET.refresh_slider_ui()
+                _NATIVE_WIDGET.update()
+            except Exception:
+                pass
+
+    def ensure_button(self):
+        if not self.started:
+            return False
+        self._current_character_controls_host()
+        row_snapshot = self._find_character_controls_row()
+        if row_snapshot is None:
+            self.character_controls_host = None
+            self._detach_controls()
+            self._schedule_retry()
+            return False
+        self.retry_attempts = 0
+        try:
+            self.retry_timer.stop()
+        except Exception:
+            pass
+        self._position_controls(row_snapshot)
+        if not _valid_qt_widget(self.container) or not _valid_qt_widget(self.button):
+            self._schedule_retry()
+            return False
+        self.sync_button_state()
+        return True
+
+    def _refresh(self):
+        self.refresh_pending = False
+        self.ensure_button()
+
+
+def start_character_controls_walk_in_place_controller(ui_context=None):
+    global _CHARACTER_CONTROLS_WIP_CONTROLLER
+    stop_character_controls_walk_in_place_controller()
+    controller = CharacterControlsWalkInPlaceController(ui_context=ui_context).start()
+    _CHARACTER_CONTROLS_WIP_CONTROLLER = controller
+    try:
+        setattr(builtins, CHARACTER_CONTROLS_WIP_BUILTIN_ATTR, controller)
+    except Exception:
+        pass
+    return controller
+
+
+def stop_character_controls_walk_in_place_controller():
+    global _CHARACTER_CONTROLS_WIP_CONTROLLER
+    seen = []
+    for candidate in (
+        _CHARACTER_CONTROLS_WIP_CONTROLLER,
+        getattr(builtins, CHARACTER_CONTROLS_WIP_BUILTIN_ATTR, None),
+    ):
+        if candidate is not None and candidate not in seen:
+            seen.append(candidate)
+    _CHARACTER_CONTROLS_WIP_CONTROLLER = None
+    try:
+        setattr(builtins, CHARACTER_CONTROLS_WIP_BUILTIN_ATTR, None)
+    except Exception:
+        pass
+    for controller in seen:
+        stop_method = getattr(controller, "stop", None)
+        if callable(stop_method):
+            try:
+                stop_method()
+            except Exception:
+                pass
+
+
+def refresh_character_controls_walk_in_place_button(character=_UNSET):
+    controller = _CHARACTER_CONTROLS_WIP_CONTROLLER or getattr(
+        builtins, CHARACTER_CONTROLS_WIP_BUILTIN_ATTR, None
+    )
+    if controller is None:
+        return
+    try:
+        if not _valid_qt_widget(getattr(controller, "button", None)):
+            controller.ensure_button()
+        controller.sync_button_state(character)
+    except Exception:
+        pass
 
 
 class PickerChevronButton(QtWidgets.QToolButton):
@@ -4491,15 +5084,7 @@ class FullBodyPickerWidget(QtWidgets.QWidget):
             self.bake_to_control_rig(settings)
 
     def toolbar_button_style(self):
-        return (
-            "QToolButton { background: #333333; border: 1px solid #555555; padding: 0px; }"
-            "QToolButton:hover { background: #494949; border-color: #8a8a8a; }"
-            "QToolButton:pressed { background: #202020; }"
-            "QToolButton:checked { background: #3e6683; border-color: #86c9f5; }"
-            "QToolButton#character_control_release_all_pins:checked { background: #9d2525; border-color: #ff6b6b; }"
-            "QToolButton:disabled { background: #252525; border-color: #3b3b3b; }"
-            "QToolButton::menu-indicator { image: none; }"
-        )
+        return TOOLBAR_BUTTON_STYLE
 
     def create_toolbar_controls(self, resource_dir):
         checkable_names = {
@@ -4620,6 +5205,7 @@ class FullBodyPickerWidget(QtWidgets.QWidget):
             "walk_in_place",
             is_walk_in_place_active(character) if has_character else False,
         )
+        refresh_character_controls_walk_in_place_button(character)
 
         mode = keying_mode
         if mode is None and character is not None:
@@ -6440,10 +7026,22 @@ def restore_picker_dock_layout():
     return True
 
 
+def destroy_existing_picker():
+    global _TOOL, _NATIVE_WIDGET
+    stop_character_controls_walk_in_place_controller()
+    _NATIVE_WIDGET = None
+    _TOOL = None
+    try:
+        FBDestroyToolByName(TOOL_NAME)
+    except Exception:
+        pass
+
+
 def create_tool():
     global _TOOL
     picker_data()
     remove_custom_selection_keying_groups()
+    start_character_controls_walk_in_place_controller()
     _TOOL = FBCreateUniqueTool(TOOL_NAME)
     _TOOL.StartSizeX = 297
     _TOOL.StartSizeY = 590
