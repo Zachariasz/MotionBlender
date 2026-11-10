@@ -469,7 +469,7 @@ synchronizes the green/red visual indicator across both markers simultaneously.
 Property queries use exception-safe data access to protect against unsupported
 property instances.
 
-The picker toolbar includes a lossless **Walk-In-Place / Root Motion** toggle button located directly after Stance Pose (T-Pose). It compensates horizontal pelvis trajectory (XZ) across the character skeleton and Control Rig effectors relative to the take start frame, keeping vertical bounce (Y), rotations, and foot-to-hip treadmill mechanics intact while storing the full-fidelity FCurve translation curves in the take's `MTM Walk In Place State` custom property for lossless restoration.
+The picker toolbar includes a lossless **Walk-In-Place / Root Motion** toggle button located directly after Stance Pose (T-Pose). It compensates horizontal pelvis trajectory (XZ) across the character skeleton and Control Rig effectors relative to the take start frame, keeping vertical bounce (Y), rotations, and foot-to-hip treadmill mechanics intact while storing the full-fidelity FCurve translation curves in the take's `MTM Walk In Place State` custom property for lossless restoration. Layer traversal checks `node.KeyCount` before accessing `.FCurve` and ignores static single-key offset layers (`span <= 1e-4`), preventing lazy 0-key `FBFCurve` allocation on Override / Override-Passthrough layers that would otherwise pull unkeyed Hips height toward `(0, 0, 0)`.
 
 ### Fast Render (video)
 

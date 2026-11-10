@@ -2816,10 +2816,29 @@ def walk_in_place_character_models(character):
 
 
 def model_has_translation_keys(model):
+    prop = find_property(model, "Lcl Translation")
+    if prop is None:
+        return False
+    is_animated = getattr(prop, "IsAnimated", None)
+    if callable(is_animated):
+        try:
+            if not bool(is_animated()):
+                return False
+        except Exception:
+            return False
     sub_nodes = translation_sub_nodes(model)
     if sub_nodes is None:
         return False
     for node in sub_nodes:
+        key_count_attr = getattr(node, "KeyCount", None)
+        if key_count_attr is not None:
+            try:
+                count = int(key_count_attr() if callable(key_count_attr) else key_count_attr)
+                if count > 0:
+                    return True
+                continue
+            except Exception:
+                pass
         try:
             if node.FCurve is not None and len(node.FCurve.Keys) > 0:
                 return True
@@ -2828,12 +2847,34 @@ def model_has_translation_keys(model):
     return False
 
 
+def sub_node_fcurve_if_keyed(node):
+    if node is None:
+        return None
+    key_count_attr = getattr(node, "KeyCount", None)
+    if key_count_attr is not None:
+        try:
+            count = int(key_count_attr() if callable(key_count_attr) else key_count_attr)
+            if count <= 0:
+                return None
+        except Exception:
+            pass
+    try:
+        fcurve = getattr(node, "FCurve", None)
+        if fcurve is not None and len(fcurve.Keys) > 0:
+            return fcurve
+    except Exception:
+        pass
+    return None
+
+
 def model_horizontal_span(model, anchor_ticks):
+    if not model_has_translation_keys(model):
+        return 0.0
     sub_nodes = translation_sub_nodes(model)
     if sub_nodes is None:
         return 0.0
     rot = parent_world_rotation_matrix(model)
-    curves = [ getattr(node, "FCurve", None) for node in sub_nodes ]
+    curves = [sub_node_fcurve_if_keyed(node) for node in sub_nodes]
     times = set()
     for curve in curves:
         if curve is None:
@@ -2863,7 +2904,7 @@ def model_horizontal_span(model, anchor_ticks):
 
 def choose_driver_model(candidates, anchor_ticks):
     best_model = None
-    best_span = -1.0
+    best_span = 1e-4
     for model in candidates:
         if not model_has_translation_keys(model):
             continue
@@ -2879,7 +2920,7 @@ def evaluate_driver_world_xz_delta(driver_model, driver_rot, driver_base_local, 
     if sub_nodes is None:
         return 0.0, 0.0
     cur_local = tuple(
-        evaluate_fcurve_at_ticks(getattr(sub_nodes[i], "FCurve", None), ticks, driver_base_local[i])
+        evaluate_fcurve_at_ticks(sub_node_fcurve_if_keyed(sub_nodes[i]), ticks, driver_base_local[i])
         for i in range(3)
     )
     delta_local = (
@@ -2970,18 +3011,20 @@ def enable_walk_in_place(character=None, take=None):
                     continue
                 driver_rot = parent_world_rotation_matrix(driver)
                 driver_base_local = tuple(
-                    evaluate_fcurve_at_ticks(getattr(driver_nodes[i], "FCurve", None), anchor_ticks, 0.0)
+                    evaluate_fcurve_at_ticks(sub_node_fcurve_if_keyed(driver_nodes[i]), anchor_ticks, 0.0)
                     for i in range(3)
                 )
 
                 # Collect all key timestamps across the driver and group models BEFORE mutating any curve
                 all_group_times = set()
                 for group_model in [driver] + list(group_models):
+                    if not model_has_translation_keys(group_model):
+                        continue
                     g_nodes = translation_sub_nodes(group_model)
                     if g_nodes is None:
                         continue
                     for i in range(3):
-                        fcurve = getattr(g_nodes[i], "FCurve", None)
+                        fcurve = sub_node_fcurve_if_keyed(g_nodes[i])
                         if fcurve is not None:
                             try:
                                 for key in fcurve.Keys:
@@ -3015,7 +3058,7 @@ def enable_walk_in_place(character=None, take=None):
                     saved_curves = {}
                     wip_curves = {}
                     for axis_index, axis_name in enumerate(axis_names):
-                        fcurve = getattr(sub_nodes[axis_index], "FCurve", None)
+                        fcurve = sub_node_fcurve_if_keyed(sub_nodes[axis_index])
                         saved_curves[axis_name] = serialize_fcurve_keys(fcurve)
 
                     # Compute local deltas at every key timestamp on this model
@@ -3045,7 +3088,7 @@ def enable_walk_in_place(character=None, take=None):
 
                     is_primary_driver = same_component(model, driver)
                     for axis_index, axis_name in enumerate(axis_names):
-                        fcurve = getattr(sub_nodes[axis_index], "FCurve", None)
+                        fcurve = sub_node_fcurve_if_keyed(sub_nodes[axis_index])
                         if fcurve is None:
                             wip_curves[axis_name] = []
                             continue
@@ -3189,8 +3232,15 @@ def disable_walk_in_place(character=None, take=None):
                 trajectory = model_data.get("trajectory", [])
                 model_rot = parent_world_rotation_matrix(model)
                 for axis_index, axis_name in enumerate(("X", "Y", "Z")):
-                    fcurve = getattr(sub_nodes[axis_index], "FCurve", None)
-                    if fcurve is None or axis_name not in saved_curves:
+                    if axis_name not in saved_curves:
+                        continue
+                    axis_saved = saved_curves[axis_name]
+                    fcurve = (
+                        sub_node_fcurve_if_keyed(sub_nodes[axis_index])
+                        if not axis_saved
+                        else getattr(sub_nodes[axis_index], "FCurve", None)
+                    )
+                    if fcurve is None:
                         continue
                     if fcurve_matches_wip_snapshot(fcurve, wip_curves.get(axis_name)):
                         restore_serialized_fcurve_keys(fcurve, saved_curves[axis_name])
