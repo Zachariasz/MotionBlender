@@ -1014,6 +1014,11 @@ class FullBodyPickerTests(unittest.TestCase):
                 "walk_in_place_character_models",
                 "model_has_translation_keys",
                 "sub_node_fcurve_if_keyed",
+                "_read_translation_prop_vector",
+                "is_override_animation_layer",
+                "_override_probe_sample_ticks",
+                "_evaluate_player_at_ticks",
+                "probe_override_layer_keyed_axes",
                 "model_horizontal_span",
                 "choose_driver_model",
                 "evaluate_driver_world_xz_delta",
@@ -1644,6 +1649,338 @@ class FullBodyPickerTests(unittest.TestCase):
         self.assertTrue(replacement_container.deleted)
         self.assertEqual(0, len(ui_context.observers))
         self.assertIsNone(getattr(builtins, "_mtm_character_controls_wip_controller", None))
+
+    def test_override_layer_key_detection_avoids_subnode_keycount_and_uses_safe_probe(self):
+        class _FakeLayerMode(object):
+            kFBLayerModeAdditive = 0
+            kFBLayerModeOverride = 1
+            kFBLayerModeOverridePassthrough = 2
+
+        class _FakeKey(object):
+            def __init__(self, ticks, value):
+                self._time = _FakeTime(ticks)
+                self.Value = float(value)
+
+            @property
+            def Time(self):
+                return self._time
+
+        class _FakeFCurve(object):
+            def __init__(self, points):
+                self.Keys = [_FakeKey(t, v) for t, v in points]
+
+            def EditBegin(self):
+                pass
+
+            def EditEnd(self):
+                pass
+
+            def Evaluate(self, t_obj):
+                target = int(t_obj.Get())
+                if not self.Keys:
+                    return 0.0
+                if target <= int(self.Keys[0].Time.Get()):
+                    return float(self.Keys[0].Value)
+                if target >= int(self.Keys[-1].Time.Get()):
+                    return float(self.Keys[-1].Value)
+                for i in range(len(self.Keys) - 1):
+                    t0, v0 = int(self.Keys[i].Time.Get()), float(self.Keys[i].Value)
+                    t1, v1 = int(self.Keys[i + 1].Time.Get()), float(self.Keys[i + 1].Value)
+                    if t0 <= target <= t1:
+                        if t1 == t0:
+                            return v0
+                        return v0 + (v1 - v0) * float(target - t0) / float(t1 - t0)
+                return 0.0
+
+        class _FakeTime(object):
+            def __init__(self, ticks=0, *_rest):
+                self._ticks = int(ticks)
+                if _rest and len(_rest) >= 3:
+                    # Handle FBTime(0, 0, 0, frame)
+                    self._ticks = int(_rest[-1]) * 1000
+
+            def Get(self):
+                return self._ticks
+
+            def Set(self, ticks):
+                self._ticks = int(ticks)
+
+        class _FakeAnimLayer(object):
+            def __init__(self, mode):
+                self.LayerMode = mode
+                self.Mute = False
+                self.Weight = 100.0
+
+        class _GuardedOverrideSubNode(object):
+            def __init__(self, layer_curves, take_ref, allow_override_access=False):
+                self._layer_curves = layer_curves
+                self._take = take_ref
+                self._allow_override_access = allow_override_access
+
+            @property
+            def KeyCount(self):
+                if self._take.GetCurrentLayer() > 0 and not self._allow_override_access:
+                    raise AssertionError("Must not touch KeyCount on unkeyed Override layer")
+                fc = self._layer_curves.get(self._take.GetCurrentLayer())
+                return len(fc.Keys) if fc is not None else 0
+
+            @property
+            def FCurve(self):
+                if self._take.GetCurrentLayer() > 0 and not self._allow_override_access:
+                    raise AssertionError("Must not touch FCurve on unkeyed Override layer")
+                return self._layer_curves.get(self._take.GetCurrentLayer())
+
+        class _FakeAnimNode(object):
+            def __init__(self, nodes):
+                self.Nodes = nodes
+
+        class _EvaluatedTransProp(object):
+            def __init__(self, axis_layer_curves, take_ref, system_ref, allow_override_access=False):
+                self._axis_layer_curves = axis_layer_curves
+                self._take = take_ref
+                self._system = system_ref
+                self._allow_override_access = allow_override_access
+
+            def IsAnimated(self):
+                return True
+
+            def GetAnimationNode(self):
+                return _FakeAnimNode(
+                    [
+                        _GuardedOverrideSubNode(curves, self._take, self._allow_override_access)
+                        for curves in self._axis_layer_curves
+                    ]
+                )
+
+            @property
+            def Data(self):
+                t = _FakeTime(self._system.LocalTime.Get())
+                vals = []
+                l1 = self._take.GetLayer(1)
+                use_l1 = (
+                    l1.LayerMode in (
+                        _FakeLayerMode.kFBLayerModeOverride,
+                        _FakeLayerMode.kFBLayerModeOverridePassthrough,
+                    )
+                    and not l1.Mute
+                    and l1.Weight > 0.0
+                )
+                for axis_curves in self._axis_layer_curves:
+                    fc = axis_curves.get(1) if use_l1 else None
+                    if fc is None:
+                        fc = axis_curves.get(0)
+                    vals.append(fc.Evaluate(t) if fc is not None else 0.0)
+                return tuple(vals)
+
+        class _FakeLayerTake(object):
+            def __init__(self, span_start=0, span_stop=30000):
+                self._layer = 0
+                self._layers = [
+                    _FakeAnimLayer(_FakeLayerMode.kFBLayerModeOverride),
+                    _FakeAnimLayer(_FakeLayerMode.kFBLayerModeOverride),
+                ]
+                self.PropertyList = []
+                self.Name = "Take 001"
+                self.LocalTimeSpan = types.SimpleNamespace(
+                    GetStart=lambda: _FakeTime(span_start),
+                    GetStop=lambda: _FakeTime(span_stop),
+                )
+
+            def GetCurrentLayer(self):
+                return self._layer
+
+            def SetCurrentLayer(self, idx):
+                self._layer = int(idx)
+
+            def GetLayerCount(self):
+                return len(self._layers)
+
+            def GetLayer(self, idx):
+                return self._layers[int(idx)]
+
+        fake_system = types.SimpleNamespace(
+            LocalTime=_FakeTime(0),
+            Scene=types.SimpleNamespace(Evaluate=lambda: None, TransactionBegin=lambda _n: None, TransactionEnd=lambda: None),
+        )
+
+        class _FakePlayer(object):
+            def Goto(self, t_obj):
+                fake_system.LocalTime = _FakeTime(t_obj.Get())
+
+        fake_take = _FakeLayerTake()
+        # HipsEffector: animated on Layer 0 (0 -> 100 in Z, 94 in Y), UNKEYED on Layer 1 Override
+        hips_prop = _EvaluatedTransProp(
+            [
+                {0: _FakeFCurve([(0, 0.0), (30000, 0.0)])},
+                {0: _FakeFCurve([(0, 94.0), (30000, 94.0)])},
+                {0: _FakeFCurve([(0, 0.0), (30000, 100.0)])},
+            ],
+            fake_take,
+            fake_system,
+            allow_override_access=False,
+        )
+        hips_model = types.SimpleNamespace(
+            Name="HipsEffector",
+            Parent=None,
+            PropertyList=[types.SimpleNamespace(Name="Lcl Translation", **{})],
+        )
+        hips_model.PropertyList = [
+            types.SimpleNamespace(
+                Name="Lcl Translation",
+                Data=None,
+                IsAnimated=hips_prop.IsAnimated,
+                GetAnimationNode=hips_prop.GetAnimationNode,
+            )
+        ]
+        # Delegate property Data lookup cleanly via wrapper
+        class _PropProxy(object):
+            def __init__(self, name, impl):
+                self.Name = name
+                self._impl = impl
+            def GetName(self):
+                return self.Name
+            def IsAnimated(self):
+                return self._impl.IsAnimated()
+            def GetAnimationNode(self):
+                return self._impl.GetAnimationNode()
+            @property
+            def Data(self):
+                return self._impl.Data
+
+        hips_model.PropertyList = [_PropProxy("Lcl Translation", hips_prop)]
+
+        # LeftAnkleEffector: animated identically on Layer 0 and Layer 1 Override (caught via L0 key nudge!)
+        lfoot_prop = _EvaluatedTransProp(
+            [
+                {0: _FakeFCurve([(0, 10.0), (30000, 10.0)]), 1: _FakeFCurve([(0, 10.0), (30000, 10.0)])},
+                {0: _FakeFCurve([(0, 0.0), (30000, 0.0)]), 1: _FakeFCurve([(0, 0.0), (30000, 0.0)])},
+                {0: _FakeFCurve([(0, 0.0), (30000, 100.0)]), 1: _FakeFCurve([(0, 0.0), (30000, 100.0)])},
+            ],
+            fake_take,
+            fake_system,
+            allow_override_access=True,
+        )
+        lfoot_model = types.SimpleNamespace(
+            Name="LeftAnkleEffector",
+            Parent=None,
+            PropertyList=[_PropProxy("Lcl Translation", lfoot_prop)],
+        )
+
+        # LeftWristEffector: unkeyed on L0, animated on L1 Override (caught via Mute diff!)
+        lhand_prop = _EvaluatedTransProp(
+            [
+                {1: _FakeFCurve([(0, 65.0), (30000, 65.0)])},
+                {1: _FakeFCurve([(0, 130.0), (30000, 140.0)])},
+                {1: _FakeFCurve([(0, 0.0), (30000, 50.0)])},
+            ],
+            fake_take,
+            fake_system,
+            allow_override_access=True,
+        )
+        lhand_model = types.SimpleNamespace(
+            Name="LeftWristEffector",
+            Parent=None,
+            PropertyList=[_PropProxy("Lcl Translation", lhand_prop)],
+        )
+
+        fake_char = types.SimpleNamespace(
+            Name="Hero",
+            ActiveInput=True,
+            GetModel=lambda _id: None,
+            GetEffectorModel=lambda eid: {1: hips_model, 2: lfoot_model, 3: lhand_model}.get(eid),
+            GetCtrlRigModel=lambda _id: None,
+        )
+        namespace = {
+            "_WALK_IN_PLACE_MEMORY_STATE": {},
+            "WALK_IN_PLACE_PROPERTY_NAME": "MTM Walk In Place State",
+            "WALK_IN_PLACE_STATE_VERSION": 1,
+            "FBSystem": lambda: fake_system,
+            "FBPlayerControl": lambda: _FakePlayer(),
+            "FBTime": _FakeTime,
+            "FBLayerMode": _FakeLayerMode,
+            "FBPropertyType": types.SimpleNamespace(kFBPT_charptr="charptr"),
+            "FBBodyNodeId": types.SimpleNamespace(kFBReferenceNodeId=0, kFBHipsTranslationNodeId=1, kFBHipsNodeId=2),
+            "FBEffectorId": types.SimpleNamespace(kFBHipsEffectorId=1, kFBReferenceEffectorId=99),
+            "get_current_character": lambda: fake_char,
+            "get_current_control_set": lambda _c: None,
+            "picker_effector_ids": lambda _c, _aux=False: (1, 2, 3),
+            "all_auxiliary_models": lambda _c: (),
+            "character_source_state": lambda _c: ("control_rig", None),
+            "evaluate_scene": lambda: None,
+            "refresh_character_controls_walk_in_place_button": lambda _c=None: None,
+        }
+        _load_functions(
+            PICKER_PATH,
+            (
+                "component_name",
+                "same_component",
+                "model_identity",
+                "unique_models",
+                "delete_all_fcurve_keys",
+                "find_property",
+                "current_take_or_default",
+                "walk_in_place_state_property",
+                "read_walk_in_place_take_state",
+                "write_walk_in_place_take_state",
+                "is_walk_in_place_active",
+                "translation_sub_nodes",
+                "serialize_fcurve_keys",
+                "apply_serialized_key_attributes",
+                "evaluate_fcurve_at_ticks",
+                "fcurve_matches_wip_snapshot",
+                "restore_serialized_fcurve_keys",
+                "parent_world_rotation_matrix",
+                "rotate_vector_by_matrix",
+                "rotate_vector_by_transpose",
+                "walk_in_place_character_models",
+                "model_has_translation_keys",
+                "sub_node_fcurve_if_keyed",
+                "_read_translation_prop_vector",
+                "is_override_animation_layer",
+                "_override_probe_sample_ticks",
+                "_evaluate_player_at_ticks",
+                "probe_override_layer_keyed_axes",
+                "model_horizontal_span",
+                "choose_driver_model",
+                "evaluate_driver_world_xz_delta",
+                "interpolate_trajectory_xz",
+                "enable_walk_in_place",
+                "disable_walk_in_place",
+                "toggle_walk_in_place",
+            ),
+            namespace,
+        )
+
+        # Must not raise AssertionError from _GuardedOverrideSubNode on HipsEffector (unkeyed on L1)
+        self.assertTrue(namespace["enable_walk_in_place"](fake_char, fake_take))
+        self.assertTrue(namespace["is_walk_in_place_active"](fake_char, fake_take))
+        # Layer 0 HipsEffector Z locked to 0 while Y height (94.0) preserved
+        fake_system.LocalTime = _FakeTime(30000)
+        fake_take.SetCurrentLayer(0)
+        self.assertEqual(94.0, hips_prop._axis_layer_curves[1][0].Keys[0].Value)
+        self.assertEqual(0.0, hips_prop._axis_layer_curves[2][0].Keys[1].Value)
+        # Toggle off cleanly restores Layer 0 without touching unkeyed Override nodes
+        self.assertFalse(namespace["toggle_walk_in_place"](fake_char, fake_take))
+        self.assertEqual(100.0, hips_prop._axis_layer_curves[2][0].Keys[1].Value)
+        self.assertEqual(94.0, hips_prop._axis_layer_curves[1][0].Keys[0].Value)
+
+    def test_standalone_character_controls_walk_in_place_script_is_self_contained(self):
+        standalone_path = os.path.join(SCRIPTS_ROOT, "CharacterControlsWalkInPlaceStandalone.py")
+        self.assertTrue(os.path.isfile(standalone_path))
+        with open(standalone_path, "r", encoding="utf-8") as stream:
+            source = stream.read()
+        tree = ast.parse(source, standalone_path)
+        imported_modules = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    imported_modules.add(alias.name.split(".")[0])
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                imported_modules.add(node.module.split(".")[0])
+        self.assertNotIn("mobu_tools_manager", imported_modules)
+        self.assertNotIn("CustomFullBodyBonePicker", imported_modules)
+        self.assertIn("<svg", source)
+        self.assertIn("def probe_override_layer_keyed_axes", source)
 
 
 if __name__ == "__main__":

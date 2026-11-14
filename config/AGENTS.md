@@ -37,6 +37,9 @@
   - For root menubar tabs (e.g., topbar menus), use the official SDK `FBMenuManager().InsertBefore(None, "Help", name)` contract. Passing `None` as the menu path registers a native C++ root menu with `tooldesktop.dll`. Never call `QMainWindow.menuBar()` or mutate Qt `QMenuBar` directly on MotionBuilder's main window, which causes `tooldesktop.dll` Access Violation crashes.
 - **Animation, Character & Story Systems**:
   - Safely validate Takes (`FBTake`), Animation Layers (`FBAnimationLayer`), Story Tracks (`FBStoryTrack`), and Characterization nodes (`FBCharacter`) before property assignment or keyframing.
+  - **Animation Layers & Override Safety (MB 2024–2027)**:
+    - Never access `.KeyCount`, `.FCurve`, or `.IsKey()` on unkeyed `FBAnimationNode` sub-nodes while `take.GetCurrentLayer()` points to an unverified `Override` / `OverridePassthrough` layer; reading them lazily allocates a `(0, 0, 0)` override curve that blocks `BaseAnimation`. Use non-mutating `layer.Mute` diffing / Layer-0 key probing first.
+    - Never call `GetAnimationToPlay()` while `take.GetCurrentLayer() > 0` (hangs indefinitely), nor `node.ReadData()` or `FBFCurve.Parents` / `GetOwnedCount()` (C++ crash/hang).
 
 ## 4. Codex & Antigravity MotionBuilder Bridges
 
@@ -80,6 +83,9 @@
   - Structure test names using `MethodName_StateUnderTest_ExpectedBehavior` and adhere to the Arrange, Act, Assert pattern.
 - **Execution Modes**:
   - **Headless Mode**: Run offline unit tests via `py -m unittest discover -s tests -v` (and `mobupy.exe` for PySide-dependent tests) or MotionBuilder batch mode (`motionbuilder.exe -batch -File <test_runner.py>`).
+  - **Batch Watchdog Requirement (Mandatory)**:
+    - NEVER invoke `motionbuilder.exe -batch` directly without a hard timeout watchdog. Use `powershell -ExecutionPolicy Bypass -File Scripts/tests/run_mobu_batch.ps1 -File <test_runner.py>` (default `20 s` limit), or launch via `Start-Process ... -PassThru`, enforce a bounded wait (`WaitForExit(20000)` / 20–30 s per test script), and terminate ONLY that spawned `$p.Id` via `Stop-Process -Id $p.Id -Force` on timeout (never kill unrelated interactive `motionbuilder.exe` sessions).
+    - Check license/hang failure immediately via the wrapper output (`TIMEOUT_KILLED`) rather than letting background batch runs wait indefinitely.
   - **Live Bridge Mode**: Run integration and scene-dependent tests against an open MotionBuilder instance via `antigravity_mobu_client.py` or `CodexMotionBuilderBridge.py`.
 - **Test Isolation & Scene Cleanliness**:
   - Use isolated temporary scenes (`FBApplication().FileNew()`), temporary FBX assets, and temporary export folders. Never overwrite live user scenes or production assets during automated tests.

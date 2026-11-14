@@ -184,6 +184,13 @@ These areas require live checks and should receive focused tests when modified.
   `antigravity_mobu_client.py` (`-suspendMessages`) and
   `AntigravityMotionBuilderBridge.py` re-enable flow; added automated live suite
   `Scripts/tests/live_integration_suite.py` + `Scripts/tests/run_live_mobu_tests.py`.
+- Walk-In-Place Override-layer & batch-watchdog pass (2026-11-14): fixed
+  `CustomFullBodyBonePicker.py` and `CharacterControlsWalkInPlaceStandalone.py`
+  so unkeyed `Override`/`OverridePassthrough` layers never allocate `(0, 0, 0)`
+  override FCurves via `.KeyCount`/`.FCurve`/`.IsKey()` (using Layer-0 key probing
+  and `layer.Mute` diffing instead); added `Scripts/tests/run_mobu_batch.ps1`
+  20 s watchdog wrapper and documented both rules in `AGENTS.md`,
+  `config/AGENTS.md`, and `docs/TESTING.md`.
 - Local documentation links must be verified after all edits.
 
 Do not infer that code tests passed from this documentation pass.

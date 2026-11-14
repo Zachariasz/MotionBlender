@@ -2887,14 +2887,250 @@ def sub_node_fcurve_if_keyed(node):
     return None
 
 
-def model_horizontal_span(model, anchor_ticks):
-    if not model_has_translation_keys(model):
+def _read_translation_prop_vector(prop):
+    try:
+        data = prop.Data
+        return (float(data[0]), float(data[1]), float(data[2]))
+    except Exception:
+        return None
+
+
+def is_override_animation_layer(take, layer_index):
+    if take is None or int(layer_index) <= 0:
+        return False
+    get_layer = getattr(take, "GetLayer", None)
+    if not callable(get_layer):
+        return False
+    try:
+        layer = get_layer(int(layer_index))
+    except Exception:
+        return False
+    if layer is None:
+        return False
+    mode = getattr(layer, "LayerMode", None)
+    layer_mode_enum = globals().get("FBLayerMode")
+    if layer_mode_enum is None or mode is None:
+        return False
+    override_modes = tuple(
+        getattr(layer_mode_enum, attr)
+        for attr in ("kFBLayerModeOverride", "kFBLayerModeOverridePassthrough")
+        if hasattr(layer_mode_enum, attr)
+    )
+    return mode in override_modes
+
+
+def _override_probe_sample_ticks(take, anchor_ticks):
+    ticks_list = [int(anchor_ticks)]
+    try:
+        span = take.LocalTimeSpan
+        start_t = int(span.GetStart().Get())
+        end_t = int(span.GetStop().Get())
+        if end_t > start_t:
+            for step in range(5):
+                tick = start_t + ((end_t - start_t) * step) // 4
+                if tick not in ticks_list:
+                    ticks_list.append(int(tick))
+        elif start_t not in ticks_list:
+            ticks_list.append(int(start_t))
+    except Exception:
+        pass
+    return ticks_list
+
+
+def _evaluate_player_at_ticks(player, ticks, one_frame_ticks):
+    system = FBSystem()
+    try:
+        cur_t = int(system.LocalTime.Get())
+    except Exception:
+        cur_t = None
+    if cur_t == ticks and one_frame_ticks:
+        bump = FBTime()
+        if hasattr(bump, "Set"):
+            bump.Set(int(ticks + one_frame_ticks))
+        player.Goto(bump)
+        evaluate_scene()
+    target = FBTime()
+    if hasattr(target, "Set"):
+        target.Set(int(ticks))
+    else:
+        target = FBTime(int(ticks))
+    player.Goto(target)
+    evaluate_scene()
+
+
+def probe_override_layer_keyed_axes(take, layer_index, models, anchor_ticks):
+    """Safely detect keyed translation axes on an Override layer without touching its FCurves.
+
+    Accessing .KeyCount / .FCurve on an unkeyed Override-layer FBAnimationNode lazily
+    allocates an empty (0, 0, 0) curve in MotionBuilder, overriding BaseAnimation.
+    """
+    if not is_override_animation_layer(take, layer_index):
+        return None
+    player_cls = globals().get("FBPlayerControl")
+    fb_time_cls = globals().get("FBTime")
+    if not callable(player_cls) or fb_time_cls is None:
+        return None
+    try:
+        player = player_cls()
+        if not callable(getattr(player, "Goto", None)):
+            return None
+    except Exception:
+        return None
+
+    try:
+        layer_count = max(1, int(take.GetLayerCount()))
+        layers = [take.GetLayer(idx) for idx in range(layer_count)]
+    except Exception:
+        return None
+    if layer_index >= len(layers) or any(layer is None for layer in layers):
+        return None
+
+    model_props = []
+    for model in models:
+        prop = find_property(model, "Lcl Translation")
+        if prop is not None and _read_translation_prop_vector(prop) is not None:
+            model_props.append((model, prop))
+    if not model_props:
+        return {}
+
+    target_layer = layers[layer_index]
+    orig_mutes = [bool(getattr(layer, "Mute", False)) for layer in layers]
+    orig_weights = [float(getattr(layer, "Weight", 100.0)) for layer in layers]
+    try:
+        orig_layer = int(take.GetCurrentLayer())
+    except Exception:
+        orig_layer = 0
+    try:
+        orig_ticks = int(FBSystem().LocalTime.Get())
+    except Exception:
+        orig_ticks = None
+    try:
+        one_frame_ticks = int(FBTime(0, 0, 0, 1).Get())
+    except Exception:
+        one_frame_ticks = 0
+
+    sample_ticks = _override_probe_sample_ticks(take, anchor_ticks)
+    keyed_axes = {id(model): set() for model, _prop in model_props}
+    try:
+        for idx in range(1, layer_count):
+            layers[idx].Mute = True if idx > layer_index else orig_mutes[idx]
+        target_layer.Weight = 100.0
+
+        unmuted_samples = []
+        target_layer.Mute = False
+        for ticks in sample_ticks:
+            _evaluate_player_at_ticks(player, ticks, one_frame_ticks)
+            unmuted_samples.append([_read_translation_prop_vector(prop) for _m, prop in model_props])
+
+        muted_samples = []
+        target_layer.Mute = True
+        for ticks in sample_ticks:
+            _evaluate_player_at_ticks(player, ticks, one_frame_ticks)
+            muted_samples.append([_read_translation_prop_vector(prop) for _m, prop in model_props])
+
+        for sample_u, sample_m in zip(unmuted_samples, muted_samples):
+            for idx_m, (model, _prop) in enumerate(model_props):
+                vec_u = sample_u[idx_m]
+                vec_m = sample_m[idx_m]
+                if vec_u is None or vec_m is None:
+                    continue
+                for ax in range(3):
+                    if abs(vec_u[ax] - vec_m[ax]) > 1e-4:
+                        keyed_axes[id(model)].add(ax)
+
+        for idx in range(1, layer_count):
+            layers[idx].Mute = (idx != layer_index)
+        target_layer.Weight = 100.0
+        take.SetCurrentLayer(0)
+
+        for model, prop in model_props:
+            model_axes = keyed_axes[id(model)]
+            if len(model_axes) >= 3:
+                continue
+            sub_nodes = translation_sub_nodes(model)
+            if sub_nodes is None:
+                continue
+            for ax in range(3):
+                if ax in model_axes:
+                    continue
+                fcurve0 = sub_node_fcurve_if_keyed(sub_nodes[ax])
+                if fcurve0 is None:
+                    continue
+                try:
+                    keys0 = list(fcurve0.Keys)
+                except Exception:
+                    keys0 = []
+                if not keys0:
+                    continue
+                key0 = keys0[0]
+                try:
+                    t0_ticks = int(key0.Time.Get())
+                    old_val = float(key0.Value)
+                except Exception:
+                    continue
+                _evaluate_player_at_ticks(player, t0_ticks, one_frame_ticks)
+                base_vec = _read_translation_prop_vector(prop)
+                if base_vec is None:
+                    continue
+                base_ax = base_vec[ax]
+                max_delta = 0.0
+                nudged = False
+                try:
+                    for step in (10.0, -10.0):
+                        key0.Value = old_val + step
+                        if abs(float(key0.Value) - (old_val + step)) > 1e-3:
+                            break
+                        nudged = True
+                        _evaluate_player_at_ticks(player, t0_ticks, one_frame_ticks)
+                        cur_vec = _read_translation_prop_vector(prop)
+                        if cur_vec is not None:
+                            delta = abs(cur_vec[ax] - base_ax)
+                            if delta > max_delta:
+                                max_delta = delta
+                        if max_delta >= 0.05:
+                            break
+                finally:
+                    try:
+                        key0.Value = old_val
+                        _evaluate_player_at_ticks(player, t0_ticks, one_frame_ticks)
+                    except Exception:
+                        pass
+                if nudged and max_delta < 0.05:
+                    model_axes.add(ax)
+    finally:
+        for idx in range(1, layer_count):
+            try:
+                layers[idx].Mute = orig_mutes[idx]
+                layers[idx].Weight = orig_weights[idx]
+            except Exception:
+                pass
+        try:
+            take.SetCurrentLayer(orig_layer)
+        except Exception:
+            pass
+        if orig_ticks is not None:
+            try:
+                _evaluate_player_at_ticks(player, orig_ticks, one_frame_ticks)
+            except Exception:
+                pass
+    return keyed_axes
+
+
+def model_horizontal_span(model, anchor_ticks, allowed_axes=None):
+    if allowed_axes is None and not model_has_translation_keys(model):
+        return 0.0
+    if allowed_axes is not None and not allowed_axes:
         return 0.0
     sub_nodes = translation_sub_nodes(model)
     if sub_nodes is None:
         return 0.0
     rot = parent_world_rotation_matrix(model)
-    curves = [sub_node_fcurve_if_keyed(node) for node in sub_nodes]
+    curves = [
+        sub_node_fcurve_if_keyed(sub_nodes[i])
+        if (allowed_axes is None or i in allowed_axes)
+        else None
+        for i in range(3)
+    ]
     times = set()
     for curve in curves:
         if curve is None:
@@ -2922,25 +3158,37 @@ def model_horizontal_span(model, anchor_ticks):
     return max_dist
 
 
-def choose_driver_model(candidates, anchor_ticks):
+def choose_driver_model(candidates, anchor_ticks, layer_keyed_axes=None):
     best_model = None
     best_span = 1e-4
     for model in candidates:
-        if not model_has_translation_keys(model):
-            continue
-        span = model_horizontal_span(model, anchor_ticks)
+        if layer_keyed_axes is not None:
+            axes = layer_keyed_axes.get(id(model))
+            if not axes:
+                continue
+            span = model_horizontal_span(model, anchor_ticks, allowed_axes=axes)
+        else:
+            if not model_has_translation_keys(model):
+                continue
+            span = model_horizontal_span(model, anchor_ticks)
         if span > best_span:
             best_span = span
             best_model = model
     return best_model
 
 
-def evaluate_driver_world_xz_delta(driver_model, driver_rot, driver_base_local, ticks):
+def evaluate_driver_world_xz_delta(driver_model, driver_rot, driver_base_local, ticks, allowed_axes=None):
     sub_nodes = translation_sub_nodes(driver_model)
     if sub_nodes is None:
         return 0.0, 0.0
     cur_local = tuple(
-        evaluate_fcurve_at_ticks(sub_node_fcurve_if_keyed(sub_nodes[i]), ticks, driver_base_local[i])
+        evaluate_fcurve_at_ticks(
+            sub_node_fcurve_if_keyed(sub_nodes[i])
+            if (allowed_axes is None or i in allowed_axes)
+            else None,
+            ticks,
+            driver_base_local[i],
+        )
         for i in range(3)
     )
     delta_local = (
@@ -3015,7 +3263,22 @@ def enable_walk_in_place(character=None, take=None):
         except Exception:
             pass
     try:
+        candidate_models = unique_models(
+            [
+                model
+                for candidates, group_models in primary_groups
+                for model in list(candidates) + list(group_models)
+            ]
+        )
         for layer_index in range(layer_count):
+            layer_keyed_axes = None
+            if layer_index > 0:
+                layer_keyed_axes = probe_override_layer_keyed_axes(
+                    take, layer_index, candidate_models, anchor_ticks
+                )
+                if layer_keyed_axes is not None and not any(layer_keyed_axes.values()):
+                    continue
+
             try:
                 take.SetCurrentLayer(layer_index)
             except Exception:
@@ -3023,27 +3286,50 @@ def enable_walk_in_place(character=None, take=None):
 
             layer_entry = {"models": {}, "trajectories": {}}
             for driver_candidates, group_models in primary_groups:
-                driver = choose_driver_model(driver_candidates, anchor_ticks)
+                driver = choose_driver_model(
+                    driver_candidates, anchor_ticks, layer_keyed_axes=layer_keyed_axes
+                )
                 if driver is None:
                     continue
+                driver_axes = (
+                    layer_keyed_axes.get(id(driver))
+                    if layer_keyed_axes is not None
+                    else None
+                )
                 driver_nodes = translation_sub_nodes(driver)
                 if driver_nodes is None:
                     continue
                 driver_rot = parent_world_rotation_matrix(driver)
                 driver_base_local = tuple(
-                    evaluate_fcurve_at_ticks(sub_node_fcurve_if_keyed(driver_nodes[i]), anchor_ticks, 0.0)
+                    evaluate_fcurve_at_ticks(
+                        sub_node_fcurve_if_keyed(driver_nodes[i])
+                        if (driver_axes is None or i in driver_axes)
+                        else None,
+                        anchor_ticks,
+                        0.0,
+                    )
                     for i in range(3)
                 )
 
                 # Collect all key timestamps across the driver and group models BEFORE mutating any curve
                 all_group_times = set()
                 for group_model in [driver] + list(group_models):
-                    if not model_has_translation_keys(group_model):
+                    g_axes = (
+                        layer_keyed_axes.get(id(group_model))
+                        if layer_keyed_axes is not None
+                        else None
+                    )
+                    if layer_keyed_axes is not None:
+                        if not g_axes:
+                            continue
+                    elif not model_has_translation_keys(group_model):
                         continue
                     g_nodes = translation_sub_nodes(group_model)
                     if g_nodes is None:
                         continue
                     for i in range(3):
+                        if g_axes is not None and i not in g_axes:
+                            continue
                         fcurve = sub_node_fcurve_if_keyed(g_nodes[i])
                         if fcurve is not None:
                             try:
@@ -3058,7 +3344,7 @@ def enable_walk_in_place(character=None, take=None):
                 driver_xz_by_tick = {}
                 for tick in sorted_driver_times:
                     dx, dz = evaluate_driver_world_xz_delta(
-                        driver, driver_rot, driver_base_local, tick
+                        driver, driver_rot, driver_base_local, tick, allowed_axes=driver_axes
                     )
                     trajectory.append([int(tick), float(dx), float(dz)])
                     driver_xz_by_tick[int(tick)] = (float(dx), float(dz))
@@ -3067,7 +3353,15 @@ def enable_walk_in_place(character=None, take=None):
                     model_name = component_name(model)
                     if not model_name or model_name in layer_entry["models"]:
                         continue
-                    if not model_has_translation_keys(model):
+                    model_axes = (
+                        layer_keyed_axes.get(id(model))
+                        if layer_keyed_axes is not None
+                        else None
+                    )
+                    if layer_keyed_axes is not None:
+                        if not model_axes:
+                            continue
+                    elif not model_has_translation_keys(model):
                         continue
                     sub_nodes = translation_sub_nodes(model)
                     if sub_nodes is None:
@@ -3078,7 +3372,11 @@ def enable_walk_in_place(character=None, take=None):
                     saved_curves = {}
                     wip_curves = {}
                     for axis_index, axis_name in enumerate(axis_names):
-                        fcurve = sub_node_fcurve_if_keyed(sub_nodes[axis_index])
+                        fcurve = (
+                            sub_node_fcurve_if_keyed(sub_nodes[axis_index])
+                            if (model_axes is None or axis_index in model_axes)
+                            else None
+                        )
                         saved_curves[axis_name] = serialize_fcurve_keys(fcurve)
 
                     # Compute local deltas at every key timestamp on this model
@@ -3108,7 +3406,11 @@ def enable_walk_in_place(character=None, take=None):
 
                     is_primary_driver = same_component(model, driver)
                     for axis_index, axis_name in enumerate(axis_names):
-                        fcurve = sub_node_fcurve_if_keyed(sub_nodes[axis_index])
+                        fcurve = (
+                            sub_node_fcurve_if_keyed(sub_nodes[axis_index])
+                            if (model_axes is None or axis_index in model_axes)
+                            else None
+                        )
                         if fcurve is None:
                             wip_curves[axis_name] = []
                             continue
@@ -3256,6 +3558,8 @@ def disable_walk_in_place(character=None, take=None):
                     if axis_name not in saved_curves:
                         continue
                     axis_saved = saved_curves[axis_name]
+                    if not axis_saved and layer_index > 0 and is_override_animation_layer(take, layer_index):
+                        continue
                     fcurve = (
                         sub_node_fcurve_if_keyed(sub_nodes[axis_index])
                         if not axis_saved
