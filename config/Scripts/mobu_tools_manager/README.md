@@ -60,11 +60,13 @@ only **Quick Favorites...** and **Export Diagnostics**. The Python Tools menu
 also receives dynamic **Start / Stop Codex Bridge** and **Start / Stop
 Antigravity Bridge** actions while it is visible.
 
-The Viewer toolbar includes **Fast Render** followed by an **Export** split
-control. **Fast Render** captures the active take from the current Viewer camera
-to a QuickTime Animation (`.mov`) movie, matching the active camera's grid
-visibility (`ShowGrid`/`ViewShowGrid`). **Export** writes the configured
-hierarchy objects to FBX; its narrow down-arrow opens scene-specific settings
+The Viewer toolbar includes **Fast Render** followed by an **Export Single** /
+**Export All** split control. **Fast Render** captures the active take from the
+current Viewer camera to a QuickTime Animation (`.mov`) movie, matching the
+active camera's grid visibility (`ShowGrid`/`ViewShowGrid`). **Export Single**
+exports only the active take for the configured hierarchy objects to
+`<folder>/<take_name>.fbx` in the saved export folder, while **Export All**
+exports all takes according to the configured take settings; the narrow down-arrow opens scene-specific settings
 for the destination folder/file, one-take-per-file behavior, and the exact
 hierarchy objects to include. These custom toolbar controls do not accept
 keyboard focus, so Enter remains available to the active MotionBuilder context
@@ -488,8 +490,9 @@ is a Viewer toolbar action for creating QuickTime Animation (`.mov`) preview vid
 **Viewer FBX Export** (`scene.export_fbx`, implemented in `features/export_fbx.py` and `exporting/`)
 is a Viewer toolbar split control for exporting scene hierarchy objects to FBX files:
 
-- Located 25 px to the right of the Fast Render button with a touching narrow down-arrow button.
-- Clicking the main **Export** button exports the configured objects to FBX using `FBMotionFileExportOptions` (`kFBSelectedModels`).
+- Located 25 px to the right of the Fast Render button as a touching control group: `[Export Single][Export All][▼]`.
+- Clicking **Export Single** exports only the active take (`system.CurrentTake`) for the configured objects to `<folder>/<take_name>.fbx` in the saved export folder, ignoring **Save one take per file** (`OneTakePerFile = False`).
+- Clicking **Export All** exports all takes for the configured objects to FBX using `FBMotionFileExportOptions` (`kFBSelectedModels`) or `FBFbxOptions` (`FileSave` when **Include mesh** is enabled).
 - Clicking the narrow down-arrow opens the scene-specific **Export Settings** dialog to configure the destination folder, FBX file name, one-take-per-file toggle, and exact checked hierarchy models.
 - Settings are persisted as custom properties on a root-level `ExportPreset` model Null that is serialized and force-selected into the export set, ensuring configuration travels with the FBX file.
 - Preserves and restores the user's pre-export model selection on both success and failure.
@@ -514,7 +517,8 @@ to the left of (before) the **Help** option.
   - **Start / Stop Codex Bridge**: Toggles `developer.codex_bridge`.
   - **Start / Stop Antigravity Bridge**: Toggles `developer.antigravity_bridge`.
   - **Fast Render (Active Take)**: Dispatches `animation.render_side_front`.
-  - **Export FBX...**: Dispatches `scene.export_fbx`.
+  - **Export FBX (Single Take)**: Dispatches `scene.export_fbx` with `{"single_take": True}`.
+  - **Export FBX (All Takes)**: Dispatches `scene.export_fbx`.
   - **Reload Tools Manager**: Safely restarts the tools manager runtime.
 - **Event Handling**: Listens to clicks via `menu.OnMenuActivate.Add(callback)` and
   cleans up deterministically when stopped or reloaded.

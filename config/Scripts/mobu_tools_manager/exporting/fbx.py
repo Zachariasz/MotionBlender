@@ -4,6 +4,7 @@ from __future__ import absolute_import
 
 import json
 import os
+import re
 
 
 SETTINGS_OBJECT_NAME = "MOBU_TOOLS_MANAGER_EXPORT_SETTINGS"
@@ -438,7 +439,62 @@ def resolve_models(scene, model_names):
     return tuple(all_models), tuple(resolved), missing
 
 
-def export_fbx(system, application, sdk, settings=None):
+_INVALID_FILENAME_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
+
+
+def _single_take_output_path(settings, system):
+    current_take = getattr(system, "CurrentTake", None)
+    if current_take is None:
+        raise RuntimeError(
+            "No active take is available for single-take export."
+        )
+    take_name = str(getattr(current_take, "Name", "") or "").strip()
+    sanitized = _INVALID_FILENAME_CHARS.sub("_", take_name).strip(" .")
+    file_name = _fbx_file_name(sanitized or settings.file_name)
+    return os.path.abspath(os.path.join(settings.folder, file_name))
+
+
+def _select_single_take(options, system):
+    current_take = getattr(system, "CurrentTake", None)
+    if current_take is None:
+        raise RuntimeError("No active take is available for single-take export.")
+    current_name = str(getattr(current_take, "Name", "") or "")
+    scene = getattr(system, "Scene", None)
+    scene_takes = tuple(getattr(scene, "Takes", ()) or ())
+    take_count = int(options.GetTakeCount())
+
+    current_index = None
+    if len(scene_takes) == take_count:
+        for index, take in enumerate(scene_takes):
+            if take is current_take or take == current_take:
+                current_index = index
+                break
+
+    matched = 0
+    for index in range(take_count):
+        if current_index is not None:
+            selected = index == current_index
+        else:
+            take_name = str(options.GetTakeName(index) or "")
+            selected = bool(current_name) and take_name == current_name
+        options.SetTakeSelect(index, selected)
+        if selected:
+            matched += 1
+
+    if take_count > 0 and matched == 0:
+        raise RuntimeError(
+            "Could not locate the active take for single-take export: "
+            + current_name
+        )
+
+
+def export_fbx(system, application, sdk, settings=None, single_take=False):
+    """Export configured hierarchy models to FBX for all takes or the active take.
+
+    When ``single_take`` is True, only ``system.CurrentTake`` is selected for
+    export and written as ``<take_name>.fbx`` inside ``settings.folder``,
+    ignoring ``settings.one_take_per_file``.
+    """
     settings = settings or read_settings(system, application, sdk)
     if not settings.folder:
         raise RuntimeError("Set an export folder in Export Settings.")
@@ -449,6 +505,10 @@ def export_fbx(system, application, sdk, settings=None):
     if not settings.model_names:
         raise RuntimeError(
             "Select at least one hierarchy object in Export Settings."
+        )
+    if single_take and getattr(system, "CurrentTake", None) is None:
+        raise RuntimeError(
+            "No active take is available for single-take export."
         )
 
     # Store the preset on a scene Null and force that Null into the selected
@@ -468,7 +528,11 @@ def export_fbx(system, application, sdk, settings=None):
             "None of the configured hierarchy objects are available."
         )
 
-    output_path = settings.output_path
+    output_path = (
+        _single_take_output_path(settings, system)
+        if single_take
+        else settings.output_path
+    )
     additional_components = []
     if settings.include_mesh:
         scene = system.Scene
@@ -604,6 +668,9 @@ def export_fbx(system, application, sdk, settings=None):
                 except Exception:
                     pass
 
+            if single_take:
+                _select_single_take(options, system)
+
             if not bool(application.FileSave(output_path, options)):
                 raise RuntimeError(
                     "MotionBuilder did not complete the FBX save."
@@ -611,9 +678,12 @@ def export_fbx(system, application, sdk, settings=None):
             return (output_path,)
         options = sdk.FBMotionFileExportOptions(output_path)
         options.ModelSelection = sdk.FBModelSelection.kFBSelectedModels
-        options.OneTakePerFile = bool(settings.one_take_per_file)
-        options.AddPrefix = bool(settings.one_take_per_file)
+        one_take_per_file = False if single_take else bool(settings.one_take_per_file)
+        options.OneTakePerFile = one_take_per_file
+        options.AddPrefix = one_take_per_file
         options.FileCreation = sdk.FBFileCreation.kFBOverwrite
+        if single_take:
+            _select_single_take(options, system)
         if not bool(options.IsValid()):
             raise RuntimeError(
                 "MotionBuilder rejected the FBX export path or take settings."
@@ -622,7 +692,7 @@ def export_fbx(system, application, sdk, settings=None):
             raise RuntimeError(
                 "MotionBuilder did not complete the FBX export."
             )
-        if settings.one_take_per_file:
+        if one_take_per_file:
             paths = [
                 str(options.GetTakeFilePath(index) or "")
                 for index in range(int(options.GetTakeCount()))

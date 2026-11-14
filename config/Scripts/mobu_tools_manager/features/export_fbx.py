@@ -33,9 +33,16 @@ def _show_settings(context, sdk):
 def execute(context, invocation=None):
     sdk = _sdk_module()
     try:
-        if bool((invocation or {}).get("show_settings")):
+        invocation = invocation or {}
+        if bool(invocation.get("show_settings")):
             return _show_settings(context, sdk)
-        paths = export_fbx(context.system, context.application, sdk)
+        single_take = bool(invocation.get("single_take"))
+        paths = export_fbx(
+            context.system,
+            context.application,
+            sdk,
+            single_take=single_take,
+        )
     except Exception as error:
         sdk.FBMessageBox(TOOL_NAME, str(error), "OK")
         return ()

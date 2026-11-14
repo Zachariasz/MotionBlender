@@ -18,6 +18,7 @@ ID_ANTIGRAVITY_BRIDGE = 95270104
 ID_FAST_RENDER = 95270105
 ID_EXPORT_FBX = 95270106
 ID_RELOAD_MANAGER = 95270107
+ID_EXPORT_FBX_SINGLE = 95270108
 
 _CONTROLLER = None
 
@@ -96,7 +97,8 @@ class MotionBlenderMenuController(object):
             ("Start / Stop Codex Bridge", ID_CODEX_BRIDGE),
             ("Start / Stop Antigravity Bridge", ID_ANTIGRAVITY_BRIDGE),
             ("Fast Render (Active Take)", ID_FAST_RENDER),
-            ("Export FBX...", ID_EXPORT_FBX),
+            ("Export FBX (Single Take)", ID_EXPORT_FBX_SINGLE),
+            ("Export FBX (All Takes)", ID_EXPORT_FBX),
             ("Reload Tools Manager", ID_RELOAD_MANAGER),
         ]
         for caption, item_id in items_to_add:
@@ -118,6 +120,11 @@ class MotionBlenderMenuController(object):
                 self._toggle_bridge("developer.antigravity_bridge")
             elif item_id == ID_FAST_RENDER:
                 self._dispatch_feature("animation.render_side_front")
+            elif item_id == ID_EXPORT_FBX_SINGLE:
+                self._dispatch_feature(
+                    "scene.export_fbx",
+                    invocation={"single_take": True},
+                )
             elif item_id == ID_EXPORT_FBX:
                 self._dispatch_feature("scene.export_fbx")
             elif item_id == ID_RELOAD_MANAGER:
@@ -139,13 +146,21 @@ class MotionBlenderMenuController(object):
             except Exception:
                 pass
 
-    def _dispatch_feature(self, feature_id):
+    def _dispatch_feature(self, feature_id, invocation=None):
         if self.manager and hasattr(self.manager, "dispatch"):
-            self.manager.dispatch(feature_id)
+            if invocation is None:
+                self.manager.dispatch(feature_id)
+            else:
+                self.manager.dispatch(feature_id, invocation=invocation)
         else:
             try:
                 import mobu_tools_manager
-                mobu_tools_manager.dispatch(feature_id)
+                if invocation is None:
+                    mobu_tools_manager.dispatch(feature_id)
+                else:
+                    mobu_tools_manager.dispatch(
+                        feature_id, invocation=invocation
+                    )
             except Exception:
                 pass
 

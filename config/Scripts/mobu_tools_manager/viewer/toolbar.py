@@ -22,13 +22,17 @@ BUTTON_WIDTH = 78
 BUTTON_GAP = 14
 EXPORT_GAP = 25
 EXPORT_BUTTON_OBJECT_NAME = "mobu_tools_manager_export_fbx"
+EXPORT_SINGLE_BUTTON_OBJECT_NAME = "mobu_tools_manager_export_fbx_single"
 EXPORT_SETTINGS_OBJECT_NAME = "mobu_tools_manager_export_fbx_settings"
-EXPORT_BUTTON_TEXT = "Export"
-EXPORT_BUTTON_WIDTH = 58
+EXPORT_SINGLE_BUTTON_TEXT = "Export Single"
+EXPORT_SINGLE_BUTTON_WIDTH = 88
+EXPORT_BUTTON_TEXT = "Export All"
+EXPORT_BUTTON_WIDTH = 72
 EXPORT_SETTINGS_WIDTH = 20
 CONTAINER_WIDTH = (
     BUTTON_WIDTH
     + EXPORT_GAP
+    + EXPORT_SINGLE_BUTTON_WIDTH
     + EXPORT_BUTTON_WIDTH
     + EXPORT_SETTINGS_WIDTH
 )
@@ -199,6 +203,7 @@ class ViewerToolbarController(QtCore.QObject):
         self.ui_context = ui_context
         self.container = None
         self.button = None
+        self.export_single_button = None
         self.export_button = None
         self.export_settings_button = None
         self.viewer_host = None
@@ -327,6 +332,7 @@ class ViewerToolbarController(QtCore.QObject):
         container = self.container
         self.container = None
         self.button = None
+        self.export_single_button = None
         self.export_button = None
         self.export_settings_button = None
         if not _valid(container):
@@ -366,6 +372,23 @@ class ViewerToolbarController(QtCore.QObject):
 
         layout.addSpacing(EXPORT_GAP)
 
+        export_single_button = QtWidgets.QToolButton(container)
+        export_single_button.setObjectName(EXPORT_SINGLE_BUTTON_OBJECT_NAME)
+        export_single_button.setAccessibleName(EXPORT_SINGLE_BUTTON_TEXT)
+        export_single_button.setText(EXPORT_SINGLE_BUTTON_TEXT)
+        export_single_button.setAutoRaise(True)
+        export_single_button.setFocusPolicy(_qt_value("NoFocus", "FocusPolicy"))
+        export_single_button.setFixedSize(
+            EXPORT_SINGLE_BUTTON_WIDTH, control_height
+        )
+        export_single_button.setStyleSheet(BUTTON_STYLE)
+        export_single_button.setToolTip(
+            "Export only the current take for the configured hierarchy "
+            "objects as <take>.fbx in the saved export folder."
+        )
+        export_single_button.clicked.connect(self._run_export_single)
+        layout.addWidget(export_single_button)
+
         export_button = QtWidgets.QToolButton(container)
         export_button.setObjectName(EXPORT_BUTTON_OBJECT_NAME)
         export_button.setAccessibleName(EXPORT_BUTTON_TEXT)
@@ -375,7 +398,7 @@ class ViewerToolbarController(QtCore.QObject):
         export_button.setFixedSize(EXPORT_BUTTON_WIDTH, control_height)
         export_button.setStyleSheet(BUTTON_STYLE)
         export_button.setToolTip(
-            "Export the configured hierarchy objects to FBX."
+            "Export all takes for the configured hierarchy objects to FBX."
         )
         export_button.clicked.connect(self._run_export)
         layout.addWidget(export_button)
@@ -394,6 +417,7 @@ class ViewerToolbarController(QtCore.QObject):
 
         self.container = container
         self.button = button
+        self.export_single_button = export_single_button
         self.export_button = export_button
         self.export_settings_button = settings_button
 
@@ -435,6 +459,7 @@ class ViewerToolbarController(QtCore.QObject):
         if (
             not _valid(self.container)
             or not _valid(self.button)
+            or not _valid(self.export_single_button)
             or not _valid(self.export_button)
             or not _valid(self.export_settings_button)
         ):
@@ -443,6 +468,7 @@ class ViewerToolbarController(QtCore.QObject):
         try:
             self.button.setEnabled(self.manager.is_enabled(FEATURE_ID))
             export_enabled = self.manager.is_enabled(EXPORT_FEATURE_ID)
+            self.export_single_button.setEnabled(export_enabled)
             self.export_button.setEnabled(export_enabled)
             self.export_settings_button.setEnabled(export_enabled)
             self.container.show()
@@ -498,15 +524,30 @@ class ViewerToolbarController(QtCore.QObject):
         finally:
             self._schedule_refresh()
 
-    def _run_export(self):
+    def _dispatch_export(self, button, invocation=None):
         try:
-            self.export_button.setEnabled(False)
+            button.setEnabled(False)
         except Exception:
             pass
         try:
-            self.manager.dispatch(EXPORT_FEATURE_ID)
+            if invocation is None:
+                self.manager.dispatch(EXPORT_FEATURE_ID)
+            else:
+                self.manager.dispatch(
+                    EXPORT_FEATURE_ID,
+                    invocation=invocation,
+                )
         finally:
             self._schedule_refresh()
+
+    def _run_export_single(self):
+        self._dispatch_export(
+            self.export_single_button,
+            invocation={"single_take": True},
+        )
+
+    def _run_export(self):
+        self._dispatch_export(self.export_button)
 
     def _open_export_settings(self):
         self.manager.dispatch(
