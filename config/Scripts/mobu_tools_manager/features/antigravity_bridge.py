@@ -777,6 +777,7 @@ class AntigravityMotionBuilderBridgeService(object):
                 "__name__": "__antigravity_mobu_command__",
                 "BRIDGE": bridge_context,
                 "bridge": bridge_context,
+                "stop": bridge_context.stop,
                 "set_result": bridge_context.set_result,
                 "bridge_log": bridge_context.log,
                 "capture_viewport": bridge_context.capture_viewport,

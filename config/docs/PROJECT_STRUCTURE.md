@@ -59,6 +59,7 @@ Scripts/mobu_tools_manager/
 ├── fcurves/
 ├── story/
 ├── viewer/
+├── exporting/
 └── quick_favorites/
 ```
 
@@ -130,8 +131,14 @@ Story-specific commands and manager-owned native UI integration:
 
 ### `viewer/`
 
-Manager-owned Viewer toolbar controls. The current controller owns the Fast
-Render button and reattaches it safely across native UI rebuilds.
+Manager-owned Viewer toolbar controls. The controller owns the Fast Render button
+and FBX Export split button/menu and reattaches them safely across native UI
+rebuilds.
+
+### `exporting/`
+
+FBX export orchestration, preset persistence on Null properties, and take-range
+export helpers used by the Viewer toolbar FBX Export control.
 
 ### `quick_favorites/`
 

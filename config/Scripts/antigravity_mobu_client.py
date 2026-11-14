@@ -160,7 +160,6 @@ class AntigravityBridgeClient(object):
         os.replace(temp_path, final_path)
 
         deadline = time.time() + timeout
-        prefix = "%s_%s_%x" % (stamp, name, int(time.time() * 1000) & 0xFFFF)
         stem = os.path.splitext(base_name)[0]
 
         while time.time() < deadline:
@@ -235,7 +234,7 @@ class AntigravityBridgeClient(object):
 
     def stop(self, timeout=5.0):
         """Requests graceful bridge shutdown."""
-        return self.send_command("stop()\nset_result('stopped')\n", name="stop", timeout=timeout)
+        return self.send_command("bridge.stop()\nset_result('stopped')\n", name="stop", timeout=timeout)
 
     def launch_motionbuilder(
         self,
@@ -278,7 +277,9 @@ class AntigravityBridgeClient(object):
             }
 
         import subprocess
-        args = [exe, "-File", bridge_script]
+        # MotionBuilder accepts a startup script positionally (not via -File);
+        # -suspendMessages suppresses interactive modal popups during launch.
+        args = [exe, "-suspendMessages", bridge_script]
         try:
             proc = subprocess.Popen(args)
         except Exception as e:

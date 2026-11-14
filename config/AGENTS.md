@@ -14,7 +14,7 @@
 
 ## 3. MotionBuilder Python & SDK Standards (MB 2024–2027)
 - **Environment & Type Safety**:
-  - Write clean Python 3 code with standard type hints. Utilize `pyfbsdk-stubs` / `motionbuilder-stubs` for IDE autocompletion and static analysis.
+  - Write clean Python 3 code with standard type hints. When `pyfbsdk-stubs` / `motionbuilder-stubs` are installed, use them for IDE autocompletion and optional static analysis.
   - Handle exceptions explicitly; never catch-and-silence critical `pyfbsdk` or system exceptions without logging.
 - **Main UI Thread Execution Safety**:
   - `pyfbsdk` is non-thread-safe. All SDK calls MUST execute strictly on MotionBuilder's main UI thread.
@@ -36,7 +36,7 @@
   - Use the manager's shared Qt event observer and an owned, bounded single-shot startup retry. On shutdown or invalidation, stop timers, unregister observers, detach the owned container, and queue it for deletion. Do not call nested `processEvents()` to force attachment.
   - For root menubar tabs (e.g., topbar menus), use the official SDK `FBMenuManager().InsertBefore(None, "Help", name)` contract. Passing `None` as the menu path registers a native C++ root menu with `tooldesktop.dll`. Never call `QMainWindow.menuBar()` or mutate Qt `QMenuBar` directly on MotionBuilder's main window, which causes `tooldesktop.dll` Access Violation crashes.
 - **Animation, Character & Story Systems**:
-  - Safely validate Takes (`FBTake`), Animation Layers (`FBAAnimationLayer`), Story Tracks (`FBStoryTrack`), and Characterization nodes (`FBCharacter`) before property assignment or keyframing.
+  - Safely validate Takes (`FBTake`), Animation Layers (`FBAnimationLayer`), Story Tracks (`FBStoryTrack`), and Characterization nodes (`FBCharacter`) before property assignment or keyframing.
 
 ## 4. Codex & Antigravity MotionBuilder Bridges
 
@@ -69,23 +69,23 @@
     - When executing live verification, viewport captures, scene probes, or script testing, Antigravity MUST verify bridge connection first (`py antigravity_mobu_client.py ping`).
     - If MotionBuilder is closed, offline, or crashed, Antigravity MUST automatically start MotionBuilder with the Antigravity Bridge payload:
       `py antigravity_mobu_client.py launch`
-      (or `Start-Process "C:\Program Files\Autodesk\MotionBuilder 2026\bin\x64\motionbuilder.exe" -ArgumentList "-File", "W:\Repo\MotionBlender\config\Scripts\AntigravityMotionBuilderBridge.py"`)
+      (or `Start-Process "C:\Program Files\Autodesk\MotionBuilder 2026\bin\x64\motionbuilder.exe" -ArgumentList "-suspendMessages", "W:\Repo\MotionBlender\config\Scripts\AntigravityMotionBuilderBridge.py"`)
     - Wait for the bridge heartbeat (`is_alive() == True`) before sending commands.
     - If MotionBuilder crashes during a test run, detect the crash, automatically relaunch MotionBuilder with the bridge, and resume verification cleanly.
 
 
 ## 5. Automated Testing & Verification Gates
 - **Test Suite Structure**:
-  - Maintain all automated scripts and unit tests under the root `Tests/` directory.
+  - Maintain all automated scripts and unit tests under `Scripts/tests/`.
   - Structure test names using `MethodName_StateUnderTest_ExpectedBehavior` and adhere to the Arrange, Act, Assert pattern.
 - **Execution Modes**:
-  - **Headless Mode**: Run standalone logic, pipeline tools, and pure Python verification using MotionBuilder in batch mode (`motionbuilder.exe -batch -File <test_runner.py>`).
+  - **Headless Mode**: Run offline unit tests via `py -m unittest discover -s tests -v` (and `mobupy.exe` for PySide-dependent tests) or MotionBuilder batch mode (`motionbuilder.exe -batch -File <test_runner.py>`).
   - **Live Bridge Mode**: Run integration and scene-dependent tests against an open MotionBuilder instance via `antigravity_mobu_client.py` or `CodexMotionBuilderBridge.py`.
 - **Test Isolation & Scene Cleanliness**:
   - Use isolated temporary scenes (`FBApplication().FileNew()`), temporary FBX assets, and temporary export folders. Never overwrite live user scenes or production assets during automated tests.
   - Reset scene state in test teardowns.
 - **Verification Criteria**:
-  - Run static analysis (`flake8`, `ruff`, or `mypy` with MotionBuilder stubs) for type and syntax verification.
+  - Verify syntax/compilation with `py -m compileall -q mobu_tools_manager` (and run `flake8`, `ruff`, or `mypy` when configured in the environment).
   - Validate scene evaluation, object destruction (no memory leaks or dangling C++ references), and undo stack integrity.
   - Native-toolbar tests must cover delayed UI creation, native row destruction/rebuild, stable-pane reattachment, duplicate prevention, exact placement and styling, and complete controller cleanup.
   - If a script execution or test fails after a code change, make at most ONE targeted attempt to fix it. If it fails again, stop, analyze logs, and report findings instead of entering a retry loop.
@@ -95,7 +95,7 @@
 
 Before modifying code:
 
-- Read `README.md` and `docs/PROJECT_MAP.md`.
+- Read `README.md` and `docs/PROJECT_STRUCTURE.md`.
 - For bridge work, read `docs/ANTIGRAVITY_BRIDGE.md` and `docs/CODEX_BRIDGE.md`.
 - For native toolbar or PySide integration, read
   `Scripts/MOBU_TOOLS_MANAGER_GUIDE.md`.

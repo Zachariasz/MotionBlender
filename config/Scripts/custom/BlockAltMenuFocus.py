@@ -7,10 +7,9 @@ TOOL_NAME = "Block Alt Menu Focus"
 def _show_error(details):
     """Display error details."""
     try:
-        from mobu_tools_manager import show_error_dialog
-        show_error_dialog(TOOL_NAME, details)
+        from pyfbsdk import FBMessageBox
+        FBMessageBox(TOOL_NAME, str(details), "OK")
     except Exception:
-        # Fallback to console output if dialog not available
         print("[{}] Error:".format(TOOL_NAME))
         print(details)
 
@@ -26,9 +25,9 @@ def stop_existing_controller():
     return disable(FEATURE_ID)
 
 def get_block_alt_menu_focus_controller():
-    """Retrieve the service controller for Block Alt Menu Focus."""
-    from mobu_tools_manager.features.block_alt_menu_focus import _SERVICE
-    return _SERVICE
+    """Retrieve the manager-tracked status for Block Alt Menu Focus."""
+    from mobu_tools_manager import get_manager
+    return get_manager().feature_status(FEATURE_ID)
 
 def run_with_error_dialog():
     """Run the feature with error handling."""

@@ -5,8 +5,12 @@ FEATURE_ID = "input.ctrl_wheel_frame_scrub"
 TOOL_NAME = "Ctrl Wheel Frame Scrub Startup"
 
 def _show_error(details):
-    from mobu_tools_manager import show_error_dialog
-    show_error_dialog(TOOL_NAME, details)
+    try:
+        from pyfbsdk import FBMessageBox
+        FBMessageBox(TOOL_NAME, str(details), "OK")
+    except Exception:
+        print("[{}] Error:".format(TOOL_NAME))
+        print(details)
 
 def start_ctrl_wheel_frame_scrub():
     from mobu_tools_manager import dispatch, enable

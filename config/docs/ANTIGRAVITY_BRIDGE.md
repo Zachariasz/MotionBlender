@@ -117,35 +117,35 @@ Bridge Root   : W:\Repo\MotionBlender\config\Scripts\.antigravity_mobu_bridge
 
 ### 2. Evaluate Expression (`eval`)
 ```powershell
-python antigravity_mobu_client.py eval "FBSystem().Scene.RootModel.Children[0].Name"
+py antigravity_mobu_client.py eval "FBSystem().Scene.RootModel.Children[0].Name"
 ```
 
 ### 3. Execute Script File (`exec`)
 ```powershell
-python antigravity_mobu_client.py exec my_debug_script.py
+py antigravity_mobu_client.py exec my_debug_script.py
 ```
 
 ### 4. Capture Viewport Snapshot (`capture`)
 ```powershell
-python antigravity_mobu_client.py capture --output viewport_test.png
+py antigravity_mobu_client.py capture --output viewport_test.png
 ```
 
 ### 5. Probe Scene & Animation (`probe`)
 ```powershell
 # Probe general scene overview (take, FPS, selected objects, cameras)
-python antigravity_mobu_client.py probe scene
+py antigravity_mobu_client.py probe scene
 
 # Probe selected models and their transform values (translation, rotation, scale)
-python antigravity_mobu_client.py probe selected
+py antigravity_mobu_client.py probe selected
 
 # Probe selected models' FCurves and key counts
-python antigravity_mobu_client.py probe fcurves
+py antigravity_mobu_client.py probe fcurves
 ```
 
 ### 6. Raw JSON Output (`--json`)
 All commands support `--json` for direct parsing by automated tools or agent subagents:
 ```powershell
-python antigravity_mobu_client.py probe scene --json
+py antigravity_mobu_client.py probe scene --json
 ```
 
 ---
@@ -159,6 +159,7 @@ Commands executed in the bridge receive a rich set of built-ins:
 | `BRIDGE` / `bridge` | `AntigravityCommandContext` instance. |
 | `set_result(value)` | Marks explicit JSON-serializable return value. |
 | `bridge_log(*values)` | Logs to command output and prints to stdout. |
+| `stop()` / `bridge.stop()` | Requests graceful stop on the next bridge poll tick. |
 | `capture_viewport(output_path=None, width=1920, height=1080)` | Captures active viewport snapshot to PNG. |
 | `get_scene_summary()` | Returns current take name, frame range, FPS, selected models, total models count, character count, camera names. |
 | `get_selected_transforms()` | Returns translation, rotation, and scaling for all selected models. |

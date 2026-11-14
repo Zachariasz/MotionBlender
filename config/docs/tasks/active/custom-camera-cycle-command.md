@@ -70,11 +70,11 @@ Included:
 | File | Change | Verification |
 | --- | --- | --- |
 | `docs/tasks/active/custom-camera-cycle-command.md` | Task handoff created. | Not applicable |
-| `Scripts/mobu_tools_manager/viewer/camera_cycle.py` | Direct-SDK custom-camera cycling helper. | Focused test not run |
-| `Scripts/mobu_tools_manager/features/camera_cycle.py` | Native command entrypoint. | Catalog test not run |
-| `Scripts/mobu_tools_manager/viewer/toolbar.py` | Public active Viewer camera-label accessor. | Viewer test not run |
-| `Scripts/mobu_tools_manager/catalog.py` | Added `viewer.cycle_custom_camera`. | Catalog test not run |
-| `Scripts/tests/test_camera_cycle.py` | Focused camera-cycle coverage. | Not run; no local Python interpreter |
+| `Scripts/mobu_tools_manager/viewer/camera_cycle.py` | Direct-SDK custom-camera cycling helper (subsequently removed while blocked). | Removed |
+| `Scripts/mobu_tools_manager/features/camera_cycle.py` | Native command entrypoint (subsequently removed while blocked). | Removed |
+| `Scripts/mobu_tools_manager/viewer/toolbar.py` | Public active Viewer camera-label accessor. | Viewer test passed |
+| `Scripts/mobu_tools_manager/catalog.py` | Added `viewer.cycle_custom_camera` (subsequently removed while blocked). | Catalog test passed |
+| `Scripts/tests/test_camera_cycle.py` | Focused camera-cycle coverage (removed as orphaned test for absent modules). | Removed |
 | `Scripts/DebugSceneCameraViewport.py` | One-shot isolated live launcher. | Live check pending |
 | `Scripts/tests/test_catalog.py` | Catalog metadata assertion and feature count. | Not run; no local Python interpreter |
 | `Scripts/mobu_tools_manager/README.md` | Native feature inventory/count update. | Reviewed |

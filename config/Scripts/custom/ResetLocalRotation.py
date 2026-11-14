@@ -6,10 +6,11 @@ TOOL_NAME = "Reset Local Rotation"
 
 def _show_error(details):
     try:
-        from mobu_tools_manager import show_error_dialog
-        show_error_dialog(TOOL_NAME, details)
-    except Exception as e:
-        print("Error showing error dialog:", e)
+        from pyfbsdk import FBMessageBox
+        FBMessageBox(TOOL_NAME, str(details), "OK")
+    except Exception:
+        print("[{}] Error:".format(TOOL_NAME))
+        print(details)
 
 def reset_local_rotation():
     from mobu_tools_manager import dispatch

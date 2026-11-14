@@ -1,6 +1,6 @@
 # Project Status
 
-Snapshot date: **2026-08-31**
+Snapshot date: **2026-11-14**
 
 This file is a dated orientation aid. Code, the live catalog, and tests remain
 the source of truth.
@@ -9,13 +9,15 @@ the source of truth.
 
 - Primary package: `Scripts/mobu_tools_manager`.
 - Active startup: `PythonStartup/000_MobuToolsManagerBootstrap.py`.
-- Catalog: 65 features.
+- Catalog: 67 features.
 - Audited external/legacy/startup paths represented by the catalog: 56.
-- Manager-native catalog features: 42.
-- Package Python files excluding `__pycache__`: 118.
+- Manager-native catalog features: 44.
+- Legacy-adapted catalog features: 23.
+- Package Python files excluding `__pycache__`: 124.
 - Generated ActionScript wrappers within that count: 43.
-- Non-generated package Python modules: 73.
-- Offline `test_*.py` modules: 43.
+- Non-generated package Python modules: 81.
+- Offline `test_*.py` modules: 46.
+- Automated live integration suite: `Scripts/tests/run_live_mobu_tests.py` + `Scripts/tests/live_integration_suite.py`.
 - Active Codex Bridge: manager-native, on-demand, local file queue.
 - Active Antigravity Bridge: manager-native, main-thread execution queue and viewport capture.
 
@@ -32,6 +34,7 @@ the package filesystem. Update this section when any of those change.
 - `transform.precision`
 - `transform.scale_mouse_distance`
 - `fcurves.add_key`
+- `fcurves.sync_loop_tangents`
 - `objects.find_in_hierarchy`
 - `ui.quick_favorites`
 - `story.reset_selected_clips`
@@ -111,16 +114,17 @@ No dedicated focused offline behavior test currently covers:
 - Quick Favorites editor UI behavior;
 - Save Options Templates UI/menu lifecycle;
 - Story toolbar/context-menu controller lifecycle;
-- full Story reset/alignment behavior;
 - native TimeBar internal C++ marquee/range selection state (public SDK limitation in `selection.deselect_all`).
 
 These areas require live checks and should receive focused tests when modified.
 
 ## Workspace state observed during this documentation pass
 
-- The config directory was not a Git repository.
-- A standalone `python` command was not available in the Codex shell. The
-  bundled workspace CPython runtime is available for offline checks.
+- Both the workspace root (`w:\Repo\MotionBlender`) and `config/Scripts` have
+  Git repositories.
+- A standalone `python` command maps to the Microsoft Store alias in PowerShell
+  on this machine; Python 3.12 is invoked via `py`, and PySide-dependent tests
+  use MotionBuilder's `mobupy.exe`.
 - On 2026-08-24, the focused Viewer Display Menu test passed (8 tests),
   including native-action declarations and hide-before-trigger ordering. The
   full offline suite completed with 4 failures and 30 errors: the sandbox has
@@ -165,7 +169,22 @@ These areas require live checks and should receive focused tests when modified.
   were converted into thin compatibility launchers that delegate to the manager.
   New offline test suite `tests/test_p1_grid_and_reset.py` (8 tests) passes;
   live MotionBuilder verification remains outstanding.
-- Local documentation links must be verified after all files are created.
+- Audit & cleanup pass (2026-11-14): restored `stop()` in Antigravity Bridge,
+  updated stale launchers (`MotionBlenderTopBarMenu.py`, `BlockAltMenuFocus.py`,
+  `CtrlWheelFrameScrubStartupLauncher.py`, `ResetLocalRotation.py`), removed
+  orphaned `test_bionic_bridge.py`, `test_camera_cycle.py`, and
+  `generated_actions/Script32.py`, synchronized offline/PySide test suites
+  (`py` + `mobupy.exe`), and aligned documentation counts and active/archive
+  task handoffs.
+- Coverage & Live Suite pass (2026-11-14): fixed `PySide6`/`pyfbsdk` fake-module
+  compatibility so `mobupy.exe -m unittest discover -s tests` runs the full
+  offline suite cleanly; added `test_alt_wheel_preview_speed.py`,
+  `test_story_reset_clips.py`, `ManagerWindowQtTests`, `story_move_clips_to_zero`
+  subtrack/rollback tests, and `transform_precision` entrypoint test; fixed
+  `antigravity_mobu_client.py` (`-suspendMessages`) and
+  `AntigravityMotionBuilderBridge.py` re-enable flow; added automated live suite
+  `Scripts/tests/live_integration_suite.py` + `Scripts/tests/run_live_mobu_tests.py`.
+- Local documentation links must be verified after all edits.
 
 Do not infer that code tests passed from this documentation pass.
 

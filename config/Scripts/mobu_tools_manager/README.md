@@ -12,10 +12,10 @@ detailed lifecycle rules and migration contracts, see the
 
 ## Current scope
 
-The catalog currently contains 66 managed features:
+The catalog currently contains 67 managed features:
 
-- 43 use manager-native modules under `mobu_tools_manager`.
-- The remaining entries use the compile-once legacy adapter for scripts that
+- 44 use manager-native modules under `mobu_tools_manager`.
+- The remaining 23 entries use the compile-once legacy adapter for scripts that
   have not yet been migrated.
 - Features are grouped under Transform, FCurves, Objects/Scene,
   Animation/Story, Input/UI, Pickers, and Developer.
@@ -204,6 +204,7 @@ These catalog entries currently point directly at modules in `features/`:
 | `viewer.display_mode_menu` | resident service | `features/viewer_display_menu.py` |
 | `animation.playback_frame_mode_menu` | resident service | `features/playback_frame_mode.py` |
 | `fcurves.add_key` | command | `features/fcurve_add_key.py` |
+| `fcurves.sync_loop_tangents` | command | `features/fcurve_sync_loop_tangents.py` |
 | `objects.find_in_hierarchy` | command | `features/find_in_hierarchy.py` |
 | `ui.quick_favorites` | tool | `features/quick_favorites.py` |
 | `story.reset_selected_clips` | command | `features/story_reset_clips.py` |
