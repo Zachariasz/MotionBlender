@@ -11,6 +11,7 @@ from pyfbsdk import *
 import builtins
 import json
 import os
+import time
 import traceback
 
 try:
@@ -32,6 +33,8 @@ CHARACTER_CONTROLS_WIP_BUTTON_GAP = 6
 CHARACTER_CONTROLS_WIP_RIGHT_MARGIN = 4
 CHARACTER_CONTROLS_WIP_RETRY_MS = 500
 CHARACTER_CONTROLS_WIP_MAX_RETRIES = 60
+CHARACTER_CONTROLS_WIP_REFRESH_DEBOUNCE_MS = 45
+CHARACTER_CONTROLS_WIP_UNATTACHED_SCAN_COOLDOWN_S = 0.25
 CHARACTER_CONTROLS_WIP_BUILTIN_ATTR = "_mtm_character_controls_wip_controller"
 
 TOOLBAR_BUTTON_STYLE = (
@@ -75,6 +78,7 @@ WALK_IN_PLACE_SVG = """<svg width="20" height="20" viewBox="0 0 20 20" fill="non
 """
 
 _WALK_IN_PLACE_MEMORY_STATE = {}
+_WALK_IN_PLACE_ACTIVE_CACHE = {}
 _CHARACTER_CONTROLS_WIP_CONTROLLER = None
 _UNSET = object()
 
@@ -397,11 +401,24 @@ def write_walk_in_place_take_state(take, state):
         return False
     take_key = component_name(take) or str(id(take))
     _WALK_IN_PLACE_MEMORY_STATE[take_key] = state
+    active_cache = globals().setdefault("_WALK_IN_PLACE_ACTIVE_CACHE", {})
+    characters = state.get("characters")
+    active_keys = (
+        frozenset(
+            key for key, cs in characters.items()
+            if isinstance(cs, dict) and cs.get("active")
+        )
+        if isinstance(characters, dict)
+        else frozenset()
+    )
     prop = walk_in_place_state_property(take, create=True)
     if prop is None:
+        active_cache[(id(take), take_key)] = ("", active_keys)
         return True
     try:
-        prop.Data = json.dumps(state, separators=(",", ":"), sort_keys=True)
+        serialized = json.dumps(state, separators=(",", ":"), sort_keys=True)
+        prop.Data = serialized
+        active_cache[(id(take), take_key)] = (serialized, active_keys)
         return True
     except Exception:
         return True
@@ -415,6 +432,35 @@ def is_walk_in_place_active(character=None, take=None):
     char_key = component_name(character)
     if not char_key:
         return False
+    take_key = component_name(take) or str(id(take))
+    cache_key = (id(take), take_key)
+    active_cache = globals().setdefault("_WALK_IN_PLACE_ACTIVE_CACHE", {})
+    prop = walk_in_place_state_property(take, create=False)
+    raw_text = ""
+    if prop is not None:
+        try:
+            raw_text = str(prop.Data or "")
+        except Exception:
+            raw_text = ""
+    if raw_text:
+        cached_entry = active_cache.get(cache_key)
+        if cached_entry is not None and cached_entry[0] == raw_text:
+            return char_key in cached_entry[1]
+        try:
+            parsed = json.loads(raw_text)
+        except Exception:
+            parsed = None
+        characters = parsed.get("characters") if isinstance(parsed, dict) else None
+        active_keys = (
+            frozenset(
+                key for key, cs in characters.items()
+                if isinstance(cs, dict) and cs.get("active")
+            )
+            if isinstance(characters, dict)
+            else frozenset()
+        )
+        active_cache[cache_key] = (raw_text, active_keys)
+        return char_key in active_keys
     state = read_walk_in_place_take_state(take)
     char_state = state.get("characters", {}).get(char_key)
     return bool(isinstance(char_state, dict) and char_state.get("active"))
@@ -1628,11 +1674,9 @@ def _children_definition_controls_right(row_widget):
 class CharacterControlsWalkInPlaceController(QtCore.QObject):
     """Own reload-safe Walk-In-Place toggle button in native Character Controls."""
 
-    REFRESH_EVENTS = tuple(
+    HOST_LAYOUT_EVENTS = tuple(
         value
         for value in (
-            _qt_event_value("FocusIn"),
-            _qt_event_value("WindowActivate"),
             _qt_event_value("Show"),
             _qt_event_value("ShowToParent"),
             _qt_event_value("Hide"),
@@ -1640,10 +1684,19 @@ class CharacterControlsWalkInPlaceController(QtCore.QObject):
             _qt_event_value("ChildAdded"),
             _qt_event_value("ChildRemoved"),
             _qt_event_value("LayoutRequest"),
+        )
+        if value is not None
+    )
+    GLOBAL_STATE_EVENTS = tuple(
+        value
+        for value in (
+            _qt_event_value("FocusIn"),
+            _qt_event_value("WindowActivate"),
             _qt_event_value("MouseButtonRelease"),
         )
         if value is not None
     )
+    REFRESH_EVENTS = HOST_LAYOUT_EVENTS + GLOBAL_STATE_EVENTS
 
     def __init__(self, ui_context=None):
         QtCore.QObject.__init__(self)
@@ -1652,12 +1705,19 @@ class CharacterControlsWalkInPlaceController(QtCore.QObject):
         self.button = None
         self.character_controls_host = None
         self.refresh_pending = False
+        self._layout_refresh_needed = False
         self.started = False
         self.retry_attempts = 0
         self._installed_app_filter = False
+        self._last_unattached_scan_at = 0.0
+        self._last_positioned_layout = None
+        self._last_button_state = None
         self.retry_timer = QtCore.QTimer(self)
         self.retry_timer.setSingleShot(True)
         self.retry_timer.timeout.connect(self._on_retry_timeout)
+        self.refresh_timer = QtCore.QTimer(self)
+        self.refresh_timer.setSingleShot(True)
+        self.refresh_timer.timeout.connect(self._refresh)
 
     def _app(self):
         if self.ui_context is not None and hasattr(self.ui_context, "app"):
@@ -1677,6 +1737,7 @@ class CharacterControlsWalkInPlaceController(QtCore.QObject):
             return self
         self.started = True
         self.retry_attempts = 0
+        self._last_unattached_scan_at = 0.0
         if self.ui_context is not None and hasattr(self.ui_context, "add_event_observer"):
             self.ui_context.add_event_observer(self._on_ui_event)
         else:
@@ -1695,10 +1756,14 @@ class CharacterControlsWalkInPlaceController(QtCore.QObject):
             return
         self.started = False
         self.refresh_pending = False
-        try:
-            self.retry_timer.stop()
-        except Exception:
-            pass
+        self._layout_refresh_needed = False
+        for timer in (self.retry_timer, getattr(self, "refresh_timer", None)):
+            if timer is None:
+                continue
+            try:
+                timer.stop()
+            except Exception:
+                pass
         if self.ui_context is not None and hasattr(self.ui_context, "remove_event_observer"):
             try:
                 self.ui_context.remove_event_observer(self._on_ui_event)
@@ -1719,20 +1784,73 @@ class CharacterControlsWalkInPlaceController(QtCore.QObject):
         self._on_ui_event(watched, event)
         return QtCore.QObject.eventFilter(self, watched, event)
 
+    @staticmethod
+    def _widget_relates_to_host(widget, host):
+        if widget is None or host is None:
+            return False
+        if widget is host:
+            return True
+        current = widget
+        for _ in range(16):
+            if current is host:
+                return True
+            try:
+                current = current.parentWidget()
+            except Exception:
+                current = None
+            if current is None:
+                break
+        current = host
+        for _ in range(6):
+            try:
+                current = current.parentWidget()
+            except Exception:
+                current = None
+            if current is None:
+                break
+            if current is widget:
+                return True
+        return False
+
     def _on_ui_event(self, watched, event):
-        del watched
         try:
-            if event.type() in self.REFRESH_EVENTS:
-                self._schedule_refresh()
+            if watched is self.container or watched is self.button:
+                return False
+            event_type = event.type()
+            if event_type in self.HOST_LAYOUT_EVENTS:
+                host = self._current_character_controls_host()
+                if _valid_qt_widget(self.container) and _valid_qt_widget(host):
+                    if not self._widget_relates_to_host(watched, host):
+                        return False
+                self._schedule_refresh(layout=True)
+            elif event_type in self.GLOBAL_STATE_EVENTS:
+                host = self._current_character_controls_host()
+                if _valid_qt_widget(self.container) and _valid_qt_widget(host):
+                    is_host_event = self._widget_relates_to_host(watched, host)
+                    self._schedule_refresh(layout=is_host_event)
+                else:
+                    self._schedule_refresh(layout=True)
         except Exception:
             pass
         return False
 
-    def _schedule_refresh(self):
-        if not self.started or self.refresh_pending:
+    def _schedule_refresh(self, layout=True):
+        if not self.started:
+            return
+        if layout:
+            self._layout_refresh_needed = True
+        if self.refresh_pending:
             return
         self.refresh_pending = True
-        QtCore.QTimer.singleShot(0, self._refresh)
+        debounce_ms = int(globals().get("CHARACTER_CONTROLS_WIP_REFRESH_DEBOUNCE_MS", 45))
+        timer = getattr(self, "refresh_timer", None)
+        if timer is not None:
+            try:
+                timer.start(debounce_ms)
+                return
+            except Exception:
+                pass
+        QtCore.QTimer.singleShot(debounce_ms, self._refresh)
 
     def _schedule_retry(self):
         if not self.started or self.retry_timer.isActive():
@@ -1767,7 +1885,79 @@ class CharacterControlsWalkInPlaceController(QtCore.QObject):
         self.character_controls_host = None
         return None
 
+    def _extract_row_snapshot(self, row):
+        if not _visible_qt_widget(row):
+            return None
+        try:
+            if str(row.objectName() or "") == CHARACTER_CONTROLS_WIP_CONTAINER_NAME:
+                return None
+        except RuntimeError:
+            return None
+        if not _is_native_character_controls_widget(row):
+            return None
+        try:
+            tabs_right = _tabbar_definition_controls_right(row)
+            if tabs_right is None:
+                tabs_right = _children_definition_controls_right(row)
+            if tabs_right is None:
+                return None
+            host = row.parentWidget()
+            if not _valid_qt_widget(host):
+                return None
+            row_geometry = row.geometry()
+            row_snapshot = {
+                "x": int(row_geometry.x()),
+                "y": int(row_geometry.y()),
+                "tabs_right": int(tabs_right),
+                "row_height": max(1, int(row_geometry.height())),
+                "host_width": max(0, int(host.width())),
+            }
+            current_host = None
+            if _valid_qt_widget(self.container):
+                try:
+                    current_host = self.container.parentWidget()
+                except RuntimeError:
+                    current_host = None
+            if not _valid_qt_widget(self.container) or current_host is not host:
+                self._attach_controls(host, row_snapshot["row_height"])
+            self.character_controls_host = host
+            return row_snapshot
+        except RuntimeError:
+            self._detach_controls()
+            return None
+
+    def _find_row_within_host(self, host):
+        if not _visible_qt_widget(host):
+            return None
+        try:
+            direct_children = tuple(
+                child for child in host.children() if isinstance(child, QtWidgets.QWidget)
+            )
+        except Exception:
+            direct_children = ()
+        for child in direct_children:
+            snapshot = self._extract_row_snapshot(child)
+            if snapshot is not None:
+                return snapshot
+        try:
+            descendants = tuple(host.findChildren(QtWidgets.QWidget))
+        except Exception:
+            descendants = ()
+        for candidate in (host,) + descendants:
+            if candidate in direct_children:
+                continue
+            snapshot = self._extract_row_snapshot(candidate)
+            if snapshot is not None:
+                return snapshot
+        return None
+
     def _find_character_controls_row(self):
+        known_host = self._current_character_controls_host()
+        if known_host is not None:
+            snapshot = self._find_row_within_host(known_host)
+            if snapshot is not None:
+                return snapshot
+
         app = self._app()
         if app is None:
             return None
@@ -1776,58 +1966,33 @@ class CharacterControlsWalkInPlaceController(QtCore.QObject):
         except Exception:
             return None
         for top_level in top_levels:
-            if not _valid_qt_widget(top_level):
+            if not _visible_qt_widget(top_level):
+                continue
+            try:
+                top_labels = " ".join(_widget_label_candidates(top_level))
+            except Exception:
+                top_labels = ""
+            if (
+                "custom full body bone picker" in top_labels
+                or "customfullbodybonepicker" in top_labels
+            ):
                 continue
             try:
                 descendants = tuple(top_level.findChildren(QtWidgets.QWidget))
             except Exception:
                 descendants = ()
             for row in (top_level,) + descendants:
-                if not _visible_qt_widget(row):
-                    continue
-                try:
-                    if str(row.objectName() or "") == CHARACTER_CONTROLS_WIP_CONTAINER_NAME:
-                        continue
-                except RuntimeError:
-                    continue
-                if not _is_native_character_controls_widget(row):
-                    continue
-                try:
-                    tabs_right = _tabbar_definition_controls_right(row)
-                    if tabs_right is None:
-                        tabs_right = _children_definition_controls_right(row)
-                    if tabs_right is None:
-                        continue
-                    host = row.parentWidget()
-                    if not _valid_qt_widget(host):
-                        continue
-                    row_geometry = row.geometry()
-                    row_snapshot = {
-                        "x": int(row_geometry.x()),
-                        "y": int(row_geometry.y()),
-                        "tabs_right": int(tabs_right),
-                        "row_height": max(1, int(row_geometry.height())),
-                        "host_width": max(0, int(host.width())),
-                    }
-                    current_host = None
-                    if _valid_qt_widget(self.container):
-                        try:
-                            current_host = self.container.parentWidget()
-                        except RuntimeError:
-                            current_host = None
-                    if not _valid_qt_widget(self.container) or current_host is not host:
-                        self._attach_controls(host, row_snapshot["row_height"])
-                    self.character_controls_host = host
-                except RuntimeError:
-                    self._detach_controls()
-                    continue
-                return row_snapshot
+                snapshot = self._extract_row_snapshot(row)
+                if snapshot is not None:
+                    return snapshot
         return None
 
     def _detach_controls(self):
         container = self.container
         self.container = None
         self.button = None
+        self._last_positioned_layout = None
+        self._last_button_state = None
         if not _valid_qt_widget(container):
             return
         try:
@@ -1896,6 +2061,8 @@ class CharacterControlsWalkInPlaceController(QtCore.QObject):
 
         self.container = container
         self.button = button
+        self._last_positioned_layout = None
+        self._last_button_state = None
         self.sync_button_state()
         container.show()
         container.raise_()
@@ -1924,9 +2091,15 @@ class CharacterControlsWalkInPlaceController(QtCore.QObject):
                 0,
                 (int(row_snapshot["row_height"]) - int(self.container.height())) // 2,
             )
+            layout_key = (id(self.container), x_pos, y_pos)
+            visible_now = _visible_qt_widget(self.container)
+            if self._last_positioned_layout == layout_key and visible_now:
+                return
             self.container.move(x_pos, y_pos)
-            self.container.show()
+            if not visible_now:
+                self.container.show()
             self.container.raise_()
+            self._last_positioned_layout = layout_key
         except RuntimeError:
             self._detach_controls()
 
@@ -1936,12 +2109,18 @@ class CharacterControlsWalkInPlaceController(QtCore.QObject):
         if character is _UNSET:
             character = get_current_character()
         has_character = character is not None
-        active = is_walk_in_place_active(character) if has_character else False
+        active = bool(is_walk_in_place_active(character)) if has_character else False
+        desired_state = (id(self.button), bool(has_character), active)
+        if self._last_button_state == desired_state:
+            return
         try:
-            self.button.setEnabled(has_character)
-            self.button.blockSignals(True)
-            self.button.setChecked(bool(active))
-            self.button.blockSignals(False)
+            if self.button.isEnabled() != bool(has_character):
+                self.button.setEnabled(bool(has_character))
+            if bool(self.button.isChecked()) != active:
+                self.button.blockSignals(True)
+                self.button.setChecked(active)
+                self.button.blockSignals(False)
+            self._last_button_state = desired_state
         except RuntimeError:
             self._detach_controls()
 
@@ -1981,6 +2160,22 @@ class CharacterControlsWalkInPlaceController(QtCore.QObject):
 
     def _refresh(self):
         self.refresh_pending = False
+        layout_needed = self._layout_refresh_needed
+        self._layout_refresh_needed = False
+        if not self.started:
+            return
+        if not layout_needed and _valid_qt_widget(self.container) and _valid_qt_widget(self.button):
+            host = self._current_character_controls_host()
+            if _visible_qt_widget(host):
+                self.sync_button_state()
+                return
+        if not _valid_qt_widget(self.container) and self.retry_attempts >= CHARACTER_CONTROLS_WIP_MAX_RETRIES:
+            time_mod = globals().get("time")
+            now = time_mod.monotonic() if time_mod is not None else 0.0
+            cooldown = float(globals().get("CHARACTER_CONTROLS_WIP_UNATTACHED_SCAN_COOLDOWN_S", 0.25))
+            if now and (now - self._last_unattached_scan_at) < cooldown:
+                return
+            self._last_unattached_scan_at = now
         self.ensure_button()
 
 
@@ -2027,7 +2222,9 @@ def refresh_character_controls_walk_in_place_button(character=_UNSET):
         return
     try:
         if not _valid_qt_widget(getattr(controller, "button", None)):
-            controller.ensure_button()
+            # Do not force full topLevelWidgets() scans when Character Controls
+            # is closed; let bounded retries / Show events attach.
+            return
         controller.sync_button_state(character)
     except Exception:
         pass

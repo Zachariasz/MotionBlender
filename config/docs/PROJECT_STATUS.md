@@ -191,6 +191,15 @@ These areas require live checks and should receive focused tests when modified.
   and `layer.Mute` diffing instead); added `Scripts/tests/run_mobu_batch.ps1`
   20 s watchdog wrapper and documented both rules in `AGENTS.md`,
   `config/AGENTS.md`, and `docs/TESTING.md`.
+- Walk-In-Place UI & Picker performance optimization pass (2026-11-15): scoped
+  `CharacterControlsWalkInPlaceController` event filtering and row discovery to
+  the Character Controls host with a 45 ms debounce, unattached scan cooldown,
+  geometry/state no-op guards, and cached `_WALK_IN_PLACE_ACTIVE_CACHE` active-state
+  checks across both `CustomFullBodyBonePicker.py` and standalone
+  `CharacterControlsWalkInPlaceStandalone.py`; cached the Character Controls panel
+  in `read_keying_mode_from_ui()`, gated `FullBodyPickerWidget.on_refresh_timer()`
+  on visibility and visual signatures, and added offline regression coverage in
+  `tests/test_full_body_picker.py` (28 tests passing).
 - Local documentation links must be verified after all edits.
 
 Do not infer that code tests passed from this documentation pass.

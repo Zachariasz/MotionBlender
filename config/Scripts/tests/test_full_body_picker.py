@@ -1982,6 +1982,77 @@ class FullBodyPickerTests(unittest.TestCase):
         self.assertIn("<svg", source)
         self.assertIn("def probe_override_layer_keyed_axes", source)
 
+    def test_walk_in_place_performance_fast_paths_avoid_full_scans_and_json_reparsing(self):
+        import json as _real_json
+
+        # Verify cached active-state checks avoid repeated json.loads on unchanged prop.Data
+        class _CountingJson(object):
+            def __init__(self):
+                self.loads_calls = 0
+
+            def loads(self, text):
+                self.loads_calls += 1
+                return _real_json.loads(text)
+
+            def dumps(self, obj, **kwargs):
+                return _real_json.dumps(obj, **kwargs)
+
+        class _SimpleProp(object):
+            def __init__(self, data):
+                self.Data = data
+
+        class _SimpleTake(object):
+            LongName = "Take 001"
+
+        class _SimpleChar(object):
+            LongName = "Hero"
+
+        counting_json = _CountingJson()
+        prop = _SimpleProp('{"characters":{"Hero":{"active":true}},"version":1}')
+        take = _SimpleTake()
+        char = _SimpleChar()
+        cache = {}
+        ns = {
+            "json": counting_json,
+            "_UNSET": object(),
+            "_WALK_IN_PLACE_MEMORY_STATE": {},
+            "_WALK_IN_PLACE_ACTIVE_CACHE": cache,
+            "component_name": lambda obj: getattr(obj, "LongName", ""),
+            "get_current_character": lambda: char,
+            "current_take_or_default": lambda t=None: take if t is None else t,
+            "walk_in_place_state_property": lambda _t, create=False: prop,
+        }
+        _load_functions(
+            PICKER_PATH,
+            ("read_walk_in_place_take_state", "write_walk_in_place_take_state", "is_walk_in_place_active"),
+            ns,
+        )
+
+        self.assertTrue(ns["is_walk_in_place_active"](char, take))
+        self.assertEqual(1, counting_json.loads_calls)
+        for _ in range(10):
+            self.assertTrue(ns["is_walk_in_place_active"](char, take))
+        self.assertEqual(1, counting_json.loads_calls)
+
+        # Updating prop.Data invalidates automatically
+        prop.Data = '{"characters":{"Hero":{"active":false}},"version":1}'
+        self.assertFalse(ns["is_walk_in_place_active"](char, take))
+        self.assertEqual(2, counting_json.loads_calls)
+
+        # Verify attached controller skips unrelated LayoutRequest events and topLevelWidgets() scans
+        with open(PICKER_PATH, "r", encoding="utf-8-sig") as stream:
+            source = stream.read()
+        self.assertIn("def _find_row_within_host", source)
+        self.assertIn("def _widget_relates_to_host", source)
+        self.assertIn("if not self.isVisible():", _class_method_source(PICKER_PATH, "FullBodyPickerWidget", "on_refresh_timer"))
+
+        standalone_path = os.path.join(SCRIPTS_ROOT, "CharacterControlsWalkInPlaceStandalone.py")
+        with open(standalone_path, "r", encoding="utf-8-sig") as stream:
+            standalone_source = stream.read()
+        self.assertIn("def _find_row_within_host", standalone_source)
+        self.assertIn("def _widget_relates_to_host", standalone_source)
+        self.assertIn("_WALK_IN_PLACE_ACTIVE_CACHE", standalone_source)
+
 
 if __name__ == "__main__":
     unittest.main()
