@@ -633,6 +633,12 @@ def deselect_timeline(context):
                 pass
 
     _refresh_timeline_ui(context)
+    try:
+        from . import parent_child_timeline_keys
+
+        parent_child_timeline_keys.clear_selection()
+    except Exception:
+        pass
 
     return {
         "curves_deselected": curves_deselected,

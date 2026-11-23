@@ -47,6 +47,7 @@
       "objects.lock_camera": "{SHFT:F*DN}",
       "objects.parent_child_constraint": "{CTRL:P*DN}",
       "objects.parent_child_manage": "{ALT:P*DN}",
+      "objects.parent_child_timeline_keys": "",
       "objects.remove_namespace": "{ALT:N*DN}",
       "objects.remove_selected": "",
       "objects.rename_selected": "",
@@ -191,6 +192,9 @@
       "enabled": true
     },
     "objects.lock_camera": {
+      "enabled": true
+    },
+    "objects.parent_child_timeline_keys": {
       "enabled": true
     },
     "objects.remove_namespace": {

@@ -12,9 +12,9 @@ detailed lifecycle rules and migration contracts, see the
 
 ## Current scope
 
-The catalog currently contains 69 managed features:
+The catalog currently contains 70 managed features:
 
-- 46 use manager-native modules under `mobu_tools_manager`.
+- 47 use manager-native modules under `mobu_tools_manager`.
 - The remaining 23 entries use the compile-once legacy adapter for scripts that
   have not yet been migrated.
 - Features are grouped under Transform, FCurves, Objects/Scene,
@@ -126,6 +126,7 @@ Feature modules must not create competing lifecycle singletons in `builtins`.
 | [`interactions/`](interactions/) | Shared G/R/S state machine, input policy, constraints, numeric input, cursor, and overlay presentation. |
 | [`object_transforms/`](object_transforms/) | Viewer move/rotate/scale strategies, target snapshots, frozen axis guide, and HIK manipulation. |
 | [`fcurves/`](fcurves/) | Focused visible-channel discovery, direct key insertion, loop boundary tangent/value synchronization, key snapshots/mutation, view mapping, move/scale, and tangent operations. |
+| [`constraints/`](constraints/) | Parent/Child constraint discovery, offset/weight key inspection, time-shifting, deletion, and timeline visualization helpers. |
 | [`story/`](story/) | Story clip operations, settings, native toolbar integration, and native context-menu integration. |
 | [`viewer/`](viewer/) | Manager-owned controls positioned beside the native Viewer toolbar. |
 | [`quick_favorites/`](quick_favorites/) | Quick Favorites settings validation and editor UI. |
@@ -210,6 +211,7 @@ These catalog entries currently point directly at modules in `features/`:
 | `objects.find_in_hierarchy` | command | `features/find_in_hierarchy.py` |
 | `objects.parent_child_constraint` | command | `features/parent_child_constraint.py` |
 | `objects.parent_child_manage` | command | `features/parent_child_manage.py` |
+| `objects.parent_child_timeline_keys` | resident service | `features/parent_child_timeline_keys.py` |
 | `ui.quick_favorites` | tool | `features/quick_favorites.py` |
 | `story.reset_selected_clips` | command | `features/story_reset_clips.py` |
 | `story.move_selected_clips_to_zero` | command | `features/story_move_clips_to_zero.py` |

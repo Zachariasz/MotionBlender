@@ -1,6 +1,6 @@
 # Project Status
 
-Snapshot date: **2026-11-22**
+Snapshot date: **2026-11-23**
 
 This file is a dated orientation aid. Code, the live catalog, and tests remain
 the source of truth.
@@ -9,14 +9,14 @@ the source of truth.
 
 - Primary package: `Scripts/mobu_tools_manager`.
 - Active startup: `PythonStartup/000_MobuToolsManagerBootstrap.py`.
-- Catalog: 69 features.
+- Catalog: 70 features.
 - Audited external/legacy/startup paths represented by the catalog: 56.
-- Manager-native catalog features: 46.
+- Manager-native catalog features: 47.
 - Legacy-adapted catalog features: 23.
-- Package Python files excluding `__pycache__`: 130.
+- Package Python files excluding `__pycache__`: 132.
 - Generated ActionScript wrappers within that count: 45.
-- Non-generated package Python modules: 85.
-- Offline `test_*.py` modules: 48.
+- Non-generated package Python modules: 87.
+- Offline `test_*.py` modules: 49.
 - Automated live integration suite: `Scripts/tests/run_live_mobu_tests.py` + `Scripts/tests/live_integration_suite.py`.
 - Active Codex Bridge: manager-native, on-demand, local file queue.
 - Active Antigravity Bridge: manager-native, main-thread execution queue and viewport capture.
@@ -38,6 +38,7 @@ the package filesystem. Update this section when any of those change.
 - `objects.find_in_hierarchy`
 - `objects.parent_child_constraint`
 - `objects.parent_child_manage`
+- `objects.parent_child_timeline_keys`
 - `ui.quick_favorites`
 - `story.reset_selected_clips`
 - `story.move_selected_clips_to_zero`

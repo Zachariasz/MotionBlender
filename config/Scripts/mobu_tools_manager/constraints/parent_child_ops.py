@@ -92,6 +92,15 @@ def evaluate_scene(context, sdk=None):
         pass
 
 
+def _notify_timeline_keys_overlay():
+    try:
+        from ..features import parent_child_timeline_keys
+
+        parent_child_timeline_keys.refresh()
+    except Exception:
+        pass
+
+
 def resolve_reference_groups(constraint):
     constrained_index = None
     source_index = None
@@ -1004,6 +1013,7 @@ def create_or_attach_constraint(context, parent_model, child_model, keyed=False)
             raise
 
     evaluate_scene(context, sdk)
+    _notify_timeline_keys_overlay()
     return {
         "created": True,
         "created_new": created_new,
@@ -1093,6 +1103,7 @@ def unparent_at_current_frame(context, child_model, constraint=None):
         key_model_tr_at_time(sdk, child_model, now, local_t, local_r)
 
     evaluate_scene(context, sdk)
+    _notify_timeline_keys_overlay()
     return {
         "unparented": True,
         "constraint": constraint,
@@ -1137,6 +1148,7 @@ def key_constraint_offset(context, child_model, constraint=None):
         set_vector3_key(binding.offset_r_prop, now, offset_r)
 
     evaluate_scene(context, sdk)
+    _notify_timeline_keys_overlay()
     return {
         "keyed": True,
         "constraint": binding.constraint,
@@ -1226,4 +1238,5 @@ def bake_and_delete_constraint(context, child_model, constraint=None):
         constraint.FBDelete()
 
     evaluate_scene(context, sdk)
+    _notify_timeline_keys_overlay()
     return {"baked": True, "deleted": True, "child": child_model}
