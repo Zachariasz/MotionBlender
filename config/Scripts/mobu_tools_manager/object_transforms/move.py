@@ -7,16 +7,24 @@ from .targets import (
     FrozenAxisGuide,
     GLOBAL_AXES,
     add,
+    apply_constrained_translation,
     camera_axes,
     capture_targets,
+    closest_axis_param,
+    commit_constrained_offset_keys,
     current_camera,
     dot,
+    intersect_ray_plane,
+    inverse_view_proj,
     length,
     multiply,
     normalize,
     points_center,
+    restore_constrained_offset,
+    screen_ray,
     selection_center,
     set_world_translation,
+    snapshot_undo_properties,
     subtract,
     viewport_rect,
     viewport_units_per_pixel,
@@ -37,6 +45,7 @@ class ObjectMoveStrategy(object):
         self.view_up = [0.0, 1.0, 0.0]
         self.view_depth = [1.0, 0.0, 0.0]
         self.viewport = None
+        self.inv_view_proj = None
         self.units_per_pixel = 0.05
         self.segment_positions = {}
         self.last_direction = [1.0, 0.0, 0.0]
@@ -52,6 +61,7 @@ class ObjectMoveStrategy(object):
             self.camera
         )
         self.viewport = viewport_rect(self.widget, self.camera)
+        self.inv_view_proj = inverse_view_proj(self.camera)
         self.axis_guide.clear()
         self.units_per_pixel = viewport_units_per_pixel(
             self.camera,
@@ -73,7 +83,7 @@ class ObjectMoveStrategy(object):
         return True
 
     def undo_properties(self):
-        return ()
+        return snapshot_undo_properties(self.snapshots)
 
     def undo_models(self):
         models = [snapshot.model for snapshot in self.snapshots]
@@ -99,7 +109,9 @@ class ObjectMoveStrategy(object):
         self.begin_segment(session)
 
     def input_signature(self, session, payload):
-        cursor = payload.get("cursor", session.context.input.cursor_position())
+        cursor = payload.get("cursor")
+        if cursor is None:
+            cursor = session.context.input.cursor_position()
         return (
             round(float(cursor[0]), 3),
             round(float(cursor[1]), 3),
@@ -115,7 +127,9 @@ class ObjectMoveStrategy(object):
         return round(float(value) / float(increment)) * float(increment)
 
     def _raw_view_offset(self, session, payload):
-        cursor = payload.get("cursor", session.context.input.cursor_position())
+        cursor = payload.get("cursor")
+        if cursor is None:
+            cursor = session.context.input.cursor_position()
         delta_x = float(cursor[0] - session.segment_anchor[0])
         delta_y = float(cursor[1] - session.segment_anchor[1])
         units = self.units_per_pixel * session.precision_multiplier
@@ -134,7 +148,49 @@ class ObjectMoveStrategy(object):
             return snapshot.local_axes[self.constraint.axis]
         return list(GLOBAL_AXES[self.constraint.axis])
 
-    def _offset_for_snapshot(self, session, raw_offset, snapshot):
+    def _ray_pair(self, session, payload):
+        inv_vp = getattr(self, "inv_view_proj", None)
+        camera = getattr(self, "camera", None)
+        viewport = getattr(self, "viewport", None)
+        if inv_vp is None or viewport is None:
+            return None
+        cursor = payload.get("cursor")
+        if cursor is None:
+            cursor = session.context.input.cursor_position()
+        anchor = session.segment_anchor
+        precision = float(session.precision_multiplier)
+        effective_cursor = (
+            float(anchor[0]) + (float(cursor[0]) - float(anchor[0])) * precision,
+            float(anchor[1]) + (float(cursor[1]) - float(anchor[1])) * precision,
+        )
+        ray0 = screen_ray(camera, anchor, viewport, inv_vp)
+        ray1 = screen_ray(camera, effective_cursor, viewport, inv_vp)
+        if ray0 is None or ray1 is None:
+            return None
+        return ray0, ray1
+
+    def _free_view_offset(self, session, payload, raw_offset, plane_origin):
+        rays = self._ray_pair(session, payload)
+        if rays is not None:
+            ray0, ray1 = rays
+            p0 = intersect_ray_plane(ray0[0], ray0[1], plane_origin, self.view_depth)
+            p1 = intersect_ray_plane(ray1[0], ray1[1], plane_origin, self.view_depth)
+            if p0 is not None and p1 is not None:
+                offset = subtract(p1, p0)
+                if length(offset) > 0.000001:
+                    self.last_direction = normalize(offset, self.last_direction)
+                return offset
+        return raw_offset
+
+    def _offset_for_snapshot(
+        self,
+        session,
+        raw_offset,
+        snapshot,
+        free_offset=None,
+        rays=None,
+        base=None,
+    ):
         axis = self._axis_for(snapshot)
         numeric = session.numeric.value
         if numeric is not None:
@@ -150,10 +206,16 @@ class ObjectMoveStrategy(object):
                 axis,
                 GLOBAL_AXES[self.constraint.axis],
             )
+            if rays is not None and base is not None:
+                ray0, ray1 = rays
+                t0 = closest_axis_param(ray0[0], ray0[1], base, direction)
+                t1 = closest_axis_param(ray1[0], ray1[1], base, direction)
+                if t0 is not None and t1 is not None:
+                    return multiply(direction, t1 - t0)
             distance = dot(raw_offset, direction)
             return multiply(direction, distance)
 
-        return raw_offset
+        return raw_offset if free_offset is None else free_offset
 
     def _snap_target(self, session, snapshot, target):
         """Snap the complete displacement, never only the current segment."""
@@ -184,6 +246,22 @@ class ObjectMoveStrategy(object):
     def _targets(self, session, payload):
         raw_offset = self._raw_view_offset(session, payload)
         numeric_from_original = session.numeric.value is not None
+        rays = (
+            None
+            if numeric_from_original
+            else self._ray_pair(session, payload)
+        )
+        free_offset = None
+        if not numeric_from_original and self.constraint.axis is None:
+            plane_origin = points_center(
+                [self.segment_positions[item] for item in self.snapshots]
+            )
+            free_offset = self._free_view_offset(
+                session,
+                payload,
+                raw_offset,
+                plane_origin,
+            )
         targets = []
         for snapshot in self.snapshots:
             base = (
@@ -193,12 +271,32 @@ class ObjectMoveStrategy(object):
             )
             target = add(
                 base,
-                self._offset_for_snapshot(session, raw_offset, snapshot),
+                self._offset_for_snapshot(
+                    session,
+                    raw_offset,
+                    snapshot,
+                    free_offset=free_offset,
+                    rays=rays,
+                    base=base,
+                ),
             )
             if session.snap_active and not numeric_from_original:
                 target = self._snap_target(session, snapshot, target)
             targets.append(target)
         return tuple(targets)
+
+    def _sync_snapshot_currents(self, pairs):
+        use_hik = self.hik is not None and getattr(
+            self.hik,
+            "has_hik_targets",
+            False,
+        )
+        actual_fn = getattr(self.hik, "actual_translation", None) if use_hik else None
+        for snapshot, target in pairs:
+            if callable(actual_fn):
+                snapshot.current = actual_fn(snapshot, target)
+            else:
+                snapshot.current = list(target)
 
     def preview(self, session, payload):
         targets = self._targets(session, payload)
@@ -207,21 +305,42 @@ class ObjectMoveStrategy(object):
         pairs = tuple(zip(self.snapshots, targets))
         for snapshot, target in pairs:
             if self.hik is None or not self.hik.handles(snapshot):
-                set_world_translation(snapshot.model, target)
+                if getattr(snapshot, "constraint_binding", None) is not None:
+                    apply_constrained_translation(snapshot, target)
+                else:
+                    set_world_translation(snapshot.model, target)
         evaluated = (
             self.hik.apply_translation(pairs)
             if self.hik is not None
             else False
         )
-        for snapshot, target in zip(self.snapshots, targets):
-            snapshot.current = list(target)
+        self._sync_snapshot_currents(pairs)
         self.last_targets = tuple(list(target) for target in targets)
         return False if evaluated else None
 
     def commit(self, session):
+        commit_constrained_offset_keys(
+            self.context, self.snapshots, key_translation=True
+        )
         return None
 
     def restart_from_original(self, session):
+        restored_any = False
+        for snapshot in self.snapshots:
+            if getattr(snapshot, "constraint_binding", None) is not None:
+                restore_constrained_offset(snapshot, translation=True)
+                restored_any = True
+        if restored_any and all(
+            getattr(s, "constraint_binding", None) is not None
+            for s in self.snapshots
+        ):
+            self._sync_snapshot_currents(
+                tuple((s, list(s.original)) for s in self.snapshots)
+            )
+            self.last_targets = tuple(list(s.original) for s in self.snapshots)
+            self.axis_guide.clear()
+            self.context.evaluation.request()
+            return
         self._restore_targets(
             tuple(list(snapshot.original) for snapshot in self.snapshots)
         )
@@ -254,15 +373,17 @@ class ObjectMoveStrategy(object):
             self.hik.restore()
         for snapshot, target in pairs:
             if self.hik is None or not self.hik.handles(snapshot):
-                set_world_translation(snapshot.model, target)
+                if getattr(snapshot, "constraint_binding", None) is not None:
+                    apply_constrained_translation(snapshot, target)
+                else:
+                    set_world_translation(snapshot.model, target)
         evaluated = (
             self.hik.apply_translation(pairs)
             if self.hik is not None
             else False
         )
-        for snapshot, target in pairs:
-            snapshot.current = list(target)
-        self.last_targets = tuple(list(target) for target in targets)
+        self._sync_snapshot_currents(pairs)
+        self.last_targets = tuple(list(snapshot.current) for snapshot in self.snapshots)
         self.axis_guide.clear()
         if not evaluated:
             self.context.evaluation.request()

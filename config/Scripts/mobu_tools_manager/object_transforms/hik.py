@@ -5,6 +5,7 @@ from __future__ import absolute_import
 from .targets import (
     model_vector,
     set_world_translation,
+    world_translation,
 )
 
 
@@ -20,7 +21,6 @@ KEYING_SELECTION = "selection"
 
 BODY_PART_NODE_NAMES = {
     "hips": (
-        "kFBReferenceNodeId",
         "kFBHipsNodeId",
         "kFBHipsTranslationNodeId",
     ),
@@ -295,7 +295,7 @@ def _infer_body_part_name(model, hint=""):
         return "head"
     if any(token in text for token in ("spine", "chest", "waist")):
         return "chest"
-    if any(token in text for token in ("hips", "reference")):
+    if any(token in text for token in ("hips",)):
         return "hips"
     return None
 
@@ -502,6 +502,7 @@ class HIKIndex(object):
                         "character": character,
                         "control_set": control_set,
                         "effector_id": effector_id,
+                        "set_id": numeric_set_id,
                         "model": model,
                         "kind": "ik",
                         "body_part": None,
@@ -656,6 +657,16 @@ class HIKIndex(object):
         ):
             if _same_component(entry.get("model"), model):
                 return entry
+        if _find_effector(context, model) is not None:
+            self.invalidate()
+            self._ensure(context)
+            entries = self._targets.get(_component_key(model), ())
+            for entry in sorted(
+                entries,
+                key=lambda item: priority.get(item.get("kind"), 99),
+            ):
+                if _same_component(entry.get("model"), model):
+                    return entry
         return None
 
     def character_controls(self, context, character, body_parts=None):
@@ -679,6 +690,17 @@ class HIKIndex(object):
             _component_key(character),
             {},
         ).get(_enum_int(body_node_id))
+
+    def effector_by_name(self, context, character, member_name):
+        self._ensure(context)
+        member = _enum_member(_sdk(), "FBEffectorId", member_name)
+        if member is None:
+            return None
+        indexed = self.character_effectors(context, character)
+        for effector_id, model, _part, _part_name in indexed:
+            if _enum_int(effector_id) == _enum_int(member):
+                return model
+        return None
 
     def body_part_driver(self, context, character, body_part_name):
         self._ensure(context)
@@ -914,6 +936,12 @@ def _capture_pins(character, indexed_effectors=None, policy=None):
             model is None
             or not frozen.pin_affects(effector_id, body_part)
         ):
+            continue
+        try:
+            main_model = character.GetEffectorModel(effector_id)
+        except Exception:
+            main_model = model
+        if main_model is not None and not _same_component(model, main_model):
             continue
         try:
             translation_pinned = bool(
@@ -1177,6 +1205,24 @@ class HIKManipulationSession(object):
         info = binding["info"]
         model = binding["snapshot"].model
         if self.operation == "move" and info.get("kind") != "ik":
+            body_node_id = info.get("body_node_id")
+            sdk = _sdk()
+            for node_name, eff_name in (
+                ("kFBLeftCollarNodeId", "kFBLeftShoulderEffectorId"),
+                ("kFBRightCollarNodeId", "kFBRightShoulderEffectorId"),
+            ):
+                node_member = _enum_member(sdk, "FBBodyNodeId", node_name)
+                if (
+                    node_member is not None
+                    and _enum_int(body_node_id) == _enum_int(node_member)
+                ):
+                    collar_driver = self.index.effector_by_name(
+                        self.context,
+                        info["character"],
+                        eff_name,
+                    )
+                    if collar_driver is not None:
+                        return collar_driver
             driver = self.index.body_part_driver(
                 self.context,
                 info["character"],
@@ -1343,7 +1389,7 @@ class HIKManipulationSession(object):
         )
 
     @staticmethod
-    def _add_override(group, prop):
+    def _add_override(group, prop, active_value=100.0):
         if prop is None:
             return
         if any(item["property"] is prop for item in group["overrides"]):
@@ -1352,6 +1398,7 @@ class HIKManipulationSession(object):
             {
                 "property": prop,
                 "original": _numeric_value(prop),
+                "active_value": float(active_value),
             }
         )
 
@@ -1360,6 +1407,7 @@ class HIKManipulationSession(object):
             "move": "IK Reach Translation",
             "rotate": "IK Reach Rotation",
         }.get(self.operation)
+        suppressed_main_effectors = set()
         if selected_property:
             for binding in group["bindings"]:
                 if not binding["managed"]:
@@ -1367,15 +1415,44 @@ class HIKManipulationSession(object):
                 self._add_override(
                     group,
                     _find_property(binding["driver"], selected_property),
+                    100.0,
                 )
+                driver_info = binding.get("driver_info") or {}
+                if (
+                    driver_info.get("kind") == "ik"
+                    and int(driver_info.get("set_id") or 0) > 0
+                ):
+                    eff_id = driver_info.get("effector_id")
+                    eff_num = _enum_int(eff_id)
+                    if eff_num >= 0:
+                        suppressed_main_effectors.add(eff_num)
+                        try:
+                            main_eff = group["character"].GetEffectorModel(eff_id)
+                        except Exception:
+                            main_eff = None
+                        if main_eff is not None and not _same_component(
+                            main_eff,
+                            binding["driver"],
+                        ):
+                            for prop_name in (
+                                "IK Reach Translation",
+                                "IK Reach Rotation",
+                            ):
+                                self._add_override(
+                                    group,
+                                    _find_property(main_eff, prop_name),
+                                    0.0,
+                                )
         # Pins are immutable user state. Only the corresponding reach is
         # temporarily raised so the solver honors the pin; Pull remains exactly
         # as authored, including Full Body No Pull behavior.
         for pin in group["pins"]:
+            if _enum_int(pin.get("effector_id")) in suppressed_main_effectors:
+                continue
             if pin["translation_pinned"]:
-                self._add_override(group, pin["translation"])
+                self._add_override(group, pin["translation"], 100.0)
             if pin["rotation_pinned"]:
-                self._add_override(group, pin["rotation"])
+                self._add_override(group, pin["rotation"], 100.0)
 
     @property
     def has_hik_targets(self):
@@ -1431,7 +1508,11 @@ class HIKManipulationSession(object):
         for item in group["overrides"]:
             prop = item["property"]
             try:
-                prop.Data = 100.0 if active else item["original"]
+                prop.Data = (
+                    item.get("active_value", 100.0)
+                    if active
+                    else item["original"]
+                )
             except Exception:
                 pass
         group["overrides_active"] = bool(active)
@@ -1472,7 +1553,7 @@ class HIKManipulationSession(object):
         if not managed_groups:
             return False
         try:
-            self._evaluate(resolve=False, deformations=False)
+            self._evaluate(resolve=True, deformations=False)
             solved = [
                 (group, _capture_changed(group))
                 for group in managed_groups
@@ -1483,8 +1564,58 @@ class HIKManipulationSession(object):
         for group, changed in solved:
             _apply_fk(changed)
             group["previous_changed"] = changed
-        self._evaluate(resolve=True)
+        self._evaluate(resolve=False, deformations=True)
         return True
+
+    def actual_translation(self, snapshot, fallback=None):
+        """Return actual post-solve world translation (or driver delta for FK)."""
+        default = (
+            list(fallback)
+            if fallback is not None
+            else list(snapshot.current)
+        )
+        binding = self.bindings.get(id(snapshot))
+        if not binding or not binding["managed"]:
+            try:
+                return list(world_translation(snapshot.model))
+            except Exception:
+                return default
+        driver = binding["driver"]
+        if driver is None or _same_component(driver, snapshot.model):
+            try:
+                return list(world_translation(snapshot.model))
+            except Exception:
+                return default
+        origin = binding.get("driver_translation")
+        if origin is None:
+            return default
+        try:
+            current_driver = world_translation(driver)
+            return [
+                float(snapshot.original[index])
+                + (float(current_driver[index]) - float(origin[index]))
+                for index in range(3)
+            ]
+        except Exception:
+            return default
+
+    def actual_rotation_matrix(self, snapshot, fallback=None):
+        """Return actual post-solve world rotation matrix for the active driver."""
+        default = (
+            [list(row) for row in fallback]
+            if fallback is not None
+            else [list(row) for row in snapshot.current_rotation_matrix]
+        )
+        binding = self.bindings.get(id(snapshot))
+        target_model = (
+            binding["driver"]
+            if binding and binding["managed"] and binding.get("driver") is not None
+            else snapshot.model
+        )
+        try:
+            return _rotation_matrix(target_model)
+        except Exception:
+            return default
 
     def apply_translation(self, targets):
         pairs = tuple(targets)

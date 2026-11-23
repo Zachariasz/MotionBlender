@@ -10,6 +10,7 @@ from .targets import (
     GLOBAL_AXES,
     capture_scale_targets,
     current_camera,
+    dot,
     points_center,
     project_point,
     set_model_scaling,
@@ -162,6 +163,38 @@ class ObjectScaleStrategy(object):
     def _target(self, session, snapshot, factor):
         axis = self.constraint.axis
         use_global = axis is not None and self.constraint.space == "global"
+        local_frame = getattr(snapshot, "local_axes", None) if use_global else None
+        if use_global and local_frame is not None:
+            world_axis = GLOBAL_AXES[axis]
+            weights = [
+                dot(local_frame[name], world_axis) ** 2
+                for name in ("x", "y", "z")
+            ]
+            base = list(self.segment_local[snapshot])
+            original = list(snapshot.original_local_scale)
+            numeric = session.numeric.value
+            if numeric is not None:
+                global_factor = float(numeric)
+            else:
+                current_factors = [
+                    _factor_between(base[index], original[index], 1.0)
+                    for index in range(3)
+                ]
+                segment_global = sum(
+                    weights[index] * current_factors[index]
+                    for index in range(3)
+                )
+                global_factor = segment_global * float(factor)
+                if session.snap_active:
+                    global_factor = _snap(
+                        global_factor,
+                        session.policy.scale_snap,
+                    )
+            target = [
+                original[index] * (1.0 + weights[index] * (global_factor - 1.0))
+                for index in range(3)
+            ]
+            return False, target, global_factor
         base = list(
             self.segment_global[snapshot]
             if use_global
@@ -272,12 +305,36 @@ class ObjectScaleStrategy(object):
             # write even when the current axis mode is Global.
             current = list(snapshot.current_local_scale)
             original = list(snapshot.original_local_scale)
-            target = list(original)
-            target[index] = current[index]
-            targets.append((snapshot, target))
-            factors.append(
-                _factor_between(target[index], original[index], 1.0)
+            local_frame = (
+                getattr(snapshot, "local_axes", None)
+                if self.constraint.space == "global"
+                else None
             )
+            if local_frame is not None:
+                world_axis = GLOBAL_AXES[axis]
+                weights = [
+                    dot(local_frame[name], world_axis) ** 2
+                    for name in ("x", "y", "z")
+                ]
+                global_factor = sum(
+                    weights[channel]
+                    * _factor_between(current[channel], original[channel], 1.0)
+                    for channel in range(3)
+                )
+                target = [
+                    original[channel]
+                    * (1.0 + weights[channel] * (global_factor - 1.0))
+                    for channel in range(3)
+                ]
+                targets.append((snapshot, target))
+                factors.append(global_factor)
+            else:
+                target = list(original)
+                target[index] = current[index]
+                targets.append((snapshot, target))
+                factors.append(
+                    _factor_between(target[index], original[index], 1.0)
+                )
         if self.hik is not None and self.hik.has_hik_targets:
             self.hik.restore()
         for snapshot, target in targets:

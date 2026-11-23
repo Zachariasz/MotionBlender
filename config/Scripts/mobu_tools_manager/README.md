@@ -12,9 +12,9 @@ detailed lifecycle rules and migration contracts, see the
 
 ## Current scope
 
-The catalog currently contains 68 managed features:
+The catalog currently contains 69 managed features:
 
-- 45 use manager-native modules under `mobu_tools_manager`.
+- 46 use manager-native modules under `mobu_tools_manager`.
 - The remaining 23 entries use the compile-once legacy adapter for scripts that
   have not yet been migrated.
 - Features are grouped under Transform, FCurves, Objects/Scene,
@@ -209,6 +209,7 @@ These catalog entries currently point directly at modules in `features/`:
 | `fcurves.sync_loop_tangents` | command | `features/fcurve_sync_loop_tangents.py` |
 | `objects.find_in_hierarchy` | command | `features/find_in_hierarchy.py` |
 | `objects.parent_child_constraint` | command | `features/parent_child_constraint.py` |
+| `objects.parent_child_manage` | command | `features/parent_child_manage.py` |
 | `ui.quick_favorites` | tool | `features/quick_favorites.py` |
 | `story.reset_selected_clips` | command | `features/story_reset_clips.py` |
 | `story.move_selected_clips_to_zero` | command | `features/story_move_clips_to_zero.py` |

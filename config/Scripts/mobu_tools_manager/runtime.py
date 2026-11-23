@@ -1237,6 +1237,7 @@ class InputRouter(object):
 
     KEY_NAMES = {
         0x01000000: "ESCAPE",
+        0x01000001: "TAB",
         0x01000003: "BACKSPACE",
         0x01000004: "RETURN",
         0x01000005: "ENTER",
@@ -1285,6 +1286,9 @@ class InputRouter(object):
         self.viewer_display_menu_launcher = None
         self.playback_frame_mode_launcher = None
         self.deselect_all_launcher = None
+        self.parent_child_constraint_launcher = None
+        self.parent_child_manage_launcher = None
+        self.parent_child_key_offset_launcher = None
         self.surface = None
         self._queue = []
         self._drain_scheduled = False
@@ -1490,6 +1494,30 @@ class InputRouter(object):
         current = getattr(self, "deselect_all_launcher", None)
         if callback is None or current is callback:
             self.deselect_all_launcher = None
+
+    def configure_parent_child_constraint_launcher(self, callback):
+        self.parent_child_constraint_launcher = callback
+
+    def clear_parent_child_constraint_launcher(self, callback=None):
+        current = getattr(self, "parent_child_constraint_launcher", None)
+        if callback is None or current is callback:
+            self.parent_child_constraint_launcher = None
+
+    def configure_parent_child_manage_launcher(self, callback):
+        self.parent_child_manage_launcher = callback
+
+    def clear_parent_child_manage_launcher(self, callback=None):
+        current = getattr(self, "parent_child_manage_launcher", None)
+        if callback is None or current is callback:
+            self.parent_child_manage_launcher = None
+
+    def configure_parent_child_key_offset_launcher(self, callback):
+        self.parent_child_key_offset_launcher = callback
+
+    def clear_parent_child_key_offset_launcher(self, callback=None):
+        current = getattr(self, "parent_child_key_offset_launcher", None)
+        if callback is None or current is callback:
+            self.parent_child_key_offset_launcher = None
 
     def claim(self, owner, callback, cancel_callback, surface=None):
         if self.owner is not None and self.owner is not owner:
@@ -1915,6 +1943,123 @@ class InputRouter(object):
         return result is not None and result is not False
 
     @staticmethod
+    def _matches_mobu_binding(payload, binding_text):
+        """Return True if a key_press payload matches a MotionBuilder binding."""
+        if not binding_text:
+            return False
+        key = str(payload.get("key") or "").upper()
+        if not key:
+            return False
+        ctrl = bool(payload.get("control"))
+        shift = bool(payload.get("shift"))
+        alt = bool(payload.get("alt"))
+        modifier_map = {
+            "NONE": (False, False, False),
+            "CTRL": (True, False, False),
+            "SHFT": (False, True, False),
+            "ALT": (False, False, True),
+            "CTSH": (True, True, False),
+            "ALSH": (False, True, True),
+            "CTAL": (True, False, True),
+        }
+        for part in str(binding_text).split("|"):
+            token = part.strip().upper()
+            if not (token.startswith("{") and token.endswith("}")):
+                continue
+            body = token[1:-1]
+            if ":" not in body:
+                continue
+            mod_part, key_part = body.split(":", 1)
+            expected_mods = modifier_map.get(mod_part.strip())
+            if expected_mods is None:
+                continue
+            if "*" in key_part:
+                bind_key, edge = key_part.split("*", 1)
+                if edge.strip() != "DN":
+                    continue
+            else:
+                bind_key = key_part
+            if bind_key.strip() == key and (ctrl, shift, alt) == expected_mods:
+                return True
+        return False
+
+    def _try_binding_launcher(self, attr_name, feature_id, default_binding, event):
+        callback = getattr(self, attr_name, None)
+        if not callable(callback):
+            return False
+        payload = self._payload("key_press", event)
+        if (
+            payload.get("auto_repeat")
+            or payload.get("meta")
+            or payload.get("keypad")
+            or self._shortcut_focus_is_blocked()
+        ):
+            return False
+        binding = default_binding
+        try:
+            manager = getattr(builtins, "_motionbuilder_tools_manager", None)
+            if manager is not None and hasattr(manager, "binding"):
+                configured = manager.binding(feature_id)
+                if configured is not None:
+                    binding = str(configured).strip()
+        except Exception:
+            binding = default_binding
+        if not self._matches_mobu_binding(payload, binding):
+            return False
+        try:
+            result = callback(payload)
+        except Exception:
+            return False
+        return result is not None and result is not False
+
+    def _try_parent_child_constraint_launcher(self, event):
+        return self._try_binding_launcher(
+            "parent_child_constraint_launcher",
+            "objects.parent_child_constraint",
+            "{CTRL:P*DN}",
+            event,
+        )
+
+    def _try_parent_child_manage_launcher(self, event):
+        return self._try_binding_launcher(
+            "parent_child_manage_launcher",
+            "objects.parent_child_manage",
+            "{ALT:P*DN}",
+            event,
+        )
+
+    def _try_parent_child_key_offset_launcher(self, event):
+        callback = getattr(self, "parent_child_key_offset_launcher", None)
+        if not callable(callback):
+            return False
+        payload = self._payload("key_release", event)
+        if (
+            payload.get("auto_repeat")
+            or payload.get("control")
+            or payload.get("shift")
+            or payload.get("alt")
+            or payload.get("meta")
+            or payload.get("keypad")
+            or str(payload.get("key") or "").upper() not in ("I", "TAB")
+            or self._shortcut_focus_is_blocked()
+        ):
+            return False
+        try:
+            manager = getattr(builtins, "_motionbuilder_tools_manager", None)
+            runtime_obj = getattr(manager, "runtime", None) if manager is not None else None
+            ui_service = getattr(runtime_obj, "ui", None) if runtime_obj is not None else None
+            if ui_service is not None and hasattr(ui_service, "snapshot"):
+                hovered = str(ui_service.snapshot().get("hovered") or "").lower()
+                if hovered == "fcurve":
+                    return False
+        except Exception:
+            pass
+        try:
+            return bool(callback(payload))
+        except Exception:
+            return False
+
+    @staticmethod
     def _event_global_cursor(event):
         for method_name in ("globalPosition", "globalPos"):
             method = getattr(event, method_name, None)
@@ -2013,7 +2158,22 @@ class InputRouter(object):
                 return True
             if (
                 event_type == "key_press"
+                and self._try_parent_child_constraint_launcher(event)
+            ):
+                return True
+            if (
+                event_type == "key_press"
+                and self._try_parent_child_manage_launcher(event)
+            ):
+                return True
+            if (
+                event_type == "key_press"
                 and self._try_transform_launcher(event)
+            ):
+                return True
+            if (
+                event_type == "key_release"
+                and self._try_parent_child_key_offset_launcher(event)
             ):
                 return True
             return False
@@ -2139,6 +2299,9 @@ class InputRouter(object):
         self.reference_mode_launcher = None
         self.viewer_display_menu_launcher = None
         self.playback_frame_mode_launcher = None
+        self.parent_child_constraint_launcher = None
+        self.parent_child_manage_launcher = None
+        self.parent_child_key_offset_launcher = None
 
 
 class OverlayCoordinator(object):

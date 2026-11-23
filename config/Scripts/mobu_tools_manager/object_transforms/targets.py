@@ -178,7 +178,7 @@ def local_axes(model):
 
 
 class ObjectSnapshot(object):
-    def __init__(self, model):
+    def __init__(self, model, scene=None):
         self.model = model
         self.original = world_translation(model)
         self.current = list(self.original)
@@ -187,6 +187,149 @@ class ObjectSnapshot(object):
             self.parent = model.Parent
         except Exception:
             self.parent = None
+        self.constraint_binding = None
+        self.original_offset_t = None
+        self.original_offset_r = None
+        if scene is not None:
+            try:
+                from ..constraints.parent_child_ops import (
+                    active_parent_child_binding,
+                    read_vector3_prop,
+                )
+
+                binding = active_parent_child_binding(scene, model)
+                if binding is not None:
+                    self.constraint_binding = binding
+                    self.original_offset_t = read_vector3_prop(
+                        binding.offset_t_prop
+                    )
+                    self.original_offset_r = read_vector3_prop(
+                        binding.offset_r_prop
+                    )
+            except Exception:
+                self.constraint_binding = None
+
+
+def snapshot_undo_properties(snapshots):
+    """Return constraint offset properties that must enter Undo."""
+    props = []
+    seen = set()
+    for snapshot in snapshots:
+        binding = getattr(snapshot, "constraint_binding", None)
+        if binding is None:
+            continue
+        for prop in (binding.offset_t_prop, binding.offset_r_prop):
+            if prop is None or id(prop) in seen:
+                continue
+            seen.add(id(prop))
+            props.append(prop)
+    return tuple(props)
+
+
+def apply_constrained_translation(snapshot, world_pos):
+    """Write ``Offset T`` on an active Parent/Child constraint."""
+    binding = getattr(snapshot, "constraint_binding", None)
+    if binding is None:
+        return False
+    from ..constraints.parent_child_ops import (
+        world_matrix_to_parent_local_tr,
+        write_vector3_prop,
+    )
+
+    sdk = _sdk()
+    offset_t, _offset_r = world_matrix_to_parent_local_tr(
+        sdk,
+        binding.parent_model,
+        world_pos,
+        world_rotation_deg=world_rotation(snapshot.model),
+    )
+    write_vector3_prop(sdk, binding.offset_t_prop, offset_t)
+    return True
+
+
+def apply_constrained_rotation(snapshot, rotation_matrix3):
+    """Write ``Offset R`` on an active Parent/Child constraint."""
+    binding = getattr(snapshot, "constraint_binding", None)
+    if binding is None:
+        return False
+    from ..constraints.parent_child_ops import (
+        world_matrix_to_parent_local_tr,
+        write_vector3_prop,
+    )
+
+    sdk = _sdk()
+    _offset_t, offset_r = world_matrix_to_parent_local_tr(
+        sdk,
+        binding.parent_model,
+        snapshot.original,
+        world_rotation_matrix3=rotation_matrix3,
+    )
+    write_vector3_prop(sdk, binding.offset_r_prop, offset_r)
+    return True
+
+
+def restore_constrained_offset(snapshot, translation=False, rotation=False):
+    """Restore original constraint Offset T/R on cancel or restart."""
+    binding = getattr(snapshot, "constraint_binding", None)
+    if binding is None:
+        return False
+    from ..constraints.parent_child_ops import write_vector3_prop
+
+    sdk = _sdk()
+    if translation and snapshot.original_offset_t is not None:
+        write_vector3_prop(
+            sdk, binding.offset_t_prop, snapshot.original_offset_t
+        )
+    if rotation and snapshot.original_offset_r is not None:
+        write_vector3_prop(
+            sdk, binding.offset_r_prop, snapshot.original_offset_r
+        )
+    return True
+
+
+def commit_constrained_offset_keys(
+    context,
+    snapshots,
+    key_translation=False,
+    key_rotation=False,
+):
+    """Update keyframes on already-animated constraint offset channels."""
+    sdk = _sdk()
+    from ..constraints.parent_child_ops import (
+        read_vector3_prop,
+        set_vector3_key,
+    )
+
+    try:
+        now = sdk.FBSystem().LocalTime
+    except Exception:
+        now = None
+    if now is None:
+        return 0
+    keyed = 0
+    for snapshot in snapshots:
+        binding = getattr(snapshot, "constraint_binding", None)
+        if binding is None:
+            continue
+        if key_translation and getattr(
+            binding.offset_t_prop, "IsAnimated", lambda: False
+        )():
+            if set_vector3_key(
+                binding.offset_t_prop,
+                now,
+                read_vector3_prop(binding.offset_t_prop),
+            ):
+                keyed += 1
+        if key_rotation and getattr(
+            binding.offset_r_prop, "IsAnimated", lambda: False
+        )():
+            if set_vector3_key(
+                binding.offset_r_prop,
+                now,
+                read_vector3_prop(binding.offset_r_prop),
+            ):
+                keyed += 1
+    return keyed
 
 
 class ObjectScaleSnapshot(ObjectSnapshot):
@@ -213,11 +356,36 @@ def _transformable_models(context):
     return tuple(models)
 
 
+def _attach_constraint_binding(snapshot, scene):
+    if scene is None or snapshot is None:
+        return
+    try:
+        from ..constraints.parent_child_ops import (
+            active_parent_child_binding,
+            read_vector3_prop,
+        )
+
+        binding = active_parent_child_binding(scene, snapshot.model)
+        if binding is not None:
+            snapshot.constraint_binding = binding
+            snapshot.original_offset_t = read_vector3_prop(
+                binding.offset_t_prop
+            )
+            snapshot.original_offset_r = read_vector3_prop(
+                binding.offset_r_prop
+            )
+    except Exception:
+        snapshot.constraint_binding = None
+
+
 def capture_targets(context):
+    scene = getattr(context, "scene", None)
     snapshots = []
     for model in _transformable_models(context):
         try:
-            snapshots.append(ObjectSnapshot(model))
+            snapshot = ObjectSnapshot(model)
+            _attach_constraint_binding(snapshot, scene)
+            snapshots.append(snapshot)
         except Exception:
             continue
     return tuple(sorted(snapshots, key=lambda item: _hierarchy_depth(item.model)))
@@ -321,7 +489,7 @@ def _project_ndc(point, values):
     return clip_x / clip_w, clip_y / clip_w
 
 
-def project_point(camera, point, rect):
+def _camera_view_proj_values(camera):
     if camera is None:
         return None
     sdk = _sdk()
@@ -333,11 +501,119 @@ def project_point(camera, point, rect):
             None,
         )
     except TypeError:
-        camera.GetCameraMatrix(
-            matrix,
-            sdk.FBCameraMatrixType.kFBModelViewProj,
+        try:
+            camera.GetCameraMatrix(
+                matrix,
+                sdk.FBCameraMatrixType.kFBModelViewProj,
+            )
+        except Exception:
+            return None
+    except Exception:
+        return None
+    return _matrix_values(matrix)
+
+
+def _invert_matrix4(values):
+    """Invert a column-major 4x4 matrix stored as 16 floats."""
+    if not values or len(values) < 16:
+        return None
+    aug = [
+        [float(values[col * 4 + row]) for col in range(4)]
+        + [1.0 if row == col else 0.0 for col in range(4)]
+        for row in range(4)
+    ]
+    for pivot_col in range(4):
+        pivot_row = max(
+            range(pivot_col, 4),
+            key=lambda row: abs(aug[row][pivot_col]),
         )
-    ndc = _project_ndc(point, _matrix_values(matrix))
+        if abs(aug[pivot_row][pivot_col]) <= 1e-10:
+            return None
+        if pivot_row != pivot_col:
+            aug[pivot_col], aug[pivot_row] = aug[pivot_row], aug[pivot_col]
+        pivot = aug[pivot_col][pivot_col]
+        aug[pivot_col] = [val / pivot for val in aug[pivot_col]]
+        for row in range(4):
+            if row == pivot_col:
+                continue
+            factor = aug[row][pivot_col]
+            if abs(factor) <= 1e-12:
+                continue
+            aug[row] = [
+                aug[row][col] - factor * aug[pivot_col][col]
+                for col in range(8)
+            ]
+    return [row[4:] for row in aug]
+
+
+def _unproject_ndc(inv_rows, ndc_x, ndc_y, ndc_z):
+    vec = (float(ndc_x), float(ndc_y), float(ndc_z), 1.0)
+    out = [
+        sum(inv_rows[row][col] * vec[col] for col in range(4))
+        for row in range(4)
+    ]
+    if abs(out[3]) <= 1e-9 or not all(math.isfinite(val) for val in out):
+        return None
+    return [out[0] / out[3], out[1] / out[3], out[2] / out[3]]
+
+
+def inverse_view_proj(camera):
+    return _invert_matrix4(_camera_view_proj_values(camera))
+
+
+def screen_ray(camera, screen_point, rect, inv_rows=None):
+    """Return world-space (origin, unit_direction) for a screen pixel."""
+    if inv_rows is None:
+        inv_rows = inverse_view_proj(camera)
+    if inv_rows is None or not rect or screen_point is None:
+        return None
+    left, top, width, height = rect
+    if width <= 0 or height <= 0:
+        return None
+    ndc_x = ((float(screen_point[0]) - float(left)) / float(width)) * 2.0 - 1.0
+    ndc_y = 1.0 - ((float(screen_point[1]) - float(top)) / float(height)) * 2.0
+    near_pt = _unproject_ndc(inv_rows, ndc_x, ndc_y, 0.0)
+    far_pt = _unproject_ndc(inv_rows, ndc_x, ndc_y, 0.5)
+    if near_pt is None or far_pt is None:
+        return None
+    direction = subtract(far_pt, near_pt)
+    if length(direction) <= 1e-6:
+        return None
+    return near_pt, normalize(direction, [0.0, 0.0, -1.0])
+
+
+def intersect_ray_plane(ray_origin, ray_dir, plane_point, plane_normal):
+    """Intersect a 3D line (ray_origin + s * ray_dir) with a plane."""
+    normal = normalize(plane_normal, [0.0, 0.0, 1.0])
+    denom = dot(ray_dir, normal)
+    if abs(denom) <= 1e-5:
+        return None
+    s = dot(subtract(plane_point, ray_origin), normal) / denom
+    if not math.isfinite(s):
+        return None
+    return add(ray_origin, multiply(ray_dir, s))
+
+
+def closest_axis_param(ray_origin, ray_dir, line_origin, axis_dir):
+    """Return parameter t along line_origin + t * axis_dir closest to the ray."""
+    u = normalize(axis_dir, [1.0, 0.0, 0.0])
+    d = normalize(ray_dir, [0.0, 0.0, -1.0])
+    b = dot(u, d)
+    denom = 1.0 - b * b
+    if denom <= 0.005:
+        return None
+    w0 = subtract(line_origin, ray_origin)
+    t = (b * dot(d, w0) - dot(u, w0)) / denom
+    if not math.isfinite(t):
+        return None
+    return t
+
+
+def project_point(camera, point, rect):
+    values = _camera_view_proj_values(camera)
+    if values is None:
+        return None
+    ndc = _project_ndc(point, values)
     if ndc is None or not all(math.isfinite(value) for value in ndc):
         return None
     x, y, width, height = rect

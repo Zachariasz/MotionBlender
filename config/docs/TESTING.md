@@ -35,7 +35,7 @@ some imports still depend on how a test prepares its environment.
 
 ## Current offline suite
 
-As of 2026-11-22, there are 47 `test_*.py` modules. Most run under standard
+As of 2026-11-22, there are 48 `test_*.py` modules. Most run under standard
 Python (`py -m unittest discover -s tests -v`, where PySide-only UI tests skip
 cleanly), and the entire suite runs with zero skipped tests under
 MotionBuilder's Python (`mobupy.exe -m unittest discover -s tests`).
@@ -45,9 +45,10 @@ MotionBuilder's Python (`mobupy.exe -m unittest discover -s tests`).
 | Test | Primary coverage |
 | --- | --- |
 | `test_bootstrap_menu.py` | Python Tools action lifecycle: direct manager launch, retirement of the legacy empty `FBTool`, and bridge actions. |
-| `test_catalog.py` | 68 feature records, 56 audited paths, native metadata, entrypoints, slots, wrappers, and compatibility launchers. |
+| `test_catalog.py` | 69 feature records, 56 audited paths, native metadata, entrypoints, slots, wrappers, and compatibility launchers. |
 | `test_find_in_hierarchy.py` | Scene Browser hierarchy expansion, selected-row centering, namespace matching, and no-selection behavior. |
 | `test_parent_child_constraint.py` | `Ctrl+P` Parent/Child constraint selection check, cursor dropdown menu, `Snap()` + activation, undo, and deferred popup cleanup. |
+| `test_dynamic_parenting.py` | Dynamic stepped `Weight` keying (`0 <-> 100`), zero-pop unparenting, `Alt+P` management menu, bake/delete, and `G`/`R` `Offset T/R` editing. |
 | `test_manager_shutdown.py` | Early file-exit registration, keyboard-profile refresh after startup, cleanup ordering, DeferredDelete-only flush, and explicit feature-stop state cleanup. |
 | `test_manager_ui.py` | Feature-row double-click shortcut editing and right-click actions: Run/Stop, Enable/Disable, Reload, and shortcut reset. |
 | `test_runtime_services.py` | Evaluation coalescing, UI observer, geometry snapshots, selected/displayed FCurve queries, caches, undo behavior. |

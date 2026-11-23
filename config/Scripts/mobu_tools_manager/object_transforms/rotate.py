@@ -9,14 +9,19 @@ from .targets import (
     FrozenAxisGuide,
     GLOBAL_AXES,
     add,
+    apply_constrained_rotation,
     camera_axes,
     capture_targets,
+    commit_constrained_offset_keys,
+    cross,
     current_camera,
     dot,
     multiply,
     normalize,
     project_point,
+    restore_constrained_offset,
     selection_center,
+    snapshot_undo_properties,
     subtract,
     viewport_rect,
     world_translation,
@@ -24,6 +29,14 @@ from .targets import (
 
 
 TRACKBALL_RADIANS_PER_PIXEL = 0.01
+EDGE_ON_AXIS_THRESHOLD = 0.08
+EDGE_ON_DEGREES_PER_PIXEL = 0.5
+
+
+def _axis_orbit_sign(axis, view_axis):
+    if dot(axis, view_axis) < -0.0001:
+        return -1.0
+    return 1.0
 
 
 def _matrix_multiply(left, right):
@@ -224,6 +237,8 @@ class ObjectRotateStrategy(object):
         self.segment_angle = 0.0
         self.current_angle = 0.0
         self.last_pointer_angle = None
+        self.last_edge_cursor = None
+        self.edge_segment_angle = 0.0
         self.hik = None
         self.axis_guide = FrozenAxisGuide()
 
@@ -273,7 +288,7 @@ class ObjectRotateStrategy(object):
         return True
 
     def undo_properties(self):
-        return ()
+        return snapshot_undo_properties(self.snapshots)
 
     def undo_models(self):
         models = [snapshot.model for snapshot in self.snapshots]
@@ -315,12 +330,13 @@ class ObjectRotateStrategy(object):
         self.segment_base_angle = self.current_angle
         self.segment_angle = 0.0
         self.last_pointer_angle = None
+        self.last_edge_cursor = None
+        self.edge_segment_angle = 0.0
 
     def input_signature(self, session, payload):
-        cursor = payload.get(
-            "cursor",
-            session.context.input.cursor_position(),
-        )
+        cursor = payload.get("cursor")
+        if cursor is None:
+            cursor = session.context.input.cursor_position()
         return (
             round(float(cursor[0]), 3),
             round(float(cursor[1]), 3),
@@ -371,10 +387,9 @@ class ObjectRotateStrategy(object):
         )
 
     def _angle_and_axis(self, session, payload):
-        cursor = payload.get(
-            "cursor",
-            session.context.input.cursor_position(),
-        )
+        cursor = payload.get("cursor")
+        if cursor is None:
+            cursor = session.context.input.cursor_position()
         numeric = session.numeric.value
         if self.constraint.axis is not None:
             angle = (
@@ -388,6 +403,39 @@ class ObjectRotateStrategy(object):
         if self.mode == "trackball":
             return self._trackball(session, cursor)
         return self.view_axis, self._orbit_angle(session, cursor)
+
+    def _edge_on_angle(self, session, axis, cursor):
+        """Stable linear screen-tangent rotation when axis is nearly edge-on."""
+        tangent = cross(axis, self.view_axis)
+        screen_dx = dot(tangent, self.view_right)
+        screen_dy = -dot(tangent, self.view_up)
+        norm = math.hypot(screen_dx, screen_dy)
+        if self.last_edge_cursor is None or norm <= 1e-6:
+            self.last_edge_cursor = (float(cursor[0]), float(cursor[1]))
+            return self.segment_base_angle + self.edge_segment_angle
+        dx = float(cursor[0]) - float(self.last_edge_cursor[0])
+        dy = float(cursor[1]) - float(self.last_edge_cursor[1])
+        self.last_edge_cursor = (float(cursor[0]), float(cursor[1]))
+        projected = (dx * screen_dx + dy * screen_dy) / norm
+        self.edge_segment_angle += (
+            projected * EDGE_ON_DEGREES_PER_PIXEL * session.precision_multiplier
+        )
+        return self.segment_base_angle + self.edge_segment_angle
+
+    def _sync_snapshot_rotations(self, targets):
+        use_hik = self.hik is not None and getattr(
+            self.hik,
+            "has_hik_targets",
+            False,
+        )
+        actual_fn = getattr(self.hik, "actual_rotation_matrix", None) if use_hik else None
+        for snapshot, target, _delta in targets:
+            if callable(actual_fn):
+                snapshot.current_rotation_matrix = actual_fn(snapshot, target)
+            else:
+                snapshot.current_rotation_matrix = [
+                    list(row) for row in target
+                ]
 
     def _effective_angle(self, session, angle):
         if session.numeric.value is not None:
@@ -406,19 +454,46 @@ class ObjectRotateStrategy(object):
         return list(GLOBAL_AXES[axis])
 
     def preview(self, session, payload):
+        cursor = payload.get("cursor")
+        if cursor is None:
+            cursor = session.context.input.cursor_position()
         default_axis, raw_angle = self._angle_and_axis(session, payload)
-        angle = self._effective_angle(session, raw_angle)
         numeric = session.numeric.value is not None
+        axis_mode = self.constraint.axis is not None
+        primary_axis = None
+        if axis_mode and self.snapshots:
+            first = self.snapshots[0]
+            first_base = (
+                first.original_rotation_matrix
+                if numeric
+                else self.segment_matrices[first]
+            )
+            primary_axis = self._axis_for(first, first_base, default_axis)
+        edge_on = (
+            not numeric
+            and primary_axis is not None
+            and abs(dot(primary_axis, self.view_axis)) < EDGE_ON_AXIS_THRESHOLD
+        )
+        if edge_on:
+            raw_angle = self._edge_on_angle(session, primary_axis, cursor)
+        angle = self._effective_angle(session, raw_angle)
         delta_angle = angle if numeric else angle - self.segment_base_angle
         targets = []
-        for snapshot in self.snapshots:
+        reported_angle = angle
+        for index, snapshot in enumerate(self.snapshots):
             base = (
                 snapshot.original_rotation_matrix
                 if numeric
                 else self.segment_matrices[snapshot]
             )
             axis = self._axis_for(snapshot, base, default_axis)
-            delta = _axis_angle_matrix(axis, delta_angle)
+            snapshot_delta = delta_angle
+            if not numeric and axis_mode and not edge_on:
+                sign = _axis_orbit_sign(axis, self.view_axis)
+                snapshot_delta = delta_angle * sign
+                if index == 0:
+                    reported_angle = self.segment_base_angle + snapshot_delta
+            delta = _axis_angle_matrix(axis, snapshot_delta)
             target = _matrix_multiply(
                 delta,
                 base,
@@ -426,28 +501,34 @@ class ObjectRotateStrategy(object):
             targets.append((snapshot, target, delta))
         for snapshot, target, _delta in targets:
             if self.hik is None or not self.hik.handles(snapshot):
-                _set_world_rotation_matrix(snapshot.model, target)
+                if getattr(snapshot, "constraint_binding", None) is not None:
+                    apply_constrained_rotation(snapshot, target)
+                else:
+                    _set_world_rotation_matrix(snapshot.model, target)
         evaluated = (
             self.hik.apply_rotation(targets)
             if self.hik is not None
             else False
         )
-        for snapshot, target, _delta in targets:
-            snapshot.current_rotation_matrix = [
-                list(row) for row in target
-            ]
-        self.current_angle = angle
+        self._sync_snapshot_rotations(targets)
+        self.current_angle = reported_angle
         return False if evaluated else None
 
     def commit(self, session):
+        commit_constrained_offset_keys(
+            self.context, self.snapshots, key_rotation=True
+        )
         return None
 
     def restart_from_original(self, session):
         for snapshot in self.snapshots:
-            _restore_channel_rotation(
-                snapshot.model,
-                snapshot.original_rotation,
-            )
+            if getattr(snapshot, "constraint_binding", None) is not None:
+                restore_constrained_offset(snapshot, rotation=True)
+            else:
+                _restore_channel_rotation(
+                    snapshot.model,
+                    snapshot.original_rotation,
+                )
             snapshot.current_rotation_matrix = [
                 list(row) for row in snapshot.original_rotation_matrix
             ]
@@ -455,6 +536,8 @@ class ObjectRotateStrategy(object):
         self.segment_angle = 0.0
         self.current_angle = 0.0
         self.last_pointer_angle = None
+        self.last_edge_cursor = None
+        self.edge_segment_angle = 0.0
         self.axis_guide.clear()
         if self.hik is not None and self.hik.has_hik_targets:
             self.hik.restore()
@@ -493,18 +576,24 @@ class ObjectRotateStrategy(object):
             self.hik.restore()
         for snapshot, target, _delta in targets:
             if self.hik is None or not self.hik.handles(snapshot):
-                _set_world_rotation_matrix(snapshot.model, target)
+                if getattr(snapshot, "constraint_binding", None) is not None:
+                    apply_constrained_rotation(snapshot, target)
+                else:
+                    _set_world_rotation_matrix(snapshot.model, target)
         evaluated = (
             self.hik.apply_rotation(targets)
             if self.hik is not None
             else False
         )
-        for snapshot, target, _delta in targets:
-            snapshot.current_rotation_matrix = [list(row) for row in target]
+        self._sync_snapshot_rotations(targets)
         self.segment_base_angle = 0.0
         self.segment_angle = 0.0
         self.current_angle = sum(angles) / float(len(angles))
         self.last_pointer_angle = None
+        self.last_edge_cursor = None
+        self.edge_segment_angle = 0.0
+        self.last_edge_cursor = None
+        self.edge_segment_angle = 0.0
         self.axis_guide.clear()
         if not evaluated:
             self.context.evaluation.request()

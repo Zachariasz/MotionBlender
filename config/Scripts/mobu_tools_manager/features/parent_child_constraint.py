@@ -4,6 +4,8 @@ from __future__ import absolute_import
 
 from contextlib import contextmanager
 
+from ..constraints import parent_child_ops as ops
+
 
 FEATURE_ID = "objects.parent_child_constraint"
 TOOL_NAME = "Create Parent/Child Constraint"
@@ -12,6 +14,7 @@ UNDO_LABEL = "Create Parent/Child Constraint"
 
 _ACTIVE_MENU = None
 _PENDING_POPUP = None
+_SERVICE = None
 
 
 def _sdk(context=None):
@@ -145,167 +148,48 @@ def selected_models(context):
     return ()
 
 
-def _find_parent_child_constraint_type(manager):
-    count = int(manager.TypeGetCount())
-    normalized_targets = tuple(
-        name.replace("/", "").replace("-", "").replace(" ", "").casefold()
-        for name in CONSTRAINT_TYPE_NAMES
-    )
-    fallback_index = None
-    for index in range(count):
+def _child_needs_keyed_attach(context, parent_model, child_model):
+    scene = getattr(context, "scene", None)
+    sdk = _sdk(context)
+    if scene is None:
         try:
-            type_name = str(manager.TypeGetName(index))
+            scene = sdk.FBSystem().Scene
         except Exception:
-            continue
-        compact = (
-            type_name.replace("/", "")
-            .replace("-", "")
-            .replace(" ", "")
-            .casefold()
-        )
-        if compact in normalized_targets:
-            return index
-        if fallback_index is None and "parent" in compact and "child" in compact:
-            fallback_index = index
-    return fallback_index
-
-
-def _create_parent_child_constraint_instance(sdk):
-    manager = sdk.FBConstraintManager()
-    type_index = _find_parent_child_constraint_type(manager)
-    constraint = None
-    if type_index is not None:
-        constraint = manager.TypeCreateConstraint(type_index)
-    if constraint is None:
-        for name in CONSTRAINT_TYPE_NAMES:
-            try:
-                constraint = manager.TypeCreateConstraint(name)
-            except Exception:
-                constraint = None
-            if constraint is not None:
-                break
-    if constraint is None:
-        raise RuntimeError(
-            "MotionBuilder could not create a 'Parent/Child' constraint."
-        )
-    return constraint
-
-
-def _resolve_reference_groups(constraint):
-    constrained_index = None
-    source_index = None
-    group_count = 0
+            scene = None
+    if scene is not None and ops.find_constraint_pair(
+        scene, parent_model, child_model
+    ) is not None:
+        return True
+    for model in (child_model, parent_model):
+        for prop_name in ("Lcl Translation", "Lcl Rotation"):
+            prop = ops.find_property(model, prop_name)
+            if prop is not None and getattr(prop, "IsAnimated", lambda: False)():
+                return True
     try:
-        group_count = int(constraint.ReferenceGroupGetCount())
-    except Exception:
-        group_count = 0
-
-    for index in range(group_count):
-        try:
-            group_name = str(constraint.ReferenceGroupGetName(index)).casefold()
-        except Exception:
-            group_name = ""
-        if source_index is None and (
-            "source" in group_name or "parent" in group_name
+        system = sdk.FBSystem()
+        take = system.CurrentTake
+        if take is not None and ops._time_ticks(system.LocalTime) > ops._time_ticks(
+            take.LocalTimeSpan.GetStart()
         ):
-            source_index = index
-        if constrained_index is None and (
-            "constrained" in group_name
-            or "child" in group_name
-            or "recipient" in group_name
-        ):
-            constrained_index = index
-
-    if constrained_index is None:
-        constrained_index = 0
-    if source_index is None:
-        source_index = 1 if group_count > 1 else 0
-    if constrained_index == source_index and group_count > 1:
-        source_index = 1 if constrained_index == 0 else 0
-    return constrained_index, source_index
-
-
-@contextmanager
-def _undo_scope(context, label):
-    undo = getattr(context, "undo", None)
-    transaction = getattr(undo, "transaction", None)
-    if callable(transaction):
-        with transaction(label) as scope:
-            yield scope
-        return
-    yield None
-
-
-def _evaluate_scene(context, sdk):
-    evaluation = getattr(context, "evaluation", None)
-    if evaluation is not None:
-        for method_name in ("evaluate", "flush"):
-            method = getattr(evaluation, method_name, None)
-            if callable(method):
-                method()
-                return
-    try:
-        sdk.FBSystem().Scene.Evaluate()
+            return True
     except Exception:
         pass
+    return False
 
 
-def create_parent_child_constraint(context, parent_model, child_model):
+def create_parent_child_constraint(
+    context, parent_model, child_model, keyed=False
+):
     """Create, snap, and activate a Parent/Child constraint."""
-    if not _is_valid_component(parent_model) or not _is_valid_component(
-        child_model
-    ):
-        raise RuntimeError(
-            "Selected parent or child object is no longer valid in the scene."
-        )
-    if parent_model is child_model:
-        raise ValueError("Parent and child objects must be distinct models.")
-
-    sdk = _sdk(context)
+    result = ops.create_or_attach_constraint(
+        context, parent_model, child_model, keyed=keyed
+    )
+    constraint = result["constraint"]
     parent_name = _component_name(parent_model, "Name")
     child_name = _component_name(child_model, "Name")
-
-    constraint = None
-    with _undo_scope(context, UNDO_LABEL):
-        try:
-            constraint = _create_parent_child_constraint_instance(sdk)
-            constraint.Name = "Parent/Child (%s -> %s)" % (
-                parent_name,
-                child_name,
-            )
-            constrained_index, source_index = _resolve_reference_groups(
-                constraint
-            )
-            if not constraint.ReferenceAdd(constrained_index, child_model):
-                raise RuntimeError(
-                    "Could not attach '%s' as Child (Constrained object)."
-                    % child_name
-                )
-            if not constraint.ReferenceAdd(source_index, parent_model):
-                raise RuntimeError(
-                    "Could not attach '%s' as Parent (Source)." % parent_name
-                )
-            if hasattr(constraint, "Lock"):
-                constraint.Lock = False
-            snap = getattr(constraint, "Snap", None)
-            if callable(snap):
-                snap()
-            else:
-                snap_suggested = getattr(constraint, "SnapSuggested", None)
-                if callable(snap_suggested):
-                    snap_suggested()
-            if not getattr(constraint, "Active", False):
-                constraint.Active = True
-        except Exception:
-            if constraint is not None:
-                try:
-                    constraint.FBDelete()
-                except Exception:
-                    pass
-            raise
-
-    _evaluate_scene(context, sdk)
-    message = "Created Parent/Child constraint: %s (Parent) -> %s (Child)" % (
+    verb = "Attached (Keyed)" if keyed else "Created"
+    message = "%s Parent/Child constraint: %s (Parent) -> %s (Child)" % (
+        verb,
         parent_name,
         child_name,
     )
@@ -316,14 +200,10 @@ def create_parent_child_constraint(context, parent_model, child_model):
         parent=_component_name(parent_model, "LongName"),
         child=_component_name(child_model, "LongName"),
         constraint=_component_name(constraint, "Name"),
+        keyed=bool(keyed),
     )
-    return {
-        "created": True,
-        "constraint": constraint,
-        "parent": parent_model,
-        "child": child_model,
-        "message": message,
-    }
+    result["message"] = message
+    return result
 
 
 def _display_labels(model_a, model_b):
@@ -535,8 +415,11 @@ class ParentSelectionMenu(object):
         self._selected = True
         self.close_safely()
         try:
-            create_parent_child_constraint(
+            keyed = _child_needs_keyed_attach(
                 self.context, parent_model, child_model
+            )
+            create_parent_child_constraint(
+                self.context, parent_model, child_model, keyed=keyed
             )
         except Exception as error:
             _show_message(self.context, str(error))
@@ -641,3 +524,107 @@ def execute(context):
             _component_name(model, "LongName") for model in models
         ),
     }
+
+
+class ParentChildConstraintHotkeyService(object):
+    """Own the Ctrl+P Parent/Child constraint binding on InputRouter."""
+
+    def __init__(self, context):
+        self.context = context
+        self._callback = self.handle_key
+        self.running = False
+        self.last_error = None
+        self._dispatch_token = 0
+
+    def start(self):
+        if self.running:
+            return self
+        input_service = getattr(self.context, "input", None)
+        configure = getattr(
+            input_service,
+            "configure_parent_child_constraint_launcher",
+            None,
+        )
+        if callable(configure):
+            configure(self._callback)
+        self.running = True
+        return self
+
+    def execute(self):
+        return execute(self.context)
+
+    def handle_key(self, _payload=None):
+        if not self.running:
+            return False
+        self._dispatch_token += 1
+        token = self._dispatch_token
+        input_service = getattr(self.context, "input", None)
+        qt_core = getattr(input_service, "QtCore", None)
+        timer_cls = getattr(qt_core, "QTimer", None)
+        single_shot = getattr(timer_cls, "singleShot", None)
+        if callable(single_shot):
+            single_shot(0, lambda: self._run_from_hotkey(token))
+            return True
+        return self._run_from_hotkey(token)
+
+    def _run_from_hotkey(self, token):
+        if not self.running or token != self._dispatch_token:
+            return False
+        try:
+            execute(self.context)
+            self.last_error = None
+            return True
+        except Exception as error:
+            self.last_error = str(error)
+            return False
+
+    def stop(self):
+        self._dispatch_token += 1
+        if self.context is not None:
+            input_service = getattr(self.context, "input", None)
+            clear = getattr(
+                input_service,
+                "clear_parent_child_constraint_launcher",
+                None,
+            )
+            if callable(clear):
+                try:
+                    clear(self._callback)
+                except Exception:
+                    pass
+        close()
+        self.running = False
+
+    def status(self):
+        return {
+            "running": self.running,
+            "binding": "{CTRL:P*DN}",
+            "last_error": self.last_error,
+        }
+
+
+def start(context):
+    """Register the resident Ctrl+P launcher on the shared InputRouter."""
+    global _SERVICE
+    if _SERVICE is not None:
+        if _SERVICE.context is context:
+            return _SERVICE.start()
+        _SERVICE.stop()
+    _SERVICE = ParentChildConstraintHotkeyService(context)
+    return _SERVICE.start()
+
+
+def stop():
+    """Unregister the Ctrl+P launcher and close any active dropdown menu."""
+    global _SERVICE
+    service, _SERVICE = _SERVICE, None
+    if service is not None:
+        service.stop()
+    else:
+        close()
+
+
+def status():
+    if _SERVICE is None:
+        return {"running": False}
+    return _SERVICE.status()
