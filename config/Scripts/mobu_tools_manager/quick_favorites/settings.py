@@ -19,11 +19,13 @@ SUPPORTED_KINDS = ("feature", "native_action", "separator")
 QUICK_FAVORITES_FEATURE_ID = "ui.quick_favorites"
 FCURVE_ADD_KEY_FEATURE_ID = "fcurves.add_key"
 FCURVE_SYNC_LOOP_FEATURE_ID = "fcurves.sync_loop_tangents"
+FCURVE_FEATHER_FEATURE_ID = "fcurves.feather_neighbors"
+FCURVE_BRUSH_FEATURE_ID = "fcurves.smooth_brush"
 TIMELINE_MARKER_LABELS_FEATURE_ID = "animation.timeline_marker_labels"
 TIMELINE_ALT_RANGE_FEATURE_ID = "animation.timeline_toggle_alt_range"
 FIND_IN_HIERARCHY_FEATURE_ID = "objects.find_in_hierarchy"
 LEGACY_FCURVE_ADD_KEY_ACTION = "action.fcurve.insert_key"
-SETTINGS_VERSION = 3
+SETTINGS_VERSION = 4
 
 
 DEFAULT_CONTEXTS = {
@@ -71,6 +73,17 @@ DEFAULT_CONTEXTS = {
             "kind": "feature",
             "label": "Sync Loop Tangents",
             "target": FCURVE_SYNC_LOOP_FEATURE_ID,
+        },
+        {"kind": "separator"},
+        {
+            "kind": "feature",
+            "label": "Feather Neighbors",
+            "target": FCURVE_FEATHER_FEATURE_ID,
+        },
+        {
+            "kind": "feature",
+            "label": "Smooth Brush",
+            "target": FCURVE_BRUSH_FEATURE_ID,
         },
     ],
     CONTEXT_TIMELINE: [
@@ -239,6 +252,36 @@ def _migrate_timeline_entries(entries):
     return entries
 
 
+def _migrate_fcurves_entries(entries):
+    existing_targets = {
+        entry.get("target")
+        for entry in entries
+        if entry.get("kind") == "feature"
+    }
+    additions = []
+    if FCURVE_FEATHER_FEATURE_ID not in existing_targets:
+        additions.append(
+            {
+                "kind": "feature",
+                "label": "Feather Neighbors",
+                "target": FCURVE_FEATHER_FEATURE_ID,
+            }
+        )
+    if FCURVE_BRUSH_FEATURE_ID not in existing_targets:
+        additions.append(
+            {
+                "kind": "feature",
+                "label": "Smooth Brush",
+                "target": FCURVE_BRUSH_FEATURE_ID,
+            }
+        )
+    if additions:
+        if entries and entries[-1].get("kind") != "separator":
+            entries.append({"kind": "separator"})
+        entries.extend(additions)
+    return entries
+
+
 def validate_quick_favorites_settings(values=None):
     """Merge partial settings with defaults and return validated data."""
     values = values if isinstance(values, dict) else {}
@@ -260,11 +303,15 @@ def validate_quick_favorites_settings(values=None):
             copy.deepcopy(DEFAULT_CONTEXTS[context]),
         )
         contexts[context] = _normalize_entries(entries)
-    if incoming_version < SETTINGS_VERSION:
+    if incoming_version < 3:
         contexts[CONTEXT_VIEWER] = _migrate_viewer_entries(
             contexts[CONTEXT_VIEWER]
         )
         contexts[CONTEXT_TIMELINE] = _migrate_timeline_entries(
             contexts[CONTEXT_TIMELINE]
+        )
+    if incoming_version < SETTINGS_VERSION:
+        contexts[CONTEXT_FCURVES] = _migrate_fcurves_entries(
+            contexts[CONTEXT_FCURVES]
         )
     return {"version": SETTINGS_VERSION, "contexts": contexts}

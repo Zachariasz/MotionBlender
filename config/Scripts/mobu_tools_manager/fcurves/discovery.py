@@ -94,3 +94,40 @@ def displayed_curve_records(context):
 def selected_curve_records(context):
     """Resolve current-layer curves for visible/focused FCurve channels."""
     return displayed_curve_records(context)
+
+
+def find_visible_fcurve_surface(context=None):
+    """Return the active/visible FCurve canvas widget if available."""
+    if context is not None:
+        try:
+            ui_context = context.ui_context
+            if ui_context.get("hovered") == "fcurve" and ui_context.get("surface") is not None:
+                return ui_context.get("surface")
+            if ui_context.get("active") == "fcurve" and ui_context.get("active_surface") is not None:
+                return ui_context.get("active_surface")
+        except Exception:
+            pass
+    try:
+        from PySide6 import QtWidgets
+    except ImportError:
+        try:
+            from PySide2 import QtWidgets
+        except ImportError:
+            return None
+    app = QtWidgets.QApplication.instance()
+    if app is None:
+        return None
+    try:
+        widgets = app.allWidgets()
+    except Exception:
+        return None
+    for widget in widgets:
+        try:
+            if (
+                str(widget.accessibleName() or "").strip() == "FCurve"
+                and widget.isVisible()
+            ):
+                return widget
+        except Exception:
+            continue
+    return None

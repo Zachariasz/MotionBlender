@@ -121,6 +121,15 @@
       "ui.quick_favorites": ""
     }
   },
+  "fcurves": {
+    "brush_lock_selected": true,
+    "brush_mode": "2d",
+    "brush_radius_px": 45,
+    "brush_strength": 0.35,
+    "feather_auto_tangents": true,
+    "feather_mode": "bridge",
+    "feather_window_frames": 6
+  },
   "features": {
     "animation.render_side_front": {
       "enabled": true
@@ -296,6 +305,19 @@
           "kind": "feature",
           "label": "Set Loop",
           "target": "fcurves.infinite_repetition"
+        },
+        {
+          "kind": "separator"
+        },
+        {
+          "kind": "feature",
+          "label": "Feather Neighbors",
+          "target": "fcurves.feather_neighbors"
+        },
+        {
+          "kind": "feature",
+          "label": "Smooth Brush",
+          "target": "fcurves.smooth_brush"
         }
       ],
       "other": [
@@ -369,7 +391,7 @@
         }
       ]
     },
-    "version": 3
+    "version": 4
   },
   "story": {
     "clip_path_min_distance": 50.0

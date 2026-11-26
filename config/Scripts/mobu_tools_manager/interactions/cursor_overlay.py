@@ -292,6 +292,84 @@ class InteractionOverlay(object):
             True,
         )
 
+        feather_zones = self.status.get("feather_zones") or ()
+        if feather_zones:
+            zone_fill = self.QtGui.QColor(75, 165, 255, 34)
+            zone_border = self.QtGui.QPen(
+                self.QtGui.QColor(110, 190, 255, 110),
+                1.0,
+            )
+            painter.setPen(zone_border)
+            painter.setBrush(zone_fill)
+            for zx, zy, zw, zh in feather_zones:
+                painter.drawRect(
+                    self.QtCore.QRectF(
+                        float(zx),
+                        float(zy),
+                        float(zw),
+                        float(zh),
+                    )
+                )
+
+        brush_band = self.status.get("brush_band")
+        if brush_band:
+            bx0, by0, bx1, by1, band_rgba = brush_band
+            band_color = self.QtGui.QColor(*band_rgba)
+            band_fill = self.QtGui.QColor(
+                band_color.red(),
+                band_color.green(),
+                band_color.blue(),
+                28,
+            )
+            painter.setPen(self.QtGui.QPen(band_color, 1.5))
+            painter.setBrush(band_fill)
+            painter.drawRect(
+                self.QtCore.QRectF(
+                    float(bx0),
+                    float(by0),
+                    float(bx1 - bx0),
+                    float(by1 - by0),
+                )
+            )
+
+        highlight_points = self.status.get("highlight_points") or ()
+        if highlight_points:
+            painter.setPen(
+                self.QtGui.QPen(self.QtGui.QColor(255, 215, 90, 230), 1.5)
+            )
+            painter.setBrush(self.QtGui.QColor(255, 200, 60, 170))
+            for px, py in highlight_points:
+                painter.drawEllipse(
+                    self.QtCore.QPointF(float(px), float(py)),
+                    3.5,
+                    3.5,
+                )
+
+        brush_circle = self.status.get("brush_circle")
+        if brush_circle:
+            cx, cy, radius, rgba = brush_circle
+            ring_color = self.QtGui.QColor(*rgba)
+            painter.setPen(self.QtGui.QPen(ring_color, 1.75))
+            painter.setBrush(
+                self.QtGui.QColor(
+                    ring_color.red(),
+                    ring_color.green(),
+                    ring_color.blue(),
+                    18,
+                )
+            )
+            painter.drawEllipse(
+                self.QtCore.QPointF(float(cx), float(cy)),
+                float(radius),
+                float(radius),
+            )
+            painter.setBrush(ring_color)
+            painter.drawEllipse(
+                self.QtCore.QPointF(float(cx), float(cy)),
+                2.0,
+                2.0,
+            )
+
         radial_line = self.status.get("radial_line")
         if radial_line:
             radial_pen = self.QtGui.QPen(

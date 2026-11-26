@@ -1,0 +1,628 @@
+"""Interactive FCurve Smooth / Relax Brush controller."""
+
+from __future__ import absolute_import
+
+import math
+import time
+
+from .discovery import displayed_curve_records, find_visible_fcurve_surface
+from .snapshots import _key_selected, _key_value
+from .view_transform import FCurveViewTransform
+
+
+def _valid_widget(widget):
+    if widget is None:
+        return False
+    try:
+        try:
+            from shiboken6 import isValid
+        except ImportError:
+            from shiboken2 import isValid
+        return bool(isValid(widget))
+    except Exception:
+        try:
+            widget.rect()
+            return True
+        except Exception:
+            return False
+
+
+MIN_RADIUS_PX = 10
+MAX_RADIUS_PX = 250
+RADIUS_STEP_PX = 5
+MIN_STEP_DISTANCE_PX = 2.0
+MIN_STEP_INTERVAL_S = 0.025
+EPSILON = 1e-6
+
+HOVER_COLOR = (95, 195, 255, 225)
+PAINT_COLOR = (90, 235, 145, 240)
+
+_ACTIVE_BRUSH = None
+
+
+def _clamp(value, minimum, maximum):
+    return max(float(minimum), min(float(maximum), float(value)))
+
+
+def _widget_global_rect(widget):
+    rect = widget.rect()
+    top_left = widget.mapToGlobal(rect.topLeft())
+    return (
+        int(top_left.x()),
+        int(top_left.y()),
+        int(rect.width()),
+        int(rect.height()),
+    )
+
+
+def _key_time_ticks(curve, index):
+    try:
+        return int(curve.KeyGetTime(index).Get())
+    except Exception:
+        pass
+    try:
+        return int(curve.Keys[index].Time.Get())
+    except Exception:
+        return 0
+
+
+def _local_cursor_in_rect(global_cursor, rect):
+    gx, gy, _w, _h = rect
+    return float(global_cursor[0]) - float(gx), float(global_cursor[1]) - float(gy)
+
+
+def compute_brush_step_updates(
+    curve_keys,
+    transform,
+    local_cursor,
+    radius_px,
+    strength,
+    lock_selected=True,
+    mode="2d",
+):
+    """Compute relaxed values for keys on one curve inside the brush reach.
+
+    ``curve_keys`` is an ordered sequence of ``(index, time_ticks, value, selected)``.
+    Endpoints (0 and N-1) are always kept pinned.  Returns a dict ``{index: new_value}``
+    plus a list of ``(px, py)`` local coordinates for highlighted keys.
+    """
+    count = len(curve_keys)
+    if count < 3:
+        return {}, ()
+
+    cx, cy = float(local_cursor[0]), float(local_cursor[1])
+    radius = max(1.0, float(radius_px))
+    radius_sq = radius * radius
+    strength = _clamp(strength, 0.0, 1.0)
+    mode = str(mode or "2d").lower()
+
+    updates = {}
+    highlights = []
+    for pos in range(1, count - 1):
+        index, time_ticks, value, selected = curve_keys[pos]
+        if lock_selected and selected:
+            continue
+        px, py = transform.key_local_point(time_ticks, value)
+        dx = float(px) - cx
+        if mode == "1d_time":
+            dist_sq = dx * dx
+        else:
+            dy = float(py) - cy
+            dist_sq = (dx * dx) + (dy * dy)
+        if dist_sq > radius_sq:
+            continue
+
+        highlights.append((float(px), float(py)))
+        normalized = dist_sq / radius_sq
+        falloff = (1.0 - normalized) ** 2
+        alpha = strength * falloff
+        if alpha <= EPSILON:
+            continue
+
+        _pi, prev_t, prev_v, _ps = curve_keys[pos - 1]
+        _ni, next_t, next_v, _ns = curve_keys[pos + 1]
+        dt_left = abs(float(time_ticks - prev_t))
+        dt_right = abs(float(next_t - time_ticks))
+        denom = dt_left + dt_right
+        if denom <= EPSILON:
+            continue
+        target = ((dt_right * float(prev_v)) + (dt_left * float(next_v))) / denom
+        new_value = float(value) + (alpha * (target - float(value)))
+        if abs(new_value - float(value)) > EPSILON:
+            updates[int(index)] = float(new_value)
+
+    return updates, tuple(highlights)
+
+
+class FCurveSmoothBrushController(object):
+    """Multi-stroke interactive relax brush operating over the FCurve editor."""
+
+    handles_wheel = True
+
+    def __init__(self, context, surface, manager=None):
+        self.context = context
+        self.surface = surface
+        self.manager = manager
+        self.invocation = {
+            "operation": "brush",
+            "domain": "fcurve",
+            "ui_context": "fcurve",
+            "surface": surface,
+        }
+        self.active = False
+        self.painting = False
+        self.pending_right_exit = False
+        self.radius_px = 45
+        self.strength = 0.35
+        self.lock_selected = True
+        self.mode = "2d"
+        self.auto_tangents = True
+        self.records = ()
+        self.transform = None
+        self._transform_dirty = False
+        self._overlay_rect = None
+        self._overlay = None
+        self._cursor_claimed = False
+        self._stroke_undo = None
+        self._last_paint_cursor = None
+        self._last_paint_time = 0.0
+        self._cursor_global = (0.0, 0.0)
+        self._shift_down = False
+        self._snapshot_cache = {}
+
+    def _load_settings(self):
+        settings = {}
+        if self.manager is not None and hasattr(self.manager, "fcurves_settings"):
+            settings = dict(self.manager.fcurves_settings() or {})
+        else:
+            settings = dict(getattr(self.context, "fcurves_settings", {}) or {})
+        self.radius_px = int(
+            _clamp(settings.get("brush_radius_px", 45), MIN_RADIUS_PX, MAX_RADIUS_PX)
+        )
+        self.strength = float(
+            _clamp(settings.get("brush_strength", 0.35), 0.05, 1.0)
+        )
+        self.lock_selected = bool(settings.get("brush_lock_selected", True))
+        mode = str(settings.get("brush_mode", "2d") or "2d").lower()
+        self.mode = mode if mode in ("2d", "1d_time") else "2d"
+        self.auto_tangents = bool(settings.get("feather_auto_tangents", True))
+
+    def _save_settings(self):
+        if self.manager is not None and hasattr(
+            self.manager, "update_fcurves_settings"
+        ):
+            try:
+                self.manager.update_fcurves_settings(
+                    {
+                        "brush_radius_px": int(self.radius_px),
+                        "brush_lock_selected": bool(self.lock_selected),
+                        "brush_mode": str(self.mode),
+                    }
+                )
+            except Exception:
+                pass
+
+    def _ensure_surface(self):
+        if _valid_widget(self.surface):
+            return self.surface
+        reacquired = find_visible_fcurve_surface(self.context)
+        if _valid_widget(reacquired):
+            self.surface = reacquired
+            self.invocation["surface"] = reacquired
+            try:
+                self.context.input.rebind_surface(self, reacquired)
+            except Exception:
+                pass
+            return reacquired
+        return None
+
+    def start(self):
+        if self.active:
+            return True
+        if self._ensure_surface() is None:
+            return False
+        self._load_settings()
+        self.records = displayed_curve_records(self.context)
+        self._overlay_rect = _widget_global_rect(self.surface)
+        self._cursor_global = self.context.input.cursor_position()
+        self._ensure_transform(force=True)
+        self._overlay = self.context.overlays.claim(self, self._overlay_rect)
+        try:
+            self._cursor_claimed = bool(
+                self.context.overlays.claim_cursor(
+                    self,
+                    self.surface,
+                    "brush",
+                )
+            )
+        except Exception:
+            self._cursor_claimed = False
+        self.context.input.claim(
+            self,
+            self.handle_input,
+            self.stop,
+            self.surface,
+        )
+        self.active = True
+        self._refresh_curve_cache()
+        self._update_overlay(repaint_immediately=True)
+        return True
+
+    def stop(self):
+        global _ACTIVE_BRUSH
+        if not self.active:
+            if _ACTIVE_BRUSH is self:
+                _ACTIVE_BRUSH = None
+            return
+        self.active = False
+        self.painting = False
+        self.pending_right_exit = False
+        self._end_stroke(commit=True)
+        try:
+            self.context.input.release(self)
+        except Exception:
+            pass
+        try:
+            self.context.overlays.release(self)
+        except Exception:
+            pass
+        if self._cursor_claimed:
+            try:
+                self.context.overlays.release_cursor(self)
+            except Exception:
+                pass
+            self._cursor_claimed = False
+        self._overlay = None
+        if _ACTIVE_BRUSH is self:
+            _ACTIVE_BRUSH = None
+
+    def should_pass_through(self, payload):
+        event_type = payload.get("type")
+        button = payload.get("button")
+        if event_type in ("mouse_press", "mouse_move", "mouse_release"):
+            if button == "middle" or self.context.input.mouse_button_down("middle"):
+                self._transform_dirty = True
+                return True
+        if event_type == "wheel":
+            if not payload.get("shift"):
+                self._transform_dirty = True
+                return True
+        return False
+
+    def _ensure_transform(self, force=False):
+        if self._ensure_surface() is None:
+            self.transform = None
+            return
+        if self._transform_dirty or self.transform is None or force:
+            if self._transform_dirty:
+                try:
+                    self.context.graph_transforms.invalidate_surface(
+                        self.surface
+                    )
+                except Exception:
+                    pass
+                self._transform_dirty = False
+            try:
+                self._overlay_rect = _widget_global_rect(self.surface)
+                if self._overlay is not None:
+                    self._overlay.set_rect(self._overlay_rect)
+            except Exception:
+                pass
+            try:
+                self.transform = FCurveViewTransform.capture(
+                    self.context,
+                    self.surface,
+                    self.records,
+                    (),
+                )
+            except Exception:
+                self.transform = None
+
+    def _refresh_curve_cache(self):
+        self.records = displayed_curve_records(self.context)
+        cache = {}
+        for record in self.records:
+            curve = record.curve
+            try:
+                key_count = len(curve.Keys)
+            except Exception:
+                continue
+            entries = []
+            for idx in range(key_count):
+                entries.append(
+                    [
+                        idx,
+                        _key_time_ticks(curve, idx),
+                        _key_value(curve, idx),
+                        _key_selected(curve, idx),
+                    ]
+                )
+            cache[record] = entries
+        self._snapshot_cache = cache
+
+    def _begin_stroke(self):
+        self._end_stroke(commit=True)
+        self._refresh_curve_cache()
+        self._stroke_undo = self.context.undo.begin("FCurve Smooth Brush")
+        for record in self.records:
+            if record.property is not None:
+                self._stroke_undo.add_property(record.property)
+        self.painting = True
+        self._last_paint_cursor = None
+        self._last_paint_time = 0.0
+
+    def _end_stroke(self, commit=True):
+        if self._stroke_undo is not None:
+            try:
+                if commit:
+                    self._stroke_undo.commit()
+                else:
+                    self._stroke_undo.cancel()
+            except Exception:
+                pass
+            self._stroke_undo = None
+        self.painting = False
+        self._last_paint_cursor = None
+
+    @staticmethod
+    def _set_auto_tangent(curve, index):
+        try:
+            from pyfbsdk import FBTangentMode
+
+            curve.KeySetTangentBreak(index, False)
+            curve.KeySetTangentMode(index, FBTangentMode.kFBTangentModeAuto)
+        except Exception:
+            pass
+
+    def _apply_brush_at(self, global_cursor, force=False):
+        self._ensure_transform()
+        if self.transform is None or self._overlay_rect is None:
+            return False
+        now = time.perf_counter()
+        if not force and self._last_paint_cursor is not None:
+            dist = math.hypot(
+                float(global_cursor[0]) - float(self._last_paint_cursor[0]),
+                float(global_cursor[1]) - float(self._last_paint_cursor[1]),
+            )
+            if (
+                dist < MIN_STEP_DISTANCE_PX
+                and (now - self._last_paint_time) < MIN_STEP_INTERVAL_S
+            ):
+                return False
+        self._last_paint_cursor = (
+            float(global_cursor[0]),
+            float(global_cursor[1]),
+        )
+        self._last_paint_time = now
+
+        local_cursor = _local_cursor_in_rect(
+            global_cursor,
+            self._overlay_rect,
+        )
+        effective_strength = (
+            self.strength * 0.25 if self._shift_down else self.strength
+        )
+        any_changed = False
+        for record, entries in self._snapshot_cache.items():
+            updates, _highlights = compute_brush_step_updates(
+                entries,
+                self.transform,
+                local_cursor,
+                self.radius_px,
+                effective_strength,
+                lock_selected=self.lock_selected,
+                mode=self.mode,
+            )
+            if not updates:
+                continue
+            curve = record.curve
+            began = False
+            try:
+                try:
+                    curve.EditBegin()
+                    began = True
+                except Exception:
+                    try:
+                        curve.KeyModifyBegin()
+                        began = True
+                    except Exception:
+                        pass
+                for index, new_value in updates.items():
+                    try:
+                        curve.KeySetValue(index, new_value)
+                    except Exception:
+                        curve.Keys[index].Value = new_value
+                    entries[index][2] = float(new_value)
+                    if self.auto_tangents:
+                        self._set_auto_tangent(curve, index)
+                any_changed = True
+            finally:
+                if began:
+                    try:
+                        curve.EditEnd()
+                    except Exception:
+                        try:
+                            curve.KeyModifyEnd()
+                        except Exception:
+                            pass
+        if any_changed:
+            self.context.evaluation.request_fcurve()
+        return any_changed
+
+    def _collect_highlights(self, local_cursor):
+        if self.transform is None:
+            return ()
+        highlights = []
+        for entries in self._snapshot_cache.values():
+            _updates, curve_highlights = compute_brush_step_updates(
+                entries,
+                self.transform,
+                local_cursor,
+                self.radius_px,
+                0.0,
+                lock_selected=self.lock_selected,
+                mode=self.mode,
+            )
+            if curve_highlights:
+                highlights.extend(curve_highlights)
+        return tuple(highlights)
+
+    def _update_overlay(self, repaint_immediately=False):
+        if self._overlay is None or self._overlay_rect is None:
+            return
+        local_x, local_y = _local_cursor_in_rect(
+            self._cursor_global,
+            self._overlay_rect,
+        )
+        color = PAINT_COLOR if self.painting else HOVER_COLOR
+        highlights = self._collect_highlights((local_x, local_y))
+
+        status = {
+            "text": (
+                "Smooth Brush | R: %dpx | Str: %d%% | Lock Sel: %s | Mode: %s"
+                "  ([/]: Size | L: Lock | X: 1D/2D | Esc/RMB: Exit)"
+                % (
+                    int(self.radius_px),
+                    int(round(self.strength * (25.0 if self._shift_down else 100.0))),
+                    "ON" if self.lock_selected else "OFF",
+                    "1D" if self.mode == "1d_time" else "2D",
+                )
+            ),
+            "highlight_points": highlights,
+        }
+        if self.mode == "1d_time" and self.transform is not None:
+            _pl, plot_top, _pr, plot_bottom = self.transform.plot_rect
+            status["brush_band"] = (
+                float(local_x) - float(self.radius_px),
+                float(plot_top),
+                float(local_x) + float(self.radius_px),
+                float(plot_bottom),
+                color,
+            )
+        else:
+            status["brush_circle"] = (
+                float(local_x),
+                float(local_y),
+                float(self.radius_px),
+                color,
+            )
+        self._overlay.update(status)
+        if not self._overlay.widget.isVisible():
+            self._overlay.show()
+            if repaint_immediately:
+                self._overlay.repaint()
+
+    def _adjust_radius(self, delta_px):
+        new_radius = int(
+            _clamp(self.radius_px + delta_px, MIN_RADIUS_PX, MAX_RADIUS_PX)
+        )
+        if new_radius != self.radius_px:
+            self.radius_px = new_radius
+            self._save_settings()
+
+    def handle_input(self, payload):
+        if not self.active:
+            return False
+        event_type = payload.get("type")
+        if "cursor" in payload and payload["cursor"] is not None:
+            self._cursor_global = (
+                float(payload["cursor"][0]),
+                float(payload["cursor"][1]),
+            )
+        self._shift_down = bool(payload.get("shift"))
+
+        if event_type == "context_menu":
+            return True
+
+        if event_type == "wheel":
+            delta = int(payload.get("wheel_delta") or 0)
+            if delta and self._shift_down:
+                step = RADIUS_STEP_PX if delta > 0 else -RADIUS_STEP_PX
+                self._adjust_radius(step)
+                self._update_overlay()
+            return True
+
+        if event_type == "key_press" and not payload.get("auto_repeat"):
+            key = str(payload.get("key") or "").upper()
+            if key in ("ESCAPE", "ESC", "ENTER", "RETURN"):
+                if key in ("ESCAPE", "ESC") and self.painting:
+                    self._end_stroke(commit=False)
+                    self._refresh_curve_cache()
+                    self._update_overlay()
+                else:
+                    self.stop()
+                return True
+            if key in ("[", "91"):
+                self._adjust_radius(-RADIUS_STEP_PX)
+            elif key in ("]", "93"):
+                self._adjust_radius(RADIUS_STEP_PX)
+            elif key == "L":
+                self.lock_selected = not self.lock_selected
+                self._save_settings()
+            elif key == "X":
+                self.mode = "1d_time" if self.mode == "2d" else "2d"
+                self._save_settings()
+            self._update_overlay()
+            return True
+
+        if event_type == "mouse_press":
+            button = payload.get("button")
+            if button == "left":
+                self._ensure_transform()
+                self._begin_stroke()
+                self._apply_brush_at(self._cursor_global, force=True)
+                self._update_overlay()
+                return True
+            if button == "right":
+                self.pending_right_exit = True
+                return True
+
+        if event_type == "mouse_release":
+            button = payload.get("button")
+            if button == "left" and self.painting:
+                self._end_stroke(commit=True)
+                self._update_overlay()
+                return True
+            if button == "right" and self.pending_right_exit:
+                self.pending_right_exit = False
+                self.context.input.arm_terminal_guard("right")
+                self.stop()
+                return True
+
+        if event_type == "mouse_move":
+            if self.painting:
+                self._apply_brush_at(self._cursor_global)
+            elif self._transform_dirty:
+                self._ensure_transform()
+                self._refresh_curve_cache()
+            self._update_overlay()
+            return True
+
+        if event_type == "key_release":
+            self._update_overlay()
+        return True
+
+
+def active_brush():
+    return _ACTIVE_BRUSH
+
+
+def toggle_brush(context, surface, manager=None):
+    global _ACTIVE_BRUSH
+    if _ACTIVE_BRUSH is not None:
+        previous = _ACTIVE_BRUSH
+        previous.stop()
+        if previous.surface is surface:
+            return None
+    controller = FCurveSmoothBrushController(context, surface, manager=manager)
+    if controller.start():
+        _ACTIVE_BRUSH = controller
+        return controller
+    return None
+
+
+def stop_active_brush():
+    global _ACTIVE_BRUSH
+    if _ACTIVE_BRUSH is not None:
+        _ACTIVE_BRUSH.stop()
+        _ACTIVE_BRUSH = None

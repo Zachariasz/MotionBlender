@@ -53,6 +53,7 @@ class MotionBuilderToolsManager(object):
         self.ui = None
         self.story_toolbar = None
         self.viewer_toolbar = None
+        self.fcurves_toolbar = None
         self.menu_launcher = None
         self.keyboard_path = None
         self.profile_name = ""
@@ -205,6 +206,7 @@ class MotionBuilderToolsManager(object):
             self.diagnostics,
             self.settings.data.get("interaction"),
             self.settings.data.get("story"),
+            self.settings.data.get("fcurves"),
         )
         self.runtime.start()
         native_action_backups = os.path.join(
@@ -244,6 +246,20 @@ class MotionBuilderToolsManager(object):
             self.viewer_toolbar = None
             self._record(
                 "viewer_toolbar_start_error",
+                error=traceback.format_exc(),
+            )
+        try:
+            from .fcurves.toolbar import FCurvesToolbarController
+
+            self.fcurves_toolbar = FCurvesToolbarController(
+                self,
+                self.runtime.ui,
+            )
+            self.fcurves_toolbar.start()
+        except Exception:
+            self.fcurves_toolbar = None
+            self._record(
+                "fcurves_toolbar_start_error",
                 error=traceback.format_exc(),
             )
         self.started = True
@@ -1086,6 +1102,32 @@ class MotionBuilderToolsManager(object):
         self._refresh_ui()
         return validated
 
+    def fcurves_settings(self):
+        from .fcurves.settings import validate_fcurves_settings
+
+        if self.settings is None:
+            return validate_fcurves_settings()
+        return validate_fcurves_settings(self.settings.data.get("fcurves"))
+
+    def update_fcurves_settings(self, values):
+        from .fcurves.settings import validate_fcurves_settings
+
+        existing = (
+            dict(self.settings.data.get("fcurves") or {})
+            if self.settings is not None
+            else {}
+        )
+        existing.update(dict(values or {}))
+        validated = validate_fcurves_settings(existing)
+        if self.settings is not None:
+            self.settings.data["fcurves"] = validated
+            self.settings.save()
+        if self.runtime is not None:
+            self.runtime.fcurves_settings = dict(validated)
+        self._record("fcurves_settings_updated", values=validated)
+        self._refresh_ui()
+        return validated
+
     def quick_favorites_settings(self):
         from .quick_favorites.settings import (
             validate_quick_favorites_settings,
@@ -1415,6 +1457,11 @@ class MotionBuilderToolsManager(object):
                 self.viewer_toolbar.refresh()
             except Exception:
                 pass
+        if self.fcurves_toolbar is not None:
+            try:
+                self.fcurves_toolbar.refresh()
+            except Exception:
+                pass
 
     def shutdown(self, application_exit=False):
         if not self.started or self._shutting_down:
@@ -1423,6 +1470,15 @@ class MotionBuilderToolsManager(object):
         self._unregister_file_exit()
         try:
             self._remove_idle_warmup()
+            if self.fcurves_toolbar is not None:
+                try:
+                    self.fcurves_toolbar.stop()
+                except Exception:
+                    self._record(
+                        "fcurves_toolbar_stop_error",
+                        error=traceback.format_exc(),
+                    )
+                self.fcurves_toolbar = None
             if self.viewer_toolbar is not None:
                 try:
                     self.viewer_toolbar.stop()

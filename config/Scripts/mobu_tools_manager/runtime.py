@@ -345,10 +345,17 @@ class UIContextService(object):
         self.activation_callback = None
         self.surface_enter_callback = None
         self.installed = False
+        self._event_constants_cache = None
+        self._activation_cleanup_pending = False
         outer = self
 
         class EventFilter(QtCore.QObject):
             def eventFilter(self, watched, event):
+                try:
+                    if outer._is_ignored_event(event):
+                        return False
+                except Exception:
+                    pass
                 consumed = False
                 try:
                     consumed = bool(outer._observe(watched, event))
@@ -682,12 +689,19 @@ class UIContextService(object):
         self._surface_cache = {}
         self._surface_generations = {}
         self._surface_geometry = {}
+        self.active_widget = None
         self.active_surface = None
+        self.hovered_widget = None
         self.hovered_surface = None
 
-    def _observe(self, watched, event):
-        event_type = event.type()
-        qevent = self.QtCore.QEvent
+    def _event_constants(self):
+        qt_core = getattr(self, "QtCore", None)
+        cache = getattr(self, "_event_constants_cache", None)
+        if cache is not None and cache[0] is qt_core:
+            return cache[1]
+        if qt_core is None:
+            return None
+        qevent = qt_core.QEvent
         qevent_type = getattr(qevent, "Type", qevent)
 
         def event_value(name):
@@ -696,7 +710,24 @@ class UIContextService(object):
                 value = getattr(qevent_type, name, None)
             return value
 
-        focus_types = set(
+        ignored_types = frozenset(
+            value
+            for value in (
+                event_value("Timer"),
+                event_value("ZeroTimerEvent"),
+                event_value("Paint"),
+                event_value("UpdateRequest"),
+                event_value("UpdateLater"),
+                event_value("MetaCall"),
+                event_value("DeferredDelete"),
+                event_value("ThreadChange"),
+                event_value("PolishRequest"),
+                event_value("ChildPolished"),
+                event_value("HoverMove"),
+            )
+            if value is not None
+        )
+        focus_types = frozenset(
             value
             for value in (
                 event_value("FocusIn"),
@@ -704,7 +735,7 @@ class UIContextService(object):
             )
             if value is not None
         )
-        hover_types = set(
+        hover_types = frozenset(
             value
             for value in (
                 event_value("Enter"),
@@ -712,6 +743,57 @@ class UIContextService(object):
             )
             if value is not None
         )
+        generation_types = frozenset(
+            value
+            for value in (
+                event_value("Wheel"),
+                event_value("Resize"),
+                event_value("DevicePixelRatioChange"),
+            )
+            if value is not None
+        )
+        qt_ns = getattr(qt_core, "Qt", None)
+        middle_button = None
+        if qt_ns is not None:
+            try:
+                middle_button = getattr(
+                    getattr(qt_ns, "MouseButton", qt_ns),
+                    "MiddleButton",
+                )
+            except Exception:
+                middle_button = None
+        constants = {
+            "ignored_types": ignored_types,
+            "focus_types": focus_types,
+            "hover_types": hover_types,
+            "generation_types": generation_types,
+            "window_activate": event_value("WindowActivate"),
+            "enter": event_value("Enter"),
+            "mouse_move": event_value("MouseMove"),
+            "destroy": event_value("Destroy"),
+            "middle_button": middle_button,
+        }
+        self._event_constants_cache = (qt_core, constants)
+        return constants
+
+    def _is_ignored_event(self, event):
+        constants = self._event_constants()
+        if not constants:
+            return False
+        return event.type() in constants["ignored_types"]
+
+    def _observe(self, watched, event):
+        constants = self._event_constants()
+        event_type = event.type()
+        if constants is None or event_type in constants["ignored_types"]:
+            return False
+        focus_types = constants["focus_types"]
+        hover_types = constants["hover_types"]
+        window_activate = constants["window_activate"]
+        enter_type = constants["enter"]
+        mouse_move = constants["mouse_move"]
+        destroy_type = constants["destroy"]
+        generation_types = constants["generation_types"]
         if event_type in focus_types:
             self.active_widget = watched
             self.active_classification = self.classify(watched)
@@ -724,23 +806,28 @@ class UIContextService(object):
                 self.active_classification,
             )
             if (
-                event_type == event_value("WindowActivate")
+                event_type == window_activate
                 and callable(self.activation_callback)
             ):
-                callback = self.activation_callback
-                callback(self.active_surface)
+                activation_callback = self.activation_callback
+                if self.active_surface is not None:
+                    activation_callback(self.active_surface)
 
-                def post_activation_cleanup():
-                    if self.activation_callback is callback:
-                        callback(None)
+                if not getattr(self, "_activation_cleanup_pending", False):
+                    self._activation_cleanup_pending = True
 
-                try:
-                    self.QtCore.QTimer.singleShot(
-                        0,
-                        post_activation_cleanup,
-                    )
-                except Exception:
-                    pass
+                    def post_activation_cleanup(expected=activation_callback):
+                        self._activation_cleanup_pending = False
+                        if self.activation_callback is expected:
+                            expected(None)
+
+                    try:
+                        self.QtCore.QTimer.singleShot(
+                            0,
+                            post_activation_cleanup,
+                        )
+                    except Exception:
+                        self._activation_cleanup_pending = False
         if event_type in hover_types:
             previous_surface = self.hovered_surface
             self.hovered_widget = watched
@@ -756,24 +843,13 @@ class UIContextService(object):
             if (
                 self.hovered_surface is not None
                 and (
-                    event_type == event_value("Enter")
+                    event_type == enter_type
                     or self.hovered_surface is not previous_surface
                 )
                 and callable(self.surface_enter_callback)
             ):
                 self.surface_enter_callback(self.hovered_surface)
 
-        generation_types = set(
-            value
-            for value in (
-                event_value("Wheel"),
-                event_value("Resize"),
-                event_value("DevicePixelRatioChange"),
-            )
-            if value is not None
-        )
-        mouse_move = event_value("MouseMove")
-        destroy_type = event_value("Destroy")
         needs_surface = (
             event_type in generation_types
             or event_type == mouse_move
@@ -791,19 +867,18 @@ class UIContextService(object):
             self._bump_surface_generation(surface)
         if event_type == mouse_move and surface is not None:
             try:
-                middle = getattr(
-                    getattr(
-                        self.QtCore.Qt,
-                        "MouseButton",
-                        self.QtCore.Qt,
-                    ),
-                    "MiddleButton",
-                )
-                if event.buttons() & middle:
+                middle = constants["middle_button"]
+                if middle is not None and (event.buttons() & middle):
                     self._bump_surface_generation(surface)
             except Exception:
                 pass
         if event_type == destroy_type:
+            if watched is self.active_widget:
+                self.active_widget = None
+                self.active_surface = None
+            if watched is self.hovered_widget:
+                self.hovered_widget = None
+                self.hovered_surface = None
             self._bump_surface_generation(surface)
             if callable(self.invalidation_callback):
                 self.invalidation_callback(surface or watched)
@@ -818,9 +893,9 @@ class UIContextService(object):
                 if value[0] is not watched and value[0] is not surface
             )
         consumed = False
-        for callback in tuple(self._event_observers):
+        for observer in tuple(self._event_observers):
             try:
-                consumed = bool(callback(watched, event)) or consumed
+                consumed = bool(observer(watched, event)) or consumed
             except Exception:
                 pass
         return consumed
@@ -847,6 +922,8 @@ class UIContextService(object):
             except Exception:
                 pass
         self.installed = False
+        self._event_constants_cache = None
+        self._activation_cleanup_pending = False
         self.invalidate()
 
     def snapshot(self):
@@ -1655,10 +1732,13 @@ class InputRouter(object):
     def _button_name(self, button):
         left = self._enum(self.QtCore.Qt, "MouseButton", "LeftButton")
         right = self._enum(self.QtCore.Qt, "MouseButton", "RightButton")
+        middle = self._enum(self.QtCore.Qt, "MouseButton", "MiddleButton")
         if button == left:
             return "left"
         if button == right:
             return "right"
+        if middle is not None and button == middle:
+            return "middle"
         return "other"
 
     def _key_name(self, event):
@@ -1720,6 +1800,17 @@ class InputRouter(object):
                 payload["button"] = self._button_name(event.button())
             except Exception:
                 payload["button"] = "other"
+        elif event_type == "wheel":
+            try:
+                angle_delta = event.angleDelta()
+                payload["wheel_delta"] = int(
+                    angle_delta.y() or angle_delta.x()
+                )
+            except Exception:
+                try:
+                    payload["wheel_delta"] = int(event.delta())
+                except Exception:
+                    payload["wheel_delta"] = 0
         return payload
 
     def _shortcut_focus_is_blocked(self):
@@ -2099,23 +2190,38 @@ class InputRouter(object):
             return False
         return result is not None and result is not False
 
-    def handle_qt_event(self, watched, event):
-        qevent = self.QtCore.QEvent
+    def _qt_event_mapping(self):
+        qt_core = getattr(self, "QtCore", None)
+        cache = getattr(self, "_qt_event_mapping_cache", None)
+        if cache is not None and cache[0] is qt_core:
+            return cache[1]
+        if qt_core is None:
+            return {}
+        qevent = qt_core.QEvent
         qevent_type = getattr(qevent, "Type", qevent)
 
         def event_value(name):
             return getattr(qevent_type, name, getattr(qevent, name, None))
 
-        mapping = {
-            event_value("MouseMove"): "mouse_move",
-            event_value("MouseButtonPress"): "mouse_press",
-            event_value("MouseButtonDblClick"): "mouse_press",
-            event_value("MouseButtonRelease"): "mouse_release",
-            event_value("KeyPress"): "key_press",
-            event_value("KeyRelease"): "key_release",
-            event_value("ContextMenu"): "context_menu",
-        }
-        event_type = mapping.get(event.type())
+        mapping = {}
+        for qt_name, action_name in (
+            ("MouseMove", "mouse_move"),
+            ("MouseButtonPress", "mouse_press"),
+            ("MouseButtonDblClick", "mouse_press"),
+            ("MouseButtonRelease", "mouse_release"),
+            ("KeyPress", "key_press"),
+            ("KeyRelease", "key_release"),
+            ("ContextMenu", "context_menu"),
+            ("Wheel", "wheel"),
+        ):
+            value = event_value(qt_name)
+            if value is not None:
+                mapping[value] = action_name
+        self._qt_event_mapping_cache = (qt_core, mapping)
+        return mapping
+
+    def handle_qt_event(self, watched, event):
+        event_type = self._qt_event_mapping().get(event.type())
         if event_type is None:
             return False
         if (
@@ -2126,6 +2232,8 @@ class InputRouter(object):
         if event_type.startswith("mouse_"):
             self._remember_mouse_cursor(event)
         if self.callback is None:
+            if event_type == "wheel":
+                return False
             if (
                 event_type == "key_press"
                 and self._try_character_keying_launcher(event)
@@ -2178,6 +2286,15 @@ class InputRouter(object):
                 return True
             return False
         payload = self._payload(event_type, event)
+        if event_type == "wheel" and not getattr(
+            self.owner,
+            "handles_wheel",
+            False,
+        ):
+            return False
+        pass_through = getattr(self.owner, "should_pass_through", None)
+        if callable(pass_through) and pass_through(payload):
+            return False
         if event_type == "mouse_move" and self._queue:
             if self._queue[-1].get("type") == "mouse_move":
                 self._queue[-1] = payload
@@ -2351,7 +2468,7 @@ class OverlayCoordinator(object):
         self.cursor_cleanup_generation = 0
 
     def _cursor_for_style(self, style):
-        if str(style or "").lower() not in ("rotate", "scale"):
+        if str(style or "").lower() not in ("rotate", "scale", "brush"):
             return self.default_cursor
         return self._blank_cursor
 
@@ -2717,6 +2834,8 @@ class OverlayCoordinator(object):
         """Remove manager cursors that survived reload or app activation."""
         if self.owner is not None or self.cursor_owner is not None:
             return False
+        if self.default_cursor is None and self._blank_cursor is None:
+            return False
 
         surfaces = []
         if surface is not None:
@@ -3079,6 +3198,10 @@ class CommandContext(object):
         return dict(self._runtime.story_settings)
 
     @property
+    def fcurves_settings(self):
+        return dict(self._runtime.fcurves_settings)
+
+    @property
     def interactions(self):
         return self._runtime.interactions
 
@@ -3148,8 +3271,10 @@ class RuntimeServices(object):
         diagnostics=None,
         interaction_settings=None,
         story_settings=None,
+        fcurves_settings=None,
     ):
         import pyfbsdk as sdk
+        from .fcurves.settings import validate_fcurves_settings
         from .fcurves.view_transform import FCurveViewTransformCache
         from .interactions.policy import InteractionPolicy
         from .interactions.session import InteractionManager
@@ -3160,6 +3285,7 @@ class RuntimeServices(object):
         self.diagnostics = diagnostics
         self.policy = InteractionPolicy(interaction_settings)
         self.story_settings = validate_story_settings(story_settings)
+        self.fcurves_settings = validate_fcurves_settings(fcurves_settings)
         self.system = sdk.FBSystem()
         self.application = sdk.FBApplication()
         self.player_control = sdk.FBPlayerControl()
@@ -3340,7 +3466,23 @@ class RuntimeServices(object):
     def _safe_take_identity(self):
         try:
             take = self.system.CurrentTake
-            return (id(take), str(take.Name))
+            if take is None:
+                return None
+            take_name = str(
+                getattr(take, "FullName", None)
+                or getattr(take, "Name", "")
+            )
+            take_index = -1
+            try:
+                takes = getattr(self.scene, "Takes", None)
+                if takes is not None:
+                    for index, candidate in enumerate(takes):
+                        if candidate == take:
+                            take_index = index
+                            break
+            except Exception:
+                pass
+            return (take_index, take_name)
         except Exception:
             return None
 

@@ -1,0 +1,540 @@
+"""Manager-owned settings menu button for MotionBuilder's native FCurves UI."""
+
+from __future__ import absolute_import
+
+try:
+    from PySide6 import QtCore, QtWidgets
+    from shiboken6 import isValid as _is_valid
+except ImportError:
+    from PySide2 import QtCore, QtWidgets
+    from shiboken2 import isValid as _is_valid
+
+from .settings import DEFAULTS
+
+
+CONTAINER_OBJECT_NAME = "mobu_tools_manager_fcurves_toolbar_container"
+SETTINGS_BUTTON_OBJECT_NAME = "mobu_tools_manager_fcurves_settings"
+SETTINGS_MENU_OBJECT_NAME = "mobu_tools_manager_fcurves_settings_menu"
+FEATHER_FEATURE_ID = "fcurves.feather_neighbors"
+BRUSH_FEATURE_ID = "fcurves.smooth_brush"
+
+HOST_ACCESSIBLE_NAME = "FCurvePropertyView"
+ROW_ACCESSIBLE_NAME = "TopPanel"
+REQUIRED_ROW_CONTROLS = frozenset(
+    (
+        "previouskey",
+        "key",
+        "nextkey",
+        "frameall",
+        "autotangent",
+        "unifytangent",
+    )
+)
+RETRY_INTERVAL_MS = 500
+CONTAINER_WIDTH = 26
+BUTTON_STYLE = (
+    "QToolButton {"
+    " background-color: #5c5c5c;"
+    " border: 1px solid #3a3a3a;"
+    " border-radius: 2px;"
+    " color: #e8e8e8;"
+    " font-weight: bold;"
+    " padding: 0px 2px;"
+    " }"
+    " QToolButton:hover {"
+    " border-color: palette(highlight);"
+    " background-color: #6a6a6a;"
+    " }"
+    " QToolButton:pressed {"
+    " background-color: #484848;"
+    " }"
+    " QToolButton::menu-indicator {"
+    " image: none;"
+    " width: 0px;"
+    " }"
+)
+
+
+def _event_value(name):
+    qevent = QtCore.QEvent
+    scoped = getattr(qevent, "Type", qevent)
+    value = getattr(qevent, name, None)
+    if value is None:
+        value = getattr(scoped, name, None)
+    return value
+
+
+def _qt_value(name, scoped_name):
+    value = getattr(QtCore.Qt, name, None)
+    if value is not None:
+        return value
+    scoped = getattr(QtCore.Qt, scoped_name, None)
+    return getattr(scoped, name)
+
+
+def _accessible_name(widget):
+    try:
+        return str(widget.accessibleName() or "").strip()
+    except Exception:
+        return ""
+
+
+def _valid(widget):
+    if widget is None:
+        return False
+    try:
+        return bool(_is_valid(widget))
+    except Exception:
+        try:
+            widget.objectName()
+            return True
+        except Exception:
+            return False
+
+
+def _visible(widget):
+    if not _valid(widget):
+        return False
+    try:
+        return bool(widget.isVisible())
+    except Exception:
+        return False
+
+
+def _direct_widget_children(widget):
+    if not _valid(widget):
+        return ()
+    try:
+        return tuple(
+            child
+            for child in widget.children()
+            if isinstance(child, QtWidgets.QWidget)
+        )
+    except Exception:
+        return ()
+
+
+def _widgets_below(widget):
+    if not _valid(widget):
+        return ()
+    try:
+        return tuple(widget.findChildren(QtWidgets.QWidget))
+    except Exception:
+        return ()
+
+
+class FCurvesToolbarController(QtCore.QObject):
+    """Own the extensible '...' FCurves settings button on FCurvePropertyView."""
+
+    REFRESH_EVENTS = tuple(
+        value
+        for value in (
+            _event_value("FocusIn"),
+            _event_value("WindowActivate"),
+            _event_value("Show"),
+            _event_value("Hide"),
+            _event_value("Resize"),
+            _event_value("ChildAdded"),
+            _event_value("ChildRemoved"),
+            _event_value("LayoutRequest"),
+        )
+        if value is not None
+    )
+
+    def __init__(self, manager, ui_context):
+        QtCore.QObject.__init__(self)
+        self.manager = manager
+        self.ui_context = ui_context
+        self.container = None
+        self.settings_button = None
+        self.settings_menu = None
+        self.fcurve_host = None
+        self.refresh_pending = False
+        self.started = False
+        self._syncing_ui = False
+
+        self.feather_window_input = None
+        self.feather_mode_combo = None
+        self.feather_tangents_check = None
+        self.brush_lock_check = None
+        self.brush_radius_input = None
+        self.brush_strength_input = None
+        self.brush_mode_combo = None
+
+        self.retry_timer = QtCore.QTimer(self)
+        self.retry_timer.setSingleShot(True)
+        self.retry_timer.timeout.connect(self._refresh)
+
+    def start(self):
+        if self.started:
+            return self
+        self.started = True
+        self.ui_context.add_event_observer(self._on_ui_event)
+        self._schedule_refresh()
+        return self
+
+    def stop(self):
+        if not self.started:
+            return
+        self.started = False
+        self.refresh_pending = False
+        self.retry_timer.stop()
+        self.ui_context.remove_event_observer(self._on_ui_event)
+        self._detach_controls()
+        self.fcurve_host = None
+
+    def refresh(self):
+        self._schedule_refresh()
+
+    def _schedule_refresh(self):
+        if not self.started or self.refresh_pending:
+            return
+        self.refresh_pending = True
+        QtCore.QTimer.singleShot(0, self._refresh)
+
+    def _schedule_retry(self):
+        if not self.started or self.retry_timer.isActive():
+            return
+        self.retry_timer.start(RETRY_INTERVAL_MS)
+
+    def _on_ui_event(self, watched, event):
+        del watched
+        try:
+            if event.type() in self.REFRESH_EVENTS:
+                self._schedule_refresh()
+        except Exception:
+            pass
+        return False
+
+    def _find_fcurves_toolbar(self):
+        app = self.ui_context.app
+        if app is None:
+            return None
+        try:
+            top_levels = tuple(app.topLevelWidgets())
+        except Exception:
+            return None
+
+        for top_level in top_levels:
+            for row in (top_level,) + _widgets_below(top_level):
+                if not _visible(row):
+                    continue
+                if _accessible_name(row).lower() != ROW_ACCESSIBLE_NAME.lower():
+                    continue
+                children = _direct_widget_children(row)
+                names = set(
+                    _accessible_name(child).lower()
+                    for child in children
+                )
+                if not REQUIRED_ROW_CONTROLS.issubset(names):
+                    continue
+                try:
+                    host = row.parentWidget()
+                    if not _valid(host):
+                        continue
+                    if (
+                        _accessible_name(host).lower()
+                        != HOST_ACCESSIBLE_NAME.lower()
+                    ):
+                        continue
+                    row_geo = row.geometry()
+                    native_right = 0
+                    for child in children:
+                        if not _visible(child):
+                            continue
+                        child_geo = child.geometry()
+                        if child_geo.height() > row_geo.height() + 4:
+                            continue
+                        native_right = max(
+                            native_right,
+                            int(child_geo.right()) + 1,
+                        )
+                    snapshot = {
+                        "x": int(row_geo.x()),
+                        "y": int(row_geo.y()),
+                        "width": int(row_geo.width()),
+                        "height": int(row_geo.height()),
+                        "native_right": native_right,
+                        "host_width": int(host.width()),
+                    }
+                    if not _valid(self.container):
+                        self._attach_controls(host, snapshot["height"])
+                    self.fcurve_host = host
+                    return snapshot
+                except RuntimeError:
+                    self._detach_controls()
+                    continue
+        return None
+
+    def _detach_controls(self):
+        container = self.container
+        self.container = None
+        self.settings_button = None
+        self.settings_menu = None
+        self.feather_window_input = None
+        self.feather_mode_combo = None
+        self.feather_tangents_check = None
+        self.brush_lock_check = None
+        self.brush_radius_input = None
+        self.brush_strength_input = None
+        self.brush_mode_combo = None
+        if not _valid(container):
+            return
+        try:
+            container.hide()
+            container.setParent(None)
+            container.deleteLater()
+        except Exception:
+            pass
+
+    def _attach_controls(self, host, row_height):
+        self._detach_controls()
+        height = max(18, min(22, int(row_height)))
+        container = QtWidgets.QWidget(host)
+        container.setObjectName(CONTAINER_OBJECT_NAME)
+        container.setAccessibleName("Managed FCurves tools settings")
+        container.setFixedSize(CONTAINER_WIDTH, height)
+
+        layout = QtWidgets.QHBoxLayout(container)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+
+        button = QtWidgets.QToolButton(container)
+        button.setObjectName(SETTINGS_BUTTON_OBJECT_NAME)
+        button.setAccessibleName("FCurves Tools Settings")
+        button.setText("...")
+        button.setFixedSize(CONTAINER_WIDTH, height)
+        button.setStyleSheet(BUTTON_STYLE)
+        button.setFocusPolicy(_qt_value("NoFocus", "FocusPolicy"))
+        button.setToolTip(
+            "FCurves Tools Settings (Feather window, Smooth Brush Lock Selected, etc.)"
+        )
+
+        menu = self._build_settings_menu(button)
+        button.setMenu(menu)
+        popup_mode = getattr(
+            getattr(
+                QtWidgets.QToolButton,
+                "ToolButtonPopupMode",
+                QtWidgets.QToolButton,
+            ),
+            "InstantPopup",
+        )
+        button.setPopupMode(popup_mode)
+        layout.addWidget(button)
+
+        self.container = container
+        self.settings_button = button
+        self.settings_menu = menu
+        self._sync_inputs_from_settings()
+
+    def _build_settings_menu(self, parent_button):
+        menu = QtWidgets.QMenu(parent_button)
+        menu.setObjectName(SETTINGS_MENU_OBJECT_NAME)
+        panel = QtWidgets.QWidget(menu)
+        panel.setMinimumWidth(285)
+        root_layout = QtWidgets.QVBoxLayout(panel)
+        root_layout.setContentsMargins(10, 8, 10, 8)
+        root_layout.setSpacing(8)
+
+        header = QtWidgets.QLabel("FCurves Tools Settings", panel)
+        header.setStyleSheet("font-weight: bold;")
+        root_layout.addWidget(header)
+
+        # --- Feather Neighbors Section ---
+        feather_group = QtWidgets.QGroupBox("Feather Neighbors", panel)
+        feather_form = QtWidgets.QFormLayout(feather_group)
+        feather_form.setContentsMargins(8, 10, 8, 8)
+        feather_form.setSpacing(6)
+
+        window_spin = QtWidgets.QSpinBox(feather_group)
+        window_spin.setRange(1, 240)
+        window_spin.setSingleStep(1)
+        window_spin.setSuffix(" frames")
+        window_spin.setToolTip(
+            "Number of frames before and after selected keys to blend smoothly."
+        )
+        window_spin.valueChanged.connect(self._commit_settings)
+        feather_form.addRow("Window:", window_spin)
+
+        mode_combo = QtWidgets.QComboBox(feather_group)
+        mode_combo.addItem("Bridge Ease", "bridge")
+        mode_combo.addItem("Taubin Relax", "relax")
+        mode_combo.currentIndexChanged.connect(self._commit_settings)
+        feather_form.addRow("Mode:", mode_combo)
+
+        tangents_check = QtWidgets.QCheckBox(
+            "Auto-smooth neighbor tangents",
+            feather_group,
+        )
+        tangents_check.toggled.connect(self._commit_settings)
+        feather_form.addRow(tangents_check)
+
+        run_feather_btn = QtWidgets.QPushButton("Run Feather Neighbors", feather_group)
+        run_feather_btn.setFocusPolicy(_qt_value("NoFocus", "FocusPolicy"))
+        run_feather_btn.clicked.connect(self._run_feather)
+        feather_form.addRow(run_feather_btn)
+
+        root_layout.addWidget(feather_group)
+
+        # --- Smooth Brush Section ---
+        brush_group = QtWidgets.QGroupBox("Smooth Brush", panel)
+        brush_form = QtWidgets.QFormLayout(brush_group)
+        brush_form.setContentsMargins(8, 10, 8, 8)
+        brush_form.setSpacing(6)
+
+        lock_check = QtWidgets.QCheckBox(
+            "Lock Selected Keys",
+            brush_group,
+        )
+        lock_check.setToolTip(
+            "When enabled, selected keys act as anchors and are never moved by the brush."
+        )
+        lock_check.toggled.connect(self._commit_settings)
+        brush_form.addRow(lock_check)
+
+        radius_spin = QtWidgets.QSpinBox(brush_group)
+        radius_spin.setRange(10, 250)
+        radius_spin.setSingleStep(5)
+        radius_spin.setSuffix(" px")
+        radius_spin.valueChanged.connect(self._commit_settings)
+        brush_form.addRow("Radius:", radius_spin)
+
+        strength_spin = QtWidgets.QDoubleSpinBox(brush_group)
+        strength_spin.setRange(0.05, 1.0)
+        strength_spin.setSingleStep(0.05)
+        strength_spin.setDecimals(2)
+        strength_spin.valueChanged.connect(self._commit_settings)
+        brush_form.addRow("Strength:", strength_spin)
+
+        brush_mode_combo = QtWidgets.QComboBox(brush_group)
+        brush_mode_combo.addItem("2D Circle", "2d")
+        brush_mode_combo.addItem("1D Time Band", "1d_time")
+        brush_mode_combo.currentIndexChanged.connect(self._commit_settings)
+        brush_form.addRow("Reach:", brush_mode_combo)
+
+        run_brush_btn = QtWidgets.QPushButton("Toggle Smooth Brush", brush_group)
+        run_brush_btn.setFocusPolicy(_qt_value("NoFocus", "FocusPolicy"))
+        run_brush_btn.clicked.connect(self._run_brush)
+        brush_form.addRow(run_brush_btn)
+
+        root_layout.addWidget(brush_group)
+
+        widget_action = QtWidgets.QWidgetAction(menu)
+        widget_action.setDefaultWidget(panel)
+        menu.addAction(widget_action)
+        menu.aboutToShow.connect(self._sync_inputs_from_settings)
+
+        self.feather_window_input = window_spin
+        self.feather_mode_combo = mode_combo
+        self.feather_tangents_check = tangents_check
+        self.brush_lock_check = lock_check
+        self.brush_radius_input = radius_spin
+        self.brush_strength_input = strength_spin
+        self.brush_mode_combo = brush_mode_combo
+        return menu
+
+    def _current_settings(self):
+        getter = getattr(self.manager, "fcurves_settings", None)
+        if callable(getter):
+            values = getter() or {}
+        else:
+            values = {}
+        merged = dict(DEFAULTS)
+        merged.update(values)
+        return merged
+
+    def _sync_inputs_from_settings(self):
+        if not _valid(self.feather_window_input):
+            return
+        values = self._current_settings()
+        self._syncing_ui = True
+        try:
+            self.feather_window_input.setValue(
+                int(values["feather_window_frames"])
+            )
+            mode_index = self.feather_mode_combo.findData(
+                str(values["feather_mode"])
+            )
+            if mode_index >= 0:
+                self.feather_mode_combo.setCurrentIndex(mode_index)
+            self.feather_tangents_check.setChecked(
+                bool(values["feather_auto_tangents"])
+            )
+            self.brush_lock_check.setChecked(
+                bool(values["brush_lock_selected"])
+            )
+            self.brush_radius_input.setValue(int(values["brush_radius_px"]))
+            self.brush_strength_input.setValue(float(values["brush_strength"]))
+            brush_mode_index = self.brush_mode_combo.findData(
+                str(values["brush_mode"])
+            )
+            if brush_mode_index >= 0:
+                self.brush_mode_combo.setCurrentIndex(brush_mode_index)
+        finally:
+            self._syncing_ui = False
+
+    def _commit_settings(self, *_args):
+        if self._syncing_ui or not _valid(self.feather_window_input):
+            return
+        payload = {
+            "feather_window_frames": int(self.feather_window_input.value()),
+            "feather_mode": str(
+                self.feather_mode_combo.currentData() or "bridge"
+            ),
+            "feather_auto_tangents": bool(
+                self.feather_tangents_check.isChecked()
+            ),
+            "brush_lock_selected": bool(self.brush_lock_check.isChecked()),
+            "brush_radius_px": int(self.brush_radius_input.value()),
+            "brush_strength": float(self.brush_strength_input.value()),
+            "brush_mode": str(self.brush_mode_combo.currentData() or "2d"),
+        }
+        updater = getattr(self.manager, "update_fcurves_settings", None)
+        if callable(updater):
+            try:
+                updater(payload)
+            except Exception:
+                self._sync_inputs_from_settings()
+
+    def _run_feather(self):
+        if _valid(self.settings_menu):
+            self.settings_menu.hide()
+        self.manager.dispatch(FEATHER_FEATURE_ID)
+
+    def _run_brush(self):
+        if _valid(self.settings_menu):
+            self.settings_menu.hide()
+        self.manager.dispatch(BRUSH_FEATURE_ID)
+
+    def _position_controls(self, snapshot):
+        container = self.container
+        if not _valid(container):
+            return
+        try:
+            host_width = int(snapshot["host_width"])
+            container_width = int(container.width())
+            ideal_x = int(snapshot["x"]) + int(snapshot["native_right"]) + 6
+            right_edge_x = max(0, host_width - container_width - 2)
+            x_position = min(ideal_x, right_edge_x)
+            y_position = max(0, int(snapshot["y"]))
+            container.move(x_position, y_position)
+            container.raise_()
+        except Exception:
+            pass
+
+    def _refresh(self):
+        self.refresh_pending = False
+        if not self.started:
+            return
+        snapshot = self._find_fcurves_toolbar()
+        if snapshot is None:
+            self.fcurve_host = None
+            self._detach_controls()
+            return
+        self._position_controls(snapshot)
+        try:
+            self.container.setVisible(True)
+            self.container.raise_()
+        except Exception:
+            self._detach_controls()

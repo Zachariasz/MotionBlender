@@ -125,7 +125,7 @@ Feature modules must not create competing lifecycle singletons in `builtins`.
 | [`features/`](features/) | Manager-native command, tool, and service entrypoints. |
 | [`interactions/`](interactions/) | Shared G/R/S state machine, input policy, constraints, numeric input, cursor, and overlay presentation. |
 | [`object_transforms/`](object_transforms/) | Viewer move/rotate/scale strategies, target snapshots, frozen axis guide, and HIK manipulation. |
-| [`fcurves/`](fcurves/) | Focused visible-channel discovery, direct key insertion, loop boundary tangent/value synchronization, exact Hermite multi-layer baking, key snapshots/mutation, view mapping, move/scale, and tangent operations. |
+| [`fcurves/`](fcurves/) | Focused visible-channel discovery, direct key insertion, loop boundary tangent/value synchronization, exact Hermite multi-layer baking, neighbor feathering, smooth brush, FCurves settings/toolbar (`...`), key snapshots/mutation, view mapping, move/scale, and tangent operations. |
 | [`constraints/`](constraints/) | Parent/Child constraint discovery, offset/weight key inspection, time-shifting, deletion, and timeline visualization helpers. |
 | [`story/`](story/) | Story clip operations, settings, native toolbar integration, and native context-menu integration. |
 | [`viewer/`](viewer/) | Manager-owned controls positioned beside the native Viewer toolbar. |

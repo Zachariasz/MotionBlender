@@ -8,6 +8,10 @@ import shutil
 import tempfile
 import time
 
+from .fcurves.settings import (
+    DEFAULTS as FCURVES_DEFAULTS,
+    validate_fcurves_settings,
+)
 from .interactions.policy import DEFAULTS as INTERACTION_DEFAULTS
 from .quick_favorites.settings import (
     DEFAULTS as QUICK_FAVORITES_DEFAULTS,
@@ -36,6 +40,7 @@ class SettingsStore(object):
             "active_profile": "",
             "interaction": dict(INTERACTION_DEFAULTS),
             "story": dict(STORY_DEFAULTS),
+            "fcurves": validate_fcurves_settings(FCURVES_DEFAULTS),
             "quick_favorites": validate_quick_favorites_settings(
                 QUICK_FAVORITES_DEFAULTS
             ),
@@ -65,6 +70,12 @@ class SettingsStore(object):
             if isinstance(merged.get("story"), dict):
                 story.update(merged["story"])
             merged["story"] = story
+            try:
+                merged["fcurves"] = validate_fcurves_settings(
+                    merged.get("fcurves")
+                )
+            except Exception:
+                merged["fcurves"] = validate_fcurves_settings(FCURVES_DEFAULTS)
             merged["quick_favorites"] = validate_quick_favorites_settings(
                 merged.get("quick_favorites")
             )

@@ -1076,6 +1076,21 @@ class FCurveViewTransform(object):
             self.value_to_local_y(value),
         )
 
+    def local_x_to_time(self, local_x):
+        start, stop = self.time_span
+        left, _top, right, _bottom = self.plot_rect
+        width = float(right) - float(left)
+        if abs(width) <= 0.000001:
+            return float(start)
+        return float(start) + (
+            (float(local_x) - float(left))
+            * float(stop - start)
+            / width
+        )
+
+    def local_y_to_value(self, local_y):
+        return self.value_at_y_zero - (float(local_y) * self.value_per_pixel)
+
     @classmethod
     def capture(cls, context, widget, records, key_snapshots):
         try:

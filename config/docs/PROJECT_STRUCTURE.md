@@ -116,8 +116,9 @@ Displayed-curve and selected-key operations:
 - displayed property/curve discovery;
 - immutable key/tangent snapshots;
 - collision-aware mutation;
-- cached screen/time/value transforms;
-- Move, Scale, tangent Rotate, and tangent handling.
+- cached screen/time/value transforms (including inverse local-to-time/value mapping);
+- Move, Scale, tangent Rotate, and tangent handling;
+- neighbor feathering (`feather.py`, `feather_interaction.py`), interactive Smooth Brush (`brush.py`), and manager-owned FCurves `...` settings toolbar (`settings.py`, `toolbar.py`).
 
 ### `story/`
 
