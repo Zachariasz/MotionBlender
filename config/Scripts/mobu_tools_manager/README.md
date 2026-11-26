@@ -470,7 +470,12 @@ transport frame, and defaults its rotation filter to **Unroll** (instead of
 persisted checkable toggles in the `...` menu (**Selected Objects Only**,
 **Per-Frame Keys (vs Sparse)**, **Merge to Base (Remove Layers)**, and **All
 Takes**), baking active animation layers with 4-point cubic Hermite derivative
-matching, continuous Euler unwrapping, and stepped-key preservation. The `...`
+matching, continuous Euler unwrapping, and stepped-key preservation. During
+sampling it temporarily suspends active scene solvers (character `ActiveInput`,
+constraints, and Story) and filters out unkeyed properties (while detecting
+`Override`-only targets via non-mutating `Mute` diffing) so HumanIK Control Rig
+effectors bake purely from the animation-layer stack without solver feedback or
+polluting unkeyed FK/skeleton nodes. The `...`
 menu and the Character Controls **Bake (Plot)** menu retain separate **Bake
 (Plot) To Skeleton...** and **Bake (Plot) To Control Rig...** settings dialogs;
 those settings persist per destination, and both entries remain enabled when a

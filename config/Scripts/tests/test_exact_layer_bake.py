@@ -157,10 +157,30 @@ class _FakeTake(object):
         self._layers.pop(idx)
 
 
+class _FakeCharacter(object):
+    def __init__(self, active_input=True):
+        self.ActiveInput = active_input
+
+
+class _FakeConstraint(object):
+    def __init__(self, active=True):
+        self.Active = active
+
+
 class _FakeScene(object):
-    def __init__(self, components, takes, props_to_update, get_ticks_fn):
+    def __init__(
+        self,
+        components,
+        takes,
+        props_to_update,
+        get_ticks_fn,
+        characters=(),
+        constraints=(),
+    ):
         self.Components = list(components)
         self.Takes = list(takes)
+        self.Characters = list(characters)
+        self.Constraints = list(constraints)
         self._props = list(props_to_update)
         self._get_ticks = get_ticks_fn
 
@@ -289,8 +309,13 @@ class ExactBakeMathTests(unittest.TestCase):
 class ExactBakePipelineTests(unittest.TestCase):
     def _build_fake_rig(self, merge_to_base=True):
         frame_ticks = _FakeTime.FRAME_TICKS
-        # Smooth cubic curve with sharp plateau at t=0.5s
+        char = _FakeCharacter(active_input=True)
+        constraint = _FakeConstraint(active=True)
+
+        # Simulate HIK feedback jitter whenever char.ActiveInput is True!
         def eval_tx(ticks):
+            if char.ActiveInput or constraint.Active:
+                return (0.05 if (ticks // frame_ticks) % 2 else -0.05, 0.0, 0.0)
             sec = ticks / float(_FakeTime.TICKS_PER_SEC)
             return (10.0 * sec + 25.0 * (sec ** 2) - 12.0 * (sec ** 3), 0.0, 0.0)
 
@@ -301,29 +326,36 @@ class ExactBakePipelineTests(unittest.TestCase):
 
         tx_prop = _FakeProperty("Lcl Translation", eval_tx, channel_count=3)
         rot_prop = _FakeProperty("Lcl Rotation", eval_rot, channel_count=3)
+        # Unkeyed HIK FK bone (IsAnimated=True, KeyCount=0) — must NOT be baked!
+        unkeyed_fk = _FakeProperty("Lcl Translation", lambda _t: (1.0, 2.0, 3.0), channel_count=3)
         bone = _FakeComponent("Bone", [tx_prop, rot_prop], selected=True)
+        fk_bone = _FakeComponent("SpineFK", [unkeyed_fk], selected=False)
         take = _FakeTake(
             0,
             10 * frame_ticks,
             [_FakeLayer("BaseAnimation"), _FakeLayer("Layer 1", mode="Additive")],
         )
-        # Put keys on Layer 0 so _safe_layer_key_ticks sees union times
         tx_prop.GetAnimationNode().Nodes[0].FCurve.Keys.extend(
             [_FakeKey(0, 0.0), _FakeKey(10 * frame_ticks, 0.0)]
         )
+        rot_prop.GetAnimationNode().Nodes[0].FCurve.Keys.extend(
+            [_FakeKey(0, 170.0), _FakeKey(10 * frame_ticks, 190.0)]
+        )
         state = {"sdk": None}
         scene = _FakeScene(
-            [bone],
+            [bone, fk_bone],
             [take],
-            [tx_prop, rot_prop],
+            [tx_prop, rot_prop, unkeyed_fk],
             lambda: state["sdk"].FBSystem().LocalTime.Get(),
+            characters=[char],
+            constraints=[constraint],
         )
         sdk = _FakeSDK(scene, take)
         state["sdk"] = sdk
-        return sdk, take, tx_prop, rot_prop
+        return sdk, take, tx_prop, rot_prop, unkeyed_fk, char, constraint
 
     def test_bake_take_layers_exact_merges_layers_and_restores_player_state(self):
-        sdk, take, tx_prop, rot_prop = self._build_fake_rig()
+        sdk, take, tx_prop, rot_prop, unkeyed_fk, char, constraint = self._build_fake_rig()
         player = sdk.FBPlayerControl()
         player.SnapMode = "SnapOnFrames"
         sdk.FBSystem().LocalTime = _FakeTime(2 * _FakeTime.FRAME_TICKS)
@@ -339,12 +371,17 @@ class ExactBakePipelineTests(unittest.TestCase):
         self.assertEqual(1, take.GetLayerCount())
         self.assertEqual("SnapOnFrames", player.SnapMode)
         self.assertEqual(2 * _FakeTime.FRAME_TICKS, sdk.FBSystem().LocalTime.Get())
+        self.assertTrue(char.ActiveInput)
+        self.assertTrue(constraint.Active)
+        self.assertEqual(0, len(unkeyed_fk.GetAnimationNode().Nodes[0].FCurve.Keys))
         self.assertEqual(1, len(sdk._undo.begun))
         self.assertEqual(1, sdk._undo.ended)
 
         tx_curve = tx_prop.GetAnimationNode().Nodes[0].FCurve
         self.assertEqual(11, len(tx_curve.Keys))
         self.assertEqual("Break", tx_curve.tangent_modes[1])
+        # Verify HIK feedback jitter was NOT baked (frame 10 is at sec=1/3 -> ~5.67, not +/-0.05)
+        self.assertGreater(tx_curve.Keys[-1].Value, 5.0)
 
         # Verify Euler unroll across 170 -> -175 -> -160 kept monotonic growth
         rx_curve = rot_prop.GetAnimationNode().Nodes[0].FCurve
@@ -352,7 +389,7 @@ class ExactBakePipelineTests(unittest.TestCase):
         self.assertTrue(all(rx_vals[i + 1] > rx_vals[i] for i in range(len(rx_vals) - 1)))
 
     def test_bake_take_layers_exact_non_destructive_mutes_source_and_creates_override(self):
-        sdk, take, _tx_prop, _rot_prop = self._build_fake_rig()
+        sdk, take, _tx_prop, _rot_prop, _unkeyed_fk, char, constraint = self._build_fake_rig()
         exact_bake.bake_take_layers_exact(
             take,
             {"per_frame": False, "merge_to_base": False},
@@ -363,6 +400,45 @@ class ExactBakePipelineTests(unittest.TestCase):
         self.assertEqual("Exact Baked", take.GetLayer(2).Name)
         self.assertEqual("Override", take.GetLayer(2).LayerMode)
         self.assertFalse(take.GetLayer(2).Mute)
+        self.assertTrue(char.ActiveInput)
+        self.assertTrue(constraint.Active)
+
+    def test_filter_keyed_targets_detects_override_only_property_via_mute_diff(self):
+        frame_ticks = _FakeTime.FRAME_TICKS
+        override_layer = _FakeLayer("Override 1", mode="Override", mute=False)
+        take = _FakeTake(0, 10 * frame_ticks, [_FakeLayer("BaseAnimation"), override_layer])
+
+        def eval_override_prop(_ticks):
+            return (15.0, 0.0, 0.0) if not override_layer.Mute else (0.0, 0.0, 0.0)
+
+        ov_prop = _FakeProperty("Lcl Translation", eval_override_prop, channel_count=3)
+        idle_prop = _FakeProperty("Lcl Translation", lambda _t: (0.0, 0.0, 0.0), channel_count=3)
+        c1 = _FakeComponent("Overridden", [ov_prop])
+        c2 = _FakeComponent("Unkeyed", [idle_prop])
+        state = {"sdk": None}
+        scene = _FakeScene(
+            [c1, c2],
+            [take],
+            [ov_prop, idle_prop],
+            lambda: state["sdk"].FBSystem().LocalTime.Get(),
+        )
+        sdk = _FakeSDK(scene, take)
+        state["sdk"] = sdk
+
+        raw = exact_bake.collect_bake_targets(scene, False, sdk)
+        keyed = exact_bake.filter_keyed_targets(
+            take,
+            raw,
+            0,
+            10 * frame_ticks,
+            sdk.FBPlayerControl(),
+            scene,
+            frame_ticks,
+            sdk=sdk,
+        )
+        self.assertEqual(1, len(keyed))
+        self.assertIs(ov_prop, keyed[0]["property"])
+        self.assertFalse(override_layer.Mute)
 
 
 if __name__ == "__main__":

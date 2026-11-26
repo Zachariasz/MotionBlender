@@ -8,7 +8,11 @@ introduce overshoot, wobble, and sub-frame noise.
 
 This module reconstructs each segment ``[t0, t1]`` from four evaluated samples
 ``(0, 1/3, 2/3, 1)`` using exact cubic Hermite derivatives, continuous Euler
-unwrapping, and stepped-key detection.
+unwrapping, and stepped-key detection. During sampling, active scene solvers
+(``FBCharacter.ActiveInput``, ``FBConstraint.Active``, and ``FBStory.Mute``)
+are temporarily suspended and unkeyed properties are filtered out so HumanIK
+Control Rig effectors evaluate purely from the animation-layer stack without
+solver feedback or unkeyed FK/skeleton pollution.
 """
 
 from __future__ import absolute_import
@@ -298,6 +302,201 @@ def _active_layer_indices(take, sdk):
     if 0 not in active:
         active.insert(0, 0)
     return active
+
+
+def _is_active_override_layer(layer, layer_idx, sdk):
+    if layer_idx <= 0 or layer is None or bool(getattr(layer, "Mute", False)):
+        return False
+    additive_mode = getattr(
+        getattr(sdk, "FBLayerMode", None),
+        "kFBLayerModeAdditive",
+        None,
+    )
+    mode = getattr(layer, "LayerMode", None)
+    return additive_mode is None or mode != additive_mode
+
+
+@contextmanager
+def _suspend_scene_solvers(scene, sdk):
+    """Temporarily disable HIK Character input, scene constraints, and Story.
+
+    While a HumanIK Control Rig is active (``FBCharacter.ActiveInput = True``),
+    ``Scene.Evaluate()`` runs the HIK solver and writes clamped/solved feedback
+    back into effector ``Lcl Translation`` / ``Lcl Rotation`` properties (for
+    example when Hips and Chest IK effectors both have 100% Reach T/R).
+    Suspending scene solvers during layer evaluation ensures we read the pure
+    Animation Layer stack (Additive/Override/Weight/Quaternion) with zero HIK
+    feedback noise.
+    """
+    saved_chars = []
+    for char in getattr(scene, "Characters", ()):
+        try:
+            active = bool(char.ActiveInput)
+            if active:
+                saved_chars.append((char, active))
+                char.ActiveInput = False
+        except Exception:
+            pass
+
+    saved_constraints = []
+    for constraint in getattr(scene, "Constraints", ()):
+        try:
+            active = bool(constraint.Active)
+            if active:
+                saved_constraints.append((constraint, active))
+                constraint.Active = False
+        except Exception:
+            pass
+
+    saved_story = None
+    story_cls = getattr(sdk, "FBStory", None)
+    if callable(story_cls):
+        try:
+            story = story_cls()
+            if story is not None and not bool(getattr(story, "Mute", True)):
+                saved_story = (story, False)
+                story.Mute = True
+        except Exception:
+            saved_story = None
+
+    try:
+        scene.Evaluate()
+    except Exception:
+        pass
+
+    try:
+        yield
+    finally:
+        if saved_story is not None:
+            story, orig_mute = saved_story
+            try:
+                story.Mute = orig_mute
+            except Exception:
+                pass
+        for constraint, orig_active in saved_constraints:
+            try:
+                constraint.Active = orig_active
+            except Exception:
+                pass
+        for char, orig_active in saved_chars:
+            try:
+                char.ActiveInput = orig_active
+            except Exception:
+                pass
+
+
+def filter_keyed_targets(
+    take,
+    targets,
+    start_ticks,
+    stop_ticks,
+    player,
+    scene,
+    frame_ticks,
+    sdk=None,
+):
+    """Return only targets that actually have keys on at least one active layer.
+
+    Checks Layer 0 and unmuted Additive layers via ``KeyCount``.  For unmuted
+    Override/OverridePassthrough layers, detects keyed properties via safe
+    Mute-diff probing without ever touching unkeyed Override sub-nodes.
+    """
+    if not targets:
+        return []
+    sdk = sdk or _sdk()
+    layer_count = max(1, int(take.GetLayerCount()))
+    try:
+        orig_layer = int(take.GetCurrentLayer())
+    except Exception:
+        orig_layer = 0
+
+    keyed_indices = set()
+    override_layers = []
+
+    try:
+        for layer_idx in range(layer_count):
+            layer = take.GetLayer(layer_idx)
+            if layer is None or bool(getattr(layer, "Mute", False)):
+                continue
+            if _is_active_override_layer(layer, layer_idx, sdk):
+                override_layers.append(layer)
+                continue
+            take.SetCurrentLayer(layer_idx)
+            for idx, target in enumerate(targets):
+                if idx in keyed_indices:
+                    continue
+                prop = target["property"]
+                try:
+                    root = prop.GetAnimationNode()
+                except Exception:
+                    root = None
+                if root is None:
+                    continue
+                nodes = list(getattr(root, "Nodes", ())) or [root]
+                for node in nodes:
+                    try:
+                        if int(node.KeyCount) > 0:
+                            keyed_indices.add(idx)
+                            break
+                    except Exception:
+                        continue
+    finally:
+        try:
+            take.SetCurrentLayer(orig_layer)
+        except Exception:
+            pass
+
+    remaining_indices = [i for i in range(len(targets)) if i not in keyed_indices]
+    if remaining_indices and override_layers:
+        probe_ticks = sorted(
+            {
+                int(start_ticks),
+                int((start_ticks + stop_ticks) // 2),
+                int(stop_ticks),
+            }
+        )
+        remaining_targets = [targets[i] for i in remaining_indices]
+        unmuted_cache = _sample_all_targets_at_times(
+            probe_ticks,
+            remaining_targets,
+            player,
+            scene,
+            frame_ticks,
+            sdk,
+        )
+        saved_mutes = [(layer, bool(layer.Mute)) for layer in override_layers]
+        try:
+            for layer, _ in saved_mutes:
+                layer.Mute = True
+            muted_cache = _sample_all_targets_at_times(
+                probe_ticks,
+                remaining_targets,
+                player,
+                scene,
+                frame_ticks,
+                sdk,
+            )
+        finally:
+            for layer, orig_mute in saved_mutes:
+                try:
+                    layer.Mute = orig_mute
+                except Exception:
+                    pass
+            try:
+                scene.Evaluate()
+            except Exception:
+                pass
+
+        for r_idx, orig_idx in enumerate(remaining_indices):
+            ch_count = targets[orig_idx]["channel_count"]
+            for t_ticks in probe_ticks:
+                vals_u = unmuted_cache[t_ticks][r_idx]
+                vals_m = muted_cache[t_ticks][r_idx]
+                if any(abs(vals_u[c] - vals_m[c]) > 1e-5 for c in range(ch_count)):
+                    keyed_indices.add(orig_idx)
+                    break
+
+    return [targets[i] for i in range(len(targets)) if i in keyed_indices]
 
 
 def _safe_layer_key_ticks(take, targets, start_ticks, stop_ticks, sdk):
@@ -818,84 +1017,95 @@ def bake_take_layers_exact(take, settings=None, context=None, sdk=None):
         frame_ticks = int(sdk.FBTime(0, 0, 0, 1, 0, time_mode).Get())
         ticks_per_sec = float(sdk.FBTime(0, 0, 1, 0).Get())
 
-        with _undo_transaction("Exact Bake Animation Layers", context=context, sdk=sdk):
-            for target_take in takes_to_bake:
-                system.CurrentTake = target_take
-                scene.Evaluate()
+        with _suspend_scene_solvers(scene, sdk):
+            with _undo_transaction("Exact Bake Animation Layers", context=context, sdk=sdk):
+                for target_take in takes_to_bake:
+                    system.CurrentTake = target_take
+                    scene.Evaluate()
 
-                targets = collect_bake_targets(
-                    scene,
-                    selected_only=cfg["selected_only"],
-                    sdk=sdk,
-                )
-                if not targets:
-                    continue
-
-                span = target_take.LocalTimeSpan
-                start_ticks = int(span.GetStart().Get())
-                stop_ticks = int(span.GetStop().Get())
-                if stop_ticks < start_ticks:
-                    continue
-
-                sample_ticks = collect_sample_ticks(
-                    target_take,
-                    targets,
-                    start_ticks,
-                    stop_ticks,
-                    frame_ticks,
-                    per_frame=cfg["per_frame"],
-                    merge_to_base=cfg["merge_to_base"],
-                    sdk=sdk,
-                )
-                if len(sample_ticks) < 2:
-                    continue
-
-                solved = _build_channel_curves_for_take(
-                    target_take,
-                    targets,
-                    sample_ticks,
-                    player,
-                    scene,
-                    frame_ticks,
-                    ticks_per_sec,
-                    per_frame=cfg["per_frame"],
-                    sdk=sdk,
-                )
-                if not solved:
-                    continue
-
-                _prepare_target_layer(
-                    target_take,
-                    merge_to_base=cfg["merge_to_base"],
-                    sdk=sdk,
-                )
-
-                for t_idx, target in enumerate(targets):
-                    if t_idx not in solved:
+                    span = target_take.LocalTimeSpan
+                    start_ticks = int(span.GetStart().Get())
+                    stop_ticks = int(span.GetStop().Get())
+                    if stop_ticks < start_ticks:
                         continue
-                    key_times, endpoint_vals, left_d, right_d, seg_types = solved[t_idx]
-                    curves = _ensure_target_curves(
-                        target["property"],
-                        target["channel_count"],
-                        sdk,
+
+                    raw_targets = collect_bake_targets(
+                        scene,
+                        selected_only=cfg["selected_only"],
+                        sdk=sdk,
                     )
-                    if not curves:
+                    targets = filter_keyed_targets(
+                        target_take,
+                        raw_targets,
+                        start_ticks,
+                        stop_ticks,
+                        player,
+                        scene,
+                        frame_ticks,
+                        sdk=sdk,
+                    )
+                    if not targets:
                         continue
-                    total_props += 1
-                    for c_idx, curve in enumerate(curves):
-                        _write_exact_fcurve(
-                            curve,
-                            key_times,
-                            endpoint_vals[c_idx],
-                            left_d[c_idx],
-                            right_d[c_idx],
-                            seg_types[c_idx],
+
+                    sample_ticks = collect_sample_ticks(
+                        target_take,
+                        targets,
+                        start_ticks,
+                        stop_ticks,
+                        frame_ticks,
+                        per_frame=cfg["per_frame"],
+                        merge_to_base=cfg["merge_to_base"],
+                        sdk=sdk,
+                    )
+                    if len(sample_ticks) < 2:
+                        continue
+
+                    solved = _build_channel_curves_for_take(
+                        target_take,
+                        targets,
+                        sample_ticks,
+                        player,
+                        scene,
+                        frame_ticks,
+                        ticks_per_sec,
+                        per_frame=cfg["per_frame"],
+                        sdk=sdk,
+                    )
+                    if not solved:
+                        continue
+
+                    _prepare_target_layer(
+                        target_take,
+                        merge_to_base=cfg["merge_to_base"],
+                        sdk=sdk,
+                    )
+
+                    for t_idx, target in enumerate(targets):
+                        if t_idx not in solved:
+                            continue
+                        key_times, endpoint_vals, left_d, right_d, seg_types = solved[t_idx]
+                        curves = _ensure_target_curves(
+                            target["property"],
+                            target["channel_count"],
                             sdk,
                         )
-                        total_keys += len(key_times)
+                        if not curves:
+                            continue
+                        total_props += 1
+                        for c_idx, curve in enumerate(curves):
+                            _write_exact_fcurve(
+                                curve,
+                                key_times,
+                                endpoint_vals[c_idx],
+                                left_d[c_idx],
+                                right_d[c_idx],
+                                seg_types[c_idx],
+                                sdk,
+                            )
+                            total_keys += len(key_times)
 
-                baked_takes += 1
-                scene.Evaluate()
+                    baked_takes += 1
+                    scene.Evaluate()
     finally:
         try:
             player.SnapMode = orig_snap
