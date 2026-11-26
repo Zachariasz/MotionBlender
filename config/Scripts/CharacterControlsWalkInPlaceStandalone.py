@@ -265,7 +265,24 @@ def all_character_effector_models(character):
     if character is None:
         return []
     models = []
-    for numeric_id in range(40):
+    fb_eff_enum = globals().get("FBEffectorId")
+    try:
+        last_eff_id = int(getattr(fb_eff_enum, "kFBLastEffectorId", 44))
+    except Exception:
+        last_eff_id = 44
+    numeric_ids = list(range(max(44, last_eff_id)))
+    try:
+        for val in fb_eff_enum.values.values():
+            num = int(val)
+            if num >= 0 and num not in numeric_ids:
+                numeric_ids.append(num)
+    except Exception:
+        pass
+    fb_set_enum = globals().get("FBEffectorSetID")
+    default_set_id = getattr(fb_set_enum, "FBEffectorSetDefault", None)
+    aux_sets = auxiliary_effector_set_ids()
+    control_set = get_current_control_set(character)
+    for numeric_id in numeric_ids:
         eff_id = effector_id_from_int(numeric_id)
         try:
             model = character.GetEffectorModel(eff_id)
@@ -273,13 +290,32 @@ def all_character_effector_models(character):
             model = None
         if model is not None:
             models.append(model)
-        for _numeric_set_id, set_id in auxiliary_effector_set_ids():
+        if default_set_id is not None:
+            try:
+                model = character.GetEffectorModel(eff_id, default_set_id)
+            except Exception:
+                model = None
+            if model is not None:
+                models.append(model)
+        for _numeric_set_id, set_id in aux_sets:
             try:
                 aux_model = character.GetEffectorModel(eff_id, set_id)
             except Exception:
                 aux_model = None
             if aux_model is not None:
                 models.append(aux_model)
+        if control_set is not None:
+            try:
+                pivot_count = int(control_set.GetIKEffectorPivotCount(eff_id))
+            except Exception:
+                pivot_count = 0
+            for pivot_index in range(max(1, pivot_count)):
+                try:
+                    pivot_model = control_set.GetIKEffectorModel(eff_id, pivot_index)
+                except Exception:
+                    pivot_model = None
+                if pivot_model is not None:
+                    models.append(pivot_model)
     return unique_models(models)
 
 

@@ -12,9 +12,9 @@ detailed lifecycle rules and migration contracts, see the
 
 ## Current scope
 
-The catalog currently contains 70 managed features:
+The catalog currently contains 72 managed features:
 
-- 47 use manager-native modules under `mobu_tools_manager`.
+- 49 use manager-native modules under `mobu_tools_manager`.
 - The remaining 23 entries use the compile-once legacy adapter for scripts that
   have not yet been migrated.
 - Features are grouped under Transform, FCurves, Objects/Scene,
@@ -208,6 +208,8 @@ These catalog entries currently point directly at modules in `features/`:
 | `animation.playback_frame_mode_menu` | resident service | `features/playback_frame_mode.py` |
 | `fcurves.add_key` | command | `features/fcurve_add_key.py` |
 | `fcurves.sync_loop_tangents` | command | `features/fcurve_sync_loop_tangents.py` |
+| `fcurves.feather_neighbors` | command | `features/fcurve_feather_neighbors.py` |
+| `fcurves.smooth_brush` | tool | `features/fcurve_smooth_brush.py` |
 | `objects.find_in_hierarchy` | command | `features/find_in_hierarchy.py` |
 | `objects.parent_child_constraint` | command | `features/parent_child_constraint.py` |
 | `objects.parent_child_manage` | command | `features/parent_child_manage.py` |
@@ -483,7 +485,7 @@ synchronizes the green/red visual indicator across both markers simultaneously.
 Property queries use exception-safe data access to protect against unsupported
 property instances.
 
-The picker toolbar includes a lossless **Walk-In-Place / Root Motion** toggle button located directly after Stance Pose (T-Pose). It compensates horizontal pelvis trajectory (XZ) across the character skeleton and Control Rig effectors relative to the take start frame, keeping vertical bounce (Y), rotations, and foot-to-hip treadmill mechanics intact while storing the full-fidelity FCurve translation curves in the take's `MTM Walk In Place State` custom property for lossless restoration. Layer traversal checks `node.KeyCount` before accessing `.FCurve` and ignores static single-key offset layers (`span <= 1e-4`), preventing lazy 0-key `FBFCurve` allocation on Override / Override-Passthrough layers that would otherwise pull unkeyed Hips height toward `(0, 0, 0)`.
+The picker toolbar includes a lossless **Walk-In-Place / Root Motion** toggle button located directly after Stance Pose (T-Pose). It compensates horizontal pelvis trajectory (XZ) across the character skeleton and all Control Rig effectors (enumerating every `FBEffectorId` including Toe Base and individual multi-toe effectors `32..43`, default/auxiliary sets, and `FBControlSet` pivots) relative to the take start frame, keeping vertical bounce (Y), rotations, and foot-to-hip treadmill mechanics intact while storing the full-fidelity FCurve translation curves in the take's `MTM Walk In Place State` custom property for lossless restoration. Layer traversal checks `node.KeyCount` before accessing `.FCurve` and ignores static single-key offset layers (`span <= 1e-4`), preventing lazy 0-key `FBFCurve` allocation on Override / Override-Passthrough layers that would otherwise pull unkeyed Hips height toward `(0, 0, 0)`.
 
 ### Fast Render (video)
 
