@@ -2,12 +2,11 @@
 
 from __future__ import absolute_import
 
-import math
-
 try:
     from pyfbsdk import (
         FBExtrapolationMode,
         FBFCurveEditorUtility,
+        FBInterpolation,
         FBMessageBox,
         FBSystem,
         FBTangentMode,
@@ -22,6 +21,12 @@ from .discovery import (
     _curve_for_node,
     focused_animation_nodes,
     selected_curve_records,
+)
+from .tangents import (
+    MAX_TANGENT_WEIGHT,
+    MIN_TANGENT_WEIGHT,
+    weight_mode_from_sides,
+    weight_mode_sides,
 )
 
 
@@ -108,13 +113,171 @@ def _clamp(value, min_val, max_val):
 
 
 def _balanced_derivative(deriv_a, deriv_b):
-    """Compute balanced slope angle between two derivatives."""
-    angle_a = math.atan(float(deriv_a))
-    angle_b = math.atan(float(deriv_b))
-    avg_angle = (angle_a + angle_b) * 0.5
-    limit = (math.pi * 0.5) - 0.0001
-    avg_angle = _clamp(avg_angle, -limit, limit)
-    return _clamp(math.tan(avg_angle), -MAX_DERIVATIVE, MAX_DERIVATIVE)
+    """Compute the clamped linear midpoint slope between two derivatives."""
+    avg_derivative = (float(deriv_a) + float(deriv_b)) * 0.5
+    return _clamp(avg_derivative, -MAX_DERIVATIVE, MAX_DERIVATIVE)
+
+
+def _key_time_seconds(fcurve, index):
+    """Return key time in seconds, falling back to tick units when needed."""
+    time_obj = None
+    try:
+        time_obj = fcurve.KeyGetTime(index)
+    except Exception:
+        try:
+            time_obj = fcurve.Keys[index].Time
+        except Exception:
+            return None
+    if time_obj is None:
+        return None
+    try:
+        return float(time_obj.GetSecondDouble())
+    except Exception:
+        try:
+            return float(time_obj.Get())
+        except Exception:
+            return None
+
+
+def _segment_durations(fcurve, first_idx, last_idx):
+    """Return positive time spans of the first and last curve segments."""
+    t0 = _key_time_seconds(fcurve, first_idx)
+    t1 = _key_time_seconds(fcurve, first_idx + 1)
+    t_prev = _key_time_seconds(fcurve, last_idx - 1)
+    t_last = _key_time_seconds(fcurve, last_idx)
+    dt_first = (t1 - t0) if (t0 is not None and t1 is not None and t1 > t0) else None
+    dt_last = (
+        (t_last - t_prev)
+        if (t_prev is not None and t_last is not None and t_last > t_prev)
+        else None
+    )
+    return dt_first, dt_last
+
+
+def _scale_weight(source_weight, source_dt, dest_dt):
+    """Scale a normalized tangent weight to preserve handle time span."""
+    weight = float(source_weight)
+    if (
+        source_dt is not None
+        and dest_dt is not None
+        and source_dt > EPSILON
+        and dest_dt > EPSILON
+    ):
+        weight = weight * (source_dt / dest_dt)
+    return _clamp(weight, MIN_TANGENT_WEIGHT, MAX_TANGENT_WEIGHT)
+
+
+def _read_boundary_weight_flags(fcurve, first_idx, last_idx):
+    """Read whether the interior boundary handles use explicit tangent weights."""
+    try:
+        first_right_weighted = weight_mode_sides(
+            fcurve.KeyGetTangentWeightMode(first_idx),
+            FBTangentWeightMode,
+        )[0]
+        last_left_weighted = weight_mode_sides(
+            fcurve.KeyGetTangentWeightMode(last_idx - 1),
+            FBTangentWeightMode,
+        )[1]
+        return bool(first_right_weighted), bool(last_left_weighted)
+    except Exception:
+        return False, False
+
+
+def _resolve_weight_plan(fcurve, first_idx, last_idx, first_sel, last_sel):
+    """Compute target weight-mode flags and normalized weights for loop boundaries."""
+    first_weighted, last_weighted = _read_boundary_weight_flags(
+        fcurve,
+        first_idx,
+        last_idx,
+    )
+    try:
+        w0 = float(fcurve.KeyGetRightTangentWeight(first_idx))
+        w_last = float(fcurve.KeyGetLeftTangentWeight(last_idx))
+    except Exception:
+        return False, False, None, None
+
+    dt_first, dt_last = _segment_durations(fcurve, first_idx, last_idx)
+
+    if first_sel and not last_sel:
+        if not first_weighted:
+            return False, False, None, None
+        return (
+            True,
+            True,
+            _clamp(w0, MIN_TANGENT_WEIGHT, MAX_TANGENT_WEIGHT),
+            _scale_weight(w0, dt_first, dt_last),
+        )
+
+    if last_sel and not first_sel:
+        if not last_weighted:
+            return False, False, None, None
+        return (
+            True,
+            True,
+            _scale_weight(w_last, dt_last, dt_first),
+            _clamp(w_last, MIN_TANGENT_WEIGHT, MAX_TANGENT_WEIGHT),
+        )
+
+    if not first_weighted and not last_weighted:
+        return False, False, None, None
+
+    if (
+        dt_first is not None
+        and dt_last is not None
+        and dt_first > EPSILON
+        and dt_last > EPSILON
+    ):
+        target_len = 0.5 * ((w0 * dt_first) + (w_last * dt_last))
+        return (
+            True,
+            True,
+            _clamp(target_len / dt_first, MIN_TANGENT_WEIGHT, MAX_TANGENT_WEIGHT),
+            _clamp(target_len / dt_last, MIN_TANGENT_WEIGHT, MAX_TANGENT_WEIGHT),
+        )
+
+    avg_weight = _clamp(0.5 * (w0 + w_last), MIN_TANGENT_WEIGHT, MAX_TANGENT_WEIGHT)
+    return True, True, avg_weight, avg_weight
+
+
+def _apply_boundary_weights(
+    fcurve,
+    first_idx,
+    last_idx,
+    first_weighted,
+    last_weighted,
+    w_first,
+    w_last,
+):
+    """Apply interior boundary weight modes without corrupting neighbor side flags."""
+    try:
+        updates = {}
+        for idx in (first_idx, last_idx - 1):
+            if idx not in updates:
+                right_active, next_left_active = weight_mode_sides(
+                    fcurve.KeyGetTangentWeightMode(idx),
+                    FBTangentWeightMode,
+                )
+                updates[idx] = [right_active, next_left_active]
+        updates[first_idx][0] = bool(first_weighted)
+        updates[last_idx - 1][1] = bool(last_weighted)
+        for idx, sides in updates.items():
+            target_mode = weight_mode_from_sides(
+                sides[0],
+                sides[1],
+                FBTangentWeightMode,
+            )
+            if fcurve.KeyGetTangentWeightMode(idx) != target_mode:
+                fcurve.KeySetTangentWeightMode(idx, target_mode)
+    except Exception:
+        pass
+
+    try:
+        if first_weighted and w_first is not None:
+            fcurve.KeySetRightTangentWeight(first_idx, w_first)
+        if last_weighted and w_last is not None:
+            fcurve.KeySetLeftTangentWeight(last_idx, w_last)
+    except Exception:
+        pass
 
 
 def sync_fcurve_loop_tangents(fcurve, match_value=True):
@@ -123,12 +286,13 @@ def sync_fcurve_loop_tangents(fcurve, match_value=True):
     Identifies key 0 (start) and key N-1 (end):
     - If key 0 is selected and key N-1 is not: propagates key 0 to key N-1.
     - If key N-1 is selected and key 0 is not: propagates key N-1 to key 0.
-    - If both or neither are selected: calculates the balanced average slope
+    - If both or neither are selected: calculates the balanced midpoint slope
       between key 0 right derivative and key N-1 left derivative, and copies
       key 0 value to key N-1.
 
-    Sets tangent mode to User and unbreaks tangents to ensure seamless C1
-    continuity across cycle repetition.
+    Ensures cubic interpolation, sets tangent mode to User, unbreaks tangents,
+    and synchronizes weighted handle lengths across segment durations when
+    weighted tangents are active.
     """
     try:
         key_count = len(fcurve.Keys)
@@ -147,26 +311,37 @@ def sync_fcurve_loop_tangents(fcurve, match_value=True):
     # Determine master key / source
     if first_sel and not last_sel:
         # Key 0 is master
-        target_derivative = float(fcurve.KeyGetRightDerivative(first_idx))
+        target_derivative = _clamp(
+            float(fcurve.KeyGetRightDerivative(first_idx)),
+            -MAX_DERIVATIVE,
+            MAX_DERIVATIVE,
+        )
         target_value = float(fcurve.KeyGetValue(first_idx))
-        target_weight = float(fcurve.KeyGetRightTangentWeight(first_idx))
         value_dest_idx = last_idx
     elif last_sel and not first_sel:
         # Key N-1 is master
-        target_derivative = float(fcurve.KeyGetLeftDerivative(last_idx))
+        target_derivative = _clamp(
+            float(fcurve.KeyGetLeftDerivative(last_idx)),
+            -MAX_DERIVATIVE,
+            MAX_DERIVATIVE,
+        )
         target_value = float(fcurve.KeyGetValue(last_idx))
-        target_weight = float(fcurve.KeyGetLeftTangentWeight(last_idx))
         value_dest_idx = first_idx
     else:
-        # Both or neither: balanced average slope, start key anchors value
+        # Both or neither: balanced midpoint slope, start key anchors value
         deriv_0 = float(fcurve.KeyGetRightDerivative(first_idx))
         deriv_last = float(fcurve.KeyGetLeftDerivative(last_idx))
         target_derivative = _balanced_derivative(deriv_0, deriv_last)
         target_value = float(fcurve.KeyGetValue(first_idx))
-        w0 = float(fcurve.KeyGetRightTangentWeight(first_idx))
-        w_last = float(fcurve.KeyGetLeftTangentWeight(last_idx))
-        target_weight = (w0 + w_last) * 0.5
         value_dest_idx = last_idx
+
+    first_weighted, last_weighted, w_first, w_last = _resolve_weight_plan(
+        fcurve,
+        first_idx,
+        last_idx,
+        first_sel,
+        last_sel,
+    )
 
     try:
         fcurve.EditBegin()
@@ -174,6 +349,18 @@ def sync_fcurve_loop_tangents(fcurve, match_value=True):
         pass
 
     try:
+        # Ensure cubic interpolation so tangent handles exist and drive evaluation
+        try:
+            cubic_interp = getattr(FBInterpolation, "kFBInterpolationCubic", 2)
+            fcurve.KeySetInterpolation(first_idx, cubic_interp)
+            fcurve.KeySetInterpolation(last_idx, cubic_interp)
+        except Exception:
+            pass
+
+        # Match boundary values before finalizing tangents and weights
+        if match_value:
+            fcurve.KeySetValue(value_dest_idx, target_value)
+
         # Switch both boundary keys to User mode (manual) to prevent procedural overwrite
         user_mode = getattr(FBTangentMode, "kFBTangentModeUser", 2)
         fcurve.KeySetTangentMode(first_idx, user_mode)
@@ -183,24 +370,22 @@ def sync_fcurve_loop_tangents(fcurve, match_value=True):
         fcurve.KeySetTangentBreak(first_idx, False)
         fcurve.KeySetTangentBreak(last_idx, False)
 
+        # Synchronize tangent weight modes and handle durations only when weighted
+        _apply_boundary_weights(
+            fcurve,
+            first_idx,
+            last_idx,
+            first_weighted,
+            last_weighted,
+            w_first,
+            w_last,
+        )
+
         # Apply synchronized derivatives to both keys
         fcurve.KeySetLeftDerivative(first_idx, target_derivative)
         fcurve.KeySetRightDerivative(first_idx, target_derivative)
         fcurve.KeySetLeftDerivative(last_idx, target_derivative)
         fcurve.KeySetRightDerivative(last_idx, target_derivative)
-
-        # Synchronize tangent weights
-        try:
-            fcurve.KeySetLeftTangentWeight(first_idx, target_weight)
-            fcurve.KeySetRightTangentWeight(first_idx, target_weight)
-            fcurve.KeySetLeftTangentWeight(last_idx, target_weight)
-            fcurve.KeySetRightTangentWeight(last_idx, target_weight)
-        except Exception:
-            pass
-
-        # Match values to eliminate vertical step/pop in looping animation
-        if match_value:
-            fcurve.KeySetValue(value_dest_idx, target_value)
 
         return True
     finally:

@@ -658,6 +658,7 @@ FEATURES = [
         implementation_files=(
             "mobu_tools_manager/features/fcurve_sync_loop_tangents.py",
             "mobu_tools_manager/fcurves/loop.py",
+            "mobu_tools_manager/fcurves/tangents.py",
             "mobu_tools_manager/fcurves/discovery.py",
             "mobu_tools_manager/runtime.py",
         ),

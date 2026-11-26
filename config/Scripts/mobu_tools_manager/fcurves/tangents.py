@@ -60,6 +60,28 @@ def tangent_angle_degrees(derivative, derivative_scale):
     return math.degrees(math.atan(float(derivative) / scale))
 
 
+def weight_mode_sides(mode, enum):
+    """Return ``(right_active, next_left_active)`` flags for one key."""
+    if mode == enum.kFBTangentWeightModeBoth:
+        return True, True
+    if mode == enum.kFBTangentWeightModeRight:
+        return True, False
+    if mode == enum.kFBTangentWeightModeNextLeft:
+        return False, True
+    return False, False
+
+
+def weight_mode_from_sides(right_active, next_left_active, enum):
+    """Build an ``FBTangentWeightMode`` enum value from interior side flags."""
+    if right_active and next_left_active:
+        return enum.kFBTangentWeightModeBoth
+    if right_active:
+        return enum.kFBTangentWeightModeRight
+    if next_left_active:
+        return enum.kFBTangentWeightModeNextLeft
+    return enum.kFBTangentWeightModeNone
+
+
 class TangentSnapshot(object):
     def __init__(self, key_snapshot, index):
         curve = key_snapshot.curve
@@ -166,13 +188,7 @@ class TangentMutationService(object):
 
     @staticmethod
     def _weight_mode_sides(mode, enum):
-        if mode == enum.kFBTangentWeightModeBoth:
-            return True, True
-        if mode == enum.kFBTangentWeightModeRight:
-            return True, False
-        if mode == enum.kFBTangentWeightModeNextLeft:
-            return False, True
-        return False, False
+        return weight_mode_sides(mode, enum)
 
     def _targets_changed(self, targets, side):
         """Avoid entering native tangent edit mode for an identity preview."""
@@ -205,13 +221,7 @@ class TangentMutationService(object):
 
     @staticmethod
     def _weight_mode(right_active, next_left_active, enum):
-        if right_active and next_left_active:
-            return enum.kFBTangentWeightModeBoth
-        if right_active:
-            return enum.kFBTangentWeightModeRight
-        if next_left_active:
-            return enum.kFBTangentWeightModeNextLeft
-        return enum.kFBTangentWeightModeNone
+        return weight_mode_from_sides(right_active, next_left_active, enum)
 
     def _prepare_curve(
         self,
