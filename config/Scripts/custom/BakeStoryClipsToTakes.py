@@ -288,7 +288,7 @@ def make_plot_options():
     options.PlotPeriod = FBTime(0, 0, 0, 1)
     options.PlotTranslationOnRootOnly = True
     options.PreciseTimeDiscontinuities = True
-    options.RotationFilterToApply = FBRotationFilter.kFBRotationFilterGimbleKiller
+    options.RotationFilterToApply = FBRotationFilter.kFBRotationFilterUnroll
     options.UseConstantKeyReducer = False
     options.PlotLockedProperties = True
     return options

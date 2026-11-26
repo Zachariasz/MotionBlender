@@ -391,19 +391,23 @@ class FullBodyPickerTests(unittest.TestCase):
         )
 
         self.assertIn('setObjectName("bake_plot_menu")', create_source)
+        self.assertIn('setObjectName("exact_bake_layers")', create_source)
         self.assertIn('setText("...")', create_source)
+        self.assertIn('self.exact_bake_layers', create_source)
+        self.assertIn('EXACT_BAKE_TOGGLE_SPECS', create_source)
         self.assertIn('addAction("Bake (Plot) To Skeleton...")', create_source)
         self.assertIn('addAction("Bake (Plot) To Control Rig...")', create_source)
         self.assertIn('self.bake_to_skeleton_with_settings', create_source)
         self.assertIn('self.bake_to_control_rig_with_settings', create_source)
         self.assertIn('bake_menu.aboutToShow.connect(self.refresh_bake_menu_actions)', create_source)
         self.assertIn('self.bake_plot_menu = bake_menu', create_source)
+        self.assertIn('"exact_layers": exact_bake_button', create_source)
         self.assertIn('"menu": bake_menu_button', create_source)
-        self.assertIn('bake_menu_button.setEnabled(has_character)', refresh_source)
+        self.assertIn('self._set_widget_enabled_if_changed(bake_menu_button, True)', refresh_source)
         self.assertIn('self.set_bake_menu_action_enabled("skeleton", has_character)', refresh_source)
         self.assertIn('self.set_bake_menu_action_enabled("control_rig", has_character)', refresh_source)
+        self.assertIn('self.bake_buttons["exact_layers"].setGeometry(', position_source)
         self.assertIn('self.bake_buttons["menu"].setGeometry(', position_source)
-        self.assertIn("has_selected_bake_scope(character)", refresh_source)
         self.assertIn("has_selected_bake_scope(character)", control_rig_guard_source)
         self.assertIn('Sampling is one key per frame at the active transport rate', settings_source)
         self.assertIn('"Plot all takes"', settings_source)
@@ -412,6 +416,10 @@ class FullBodyPickerTests(unittest.TestCase):
             bake_source.index("try:"),
             bake_source.index("self.refresh_bake_ui()"),
         )
+        with open(PICKER_PATH, "r", encoding="utf-8") as picker_file:
+            picker_text = picker_file.read()
+        self.assertIn('"rotation_filter": "unroll"', picker_text)
+        self.assertIn("return FBRotationFilter.kFBRotationFilterUnroll", picker_text)
 
     def test_auxiliary_drawing_renders_reach_and_pull_fills(self):
         source = _class_method_source(
@@ -2052,6 +2060,406 @@ class FullBodyPickerTests(unittest.TestCase):
         self.assertIn("def _find_row_within_host", standalone_source)
         self.assertIn("def _widget_relates_to_host", standalone_source)
         self.assertIn("_WALK_IN_PLACE_ACTIVE_CACHE", standalone_source)
+
+    def test_refresh_toolbar_ui_does_not_toggle_pin_buttons_when_unselected(self):
+        class FakeButton(object):
+            def __init__(self, enabled=False):
+                self._enabled = enabled
+                self._checked = False
+                self.enable_changes = []
+
+            def isEnabled(self):
+                return self._enabled
+
+            def setEnabled(self, value):
+                value = bool(value)
+                if value != self._enabled:
+                    self._enabled = value
+                    self.enable_changes.append(value)
+
+            def isChecked(self):
+                return self._checked
+
+            def setChecked(self, value):
+                self._checked = bool(value)
+
+            def blockSignals(self, _flag):
+                pass
+
+        method_src = _class_method_source(PICKER_PATH, "FullBodyPickerWidget", "refresh_toolbar_ui")
+        helper_src = _class_method_source(PICKER_PATH, "FullBodyPickerWidget", "_set_widget_enabled_if_changed")
+        checked_src = _class_method_source(PICKER_PATH, "FullBodyPickerWidget", "set_toolbar_checked")
+
+        ns = {
+            "_UNSET": object(),
+            "same_component": lambda a, b: a is b,
+            "character_visibility": lambda _c, _m: False,
+            "is_walk_in_place_active": lambda _c: False,
+            "refresh_character_controls_walk_in_place_button": lambda _c: None,
+            "picker_effector_ids": lambda _c, _sel: [],
+            "FBCharacterKeyingMode": type(
+                "Mode",
+                (),
+                {
+                    "kFBCharacterKeyingFullBody": 0,
+                    "kFBCharacterKeyingFullBodyNoPull": 1,
+                    "kFBCharacterKeyingBodyPart": 2,
+                    "kFBCharacterKeyingSelection": 3,
+                },
+            ),
+        }
+        exec(helper_src.strip().replace("    def ", "def "), ns)
+        exec(checked_src.strip().replace("    def ", "def "), ns)
+        # Load refresh_toolbar_ui body as standalone function
+        lines = method_src.splitlines()
+        dedented = "\n".join(line[4:] if line.startswith("    ") else line for line in lines)
+        exec(dedented, ns)
+
+        button_names = (
+            "ik_visibility",
+            "fk_visibility",
+            "skeleton_visibility",
+            "release_all_pins",
+            "walk_in_place",
+            "key_full_body",
+            "key_full_body_no_pull",
+            "key_body_part",
+            "key_selection",
+            "pin_translation",
+            "pin_rotation",
+        )
+        widget = type(
+            "FakePicker",
+            (),
+            {
+                "pin_bypass_active": False,
+                "pin_bypass_character": None,
+                "toolbar_buttons": {name: FakeButton(enabled=False) for name in button_names},
+                "slider_pin_buttons": {},
+                "_set_widget_enabled_if_changed": staticmethod(ns["_set_widget_enabled_if_changed"]),
+                "set_toolbar_checked": lambda self, n, c: ns["set_toolbar_checked"](self, n, c),
+            },
+        )()
+        char = object()
+        ns["refresh_toolbar_ui"](widget, char, 0)
+        self.assertEqual([], widget.toolbar_buttons["pin_translation"].enable_changes)
+        self.assertEqual([], widget.toolbar_buttons["pin_rotation"].enable_changes)
+        self.assertEqual([True], widget.toolbar_buttons["ik_visibility"].enable_changes)
+
+    def test_walk_in_place_includes_toe_and_auxiliary_effectors(self):
+        class FakeTimeVal(object):
+            def __init__(self, ticks):
+                self._ticks = int(ticks)
+
+            def Get(self):
+                return self._ticks
+
+        class FakeKey(object):
+            def __init__(self, ticks, value):
+                self.Time = FakeTimeVal(ticks)
+                self.Value = float(value)
+                self.Interpolation = 2
+                self.TangentMode = 3
+                self.TangentClampMode = 1
+                self.TangentConstantMode = 0
+                self.LeftDerivative = 0.0
+                self.RightDerivative = 0.0
+                self.LeftBezierTangent = 0.0
+                self.RightBezierTangent = 0.0
+                self.LeftTangentWeight = 0.0
+                self.RightTangentWeight = 0.0
+
+        class FakeFCurve(object):
+            def __init__(self, keys):
+                self.Keys = list(keys)
+
+            def EditBegin(self):
+                pass
+
+            def EditEnd(self):
+                pass
+
+            def EditClear(self):
+                self.Keys = []
+
+            def KeyAdd(self, time_obj, value):
+                self.Keys.append(FakeKey(time_obj.Get(), value))
+
+        class FakeSubNode(object):
+            def __init__(self, fcurve):
+                self.FCurve = fcurve
+
+        class FakeAnimNode(object):
+            def __init__(self, sub_nodes):
+                self.Nodes = list(sub_nodes)
+
+        class FakeProp(object):
+            def __init__(self, anim_node):
+                self._anim_node = anim_node
+                self.Data = ""
+
+            def GetAnimationNode(self):
+                return self._anim_node
+
+        class FakePropList(object):
+            def __init__(self, mapping):
+                self._mapping = dict(mapping)
+
+            def Find(self, name):
+                return self._mapping.get(name)
+
+        class FakeModel(object):
+            def __init__(self, name, x_keys, y_keys, z_keys):
+                self.LongName = name
+                self.Name = name
+                self.Parent = None
+                self.x_curve = FakeFCurve(x_keys)
+                self.y_curve = FakeFCurve(y_keys)
+                self.z_curve = FakeFCurve(z_keys)
+                anim_node = FakeAnimNode([
+                    FakeSubNode(self.x_curve),
+                    FakeSubNode(self.y_curve),
+                    FakeSubNode(self.z_curve),
+                ])
+                self.PropertyList = FakePropList({"Lcl Translation": FakeProp(anim_node)})
+
+        class FakeSpan(object):
+            def GetStart(self):
+                return FakeTimeVal(0)
+
+        class FakeTake(object):
+            def __init__(self):
+                self.LongName = "Take 001"
+                self.Name = "Take 001"
+                self.LocalTimeSpan = FakeSpan()
+                self.PropertyList = FakePropList({})
+                self._layer = 0
+
+            def GetCurrentLayer(self):
+                return self._layer
+
+            def GetLayerCount(self):
+                return 1
+
+            def SetCurrentLayer(self, idx):
+                self._layer = idx
+
+            def PropertyCreate(self, name, *_args):
+                prop = FakeProp(None)
+                self.PropertyList._mapping[name] = prop
+                return prop
+
+        hips_eff = FakeModel(
+            "Ctrl:HipsEffector",
+            [FakeKey(0, 0.0), FakeKey(100, 0.0)],
+            [FakeKey(0, 90.0), FakeKey(100, 90.0)],
+            [FakeKey(0, 0.0), FakeKey(100, 80.0)],
+        )
+        left_toe_base = FakeModel(
+            "Ctrl:LeftFootEffector",
+            [FakeKey(0, 10.0), FakeKey(100, 10.0)],
+            [FakeKey(0, 2.0), FakeKey(100, 2.0)],
+            [FakeKey(0, 15.0), FakeKey(100, 95.0)],
+        )
+        left_thumb_toe = FakeModel(
+            "Ctrl:LeftFootThumbEffector",
+            [FakeKey(0, 8.0), FakeKey(100, 8.0)],
+            [FakeKey(0, 1.0), FakeKey(100, 1.0)],
+            [FakeKey(0, 22.0), FakeKey(100, 102.0)],
+        )
+        right_mid_toe = FakeModel(
+            "Ctrl:RightFootMiddleEffector",
+            [FakeKey(0, -10.0), FakeKey(100, -10.0)],
+            [FakeKey(0, 1.0), FakeKey(100, 1.0)],
+            [FakeKey(0, 22.0), FakeKey(100, 102.0)],
+        )
+        right_extra_toe = FakeModel(
+            "Ctrl:RightFootExtraFingerEffector",
+            [FakeKey(0, -12.0), FakeKey(100, -12.0)],
+            [FakeKey(0, 1.0), FakeKey(100, 1.0)],
+            [FakeKey(0, 20.0), FakeKey(100, 100.0)],
+        )
+        right_toe_aux = FakeModel(
+            "RightFootExtraFingerEffectorAux1",
+            [FakeKey(0, -12.0), FakeKey(100, -12.0)],
+            [FakeKey(0, 1.0), FakeKey(100, 1.0)],
+            [FakeKey(0, 20.0), FakeKey(100, 100.0)],
+        )
+
+        class FakeEffectorId(int):
+            kFBHipsEffectorId = 0
+            kFBReferenceEffectorId = 99
+            kFBLastEffectorId = 44
+            values = {idx: idx for idx in range(-1, 45)}
+
+        class FakeControlSet(object):
+            def GetReferenceModel(self):
+                return None
+
+            def GetIKEffectorPivotCount(self, eff_id):
+                return 2 if int(eff_id) == 43 else 1
+
+            def GetIKEffectorModel(self, eff_id, pivot_idx):
+                if int(eff_id) == 43 and int(pivot_idx) == 1:
+                    return right_toe_aux
+                return None
+
+        fake_control_set = FakeControlSet()
+
+        class FakeChar(object):
+            LongName = "Hero"
+            Name = "Hero"
+
+            def GetModel(self, _node_id):
+                return None
+
+            def GetCtrlRigModel(self, _node_id):
+                return None
+
+            def GetEffectorModel(self, eff_id, set_id=0):
+                num_id = int(eff_id)
+                num_set = int(set_id)
+                if num_set == 0:
+                    return {
+                        0: hips_eff,
+                        32: left_thumb_toe,
+                        40: right_mid_toe,
+                        43: right_extra_toe,
+                    }.get(num_id)
+                if num_set == 1 and num_id == 43:
+                    return right_toe_aux
+                return None
+
+        # Simulate a character whose toe base effector (11) is only returned via FBEffectorSetDefault
+        class DefaultSetChar(FakeChar):
+            def GetEffectorModel(self, eff_id, set_id=None):
+                num_id = int(eff_id)
+                if set_id is None:
+                    return {
+                        0: hips_eff,
+                        32: left_thumb_toe,
+                        40: right_mid_toe,
+                        43: right_extra_toe,
+                    }.get(num_id)
+                if int(set_id) == 0 and num_id == 11:
+                    return left_toe_base
+                if int(set_id) == 1 and num_id == 43:
+                    return right_toe_aux
+                return None
+
+        fake_char = DefaultSetChar()
+        fake_take = FakeTake()
+        fake_set_enum = types.SimpleNamespace(
+            FBEffectorSetDefault=0,
+            FBLastEffectorSetIndex=15,
+            values={0: 0, 1: 1, 15: 15},
+        )
+        picker_ns = {
+            "json": __import__("json"),
+            "WALK_IN_PLACE_PROPERTY_NAME": "MTM Walk In Place State",
+            "WALK_IN_PLACE_STATE_VERSION": 1,
+            "_WALK_IN_PLACE_MEMORY_STATE": {},
+            "FBTime": FakeTimeVal,
+            "FBPropertyType": types.SimpleNamespace(kFBPT_charptr="charptr"),
+            "FBBodyNodeId": types.SimpleNamespace(
+                kFBReferenceNodeId=0,
+                kFBHipsTranslationNodeId=1,
+                kFBHipsNodeId=2,
+            ),
+            "FBEffectorId": FakeEffectorId,
+            "FBEffectorSetID": fake_set_enum,
+            "FBSystem": lambda: types.SimpleNamespace(
+                CurrentTake=fake_take,
+                Scene=types.SimpleNamespace(
+                    TransactionBegin=lambda _name: None,
+                    TransactionEnd=lambda: None,
+                ),
+            ),
+            "get_current_character": lambda: fake_char,
+            "get_current_control_set": lambda _char: fake_control_set,
+            # Deliberately omit toe effector IDs from picker_effector_ids / all_auxiliary_models
+            "picker_effector_ids": lambda _char, _sel=False: [FakeEffectorId(0)],
+            "all_auxiliary_models": lambda _char: [],
+            "character_source_state": lambda _char: ("control_rig", fake_control_set),
+            "evaluate_scene": lambda: None,
+            "refresh_character_controls_walk_in_place_button": lambda *_a, **_kw: None,
+            "find_property": lambda model, name: model.PropertyList.Find(name),
+            "unique_models": lambda models: list(dict.fromkeys(models)),
+        }
+        _load_functions(
+            PICKER_PATH,
+            (
+                "component_name",
+                "same_component",
+                "effector_id_from_int",
+                "auxiliary_effector_set_ids",
+                "delete_all_fcurve_keys",
+                "current_take_or_default",
+                "walk_in_place_state_property",
+                "read_walk_in_place_take_state",
+                "write_walk_in_place_take_state",
+                "is_walk_in_place_active",
+                "translation_sub_nodes",
+                "serialize_fcurve_keys",
+                "apply_serialized_key_attributes",
+                "restore_serialized_fcurve_keys",
+                "fcurve_matches_wip_snapshot",
+                "evaluate_fcurve_at_ticks",
+                "parent_world_rotation_matrix",
+                "rotate_vector_by_matrix",
+                "rotate_vector_by_transpose",
+                "walk_in_place_character_models",
+                "model_has_translation_keys",
+                "sub_node_fcurve_if_keyed",
+                "model_horizontal_span",
+                "choose_driver_model",
+                "evaluate_driver_world_xz_delta",
+                "interpolate_trajectory_xz",
+                "enable_walk_in_place",
+                "disable_walk_in_place",
+                "toggle_walk_in_place",
+            ),
+            picker_ns,
+        )
+
+        self.assertTrue(picker_ns["toggle_walk_in_place"](fake_char, fake_take))
+        self.assertEqual([0.0, 0.0], [k.Value for k in hips_eff.z_curve.Keys])
+        self.assertEqual([15.0, 15.0], [k.Value for k in left_toe_base.z_curve.Keys])
+        self.assertEqual([22.0, 22.0], [k.Value for k in left_thumb_toe.z_curve.Keys])
+        self.assertEqual([22.0, 22.0], [k.Value for k in right_mid_toe.z_curve.Keys])
+        self.assertEqual([20.0, 20.0], [k.Value for k in right_extra_toe.z_curve.Keys])
+        self.assertEqual([20.0, 20.0], [k.Value for k in right_toe_aux.z_curve.Keys])
+
+        self.assertFalse(picker_ns["toggle_walk_in_place"](fake_char, fake_take))
+        self.assertEqual([15.0, 95.0], [k.Value for k in left_toe_base.z_curve.Keys])
+        self.assertEqual([22.0, 102.0], [k.Value for k in left_thumb_toe.z_curve.Keys])
+        self.assertEqual([22.0, 102.0], [k.Value for k in right_mid_toe.z_curve.Keys])
+        self.assertEqual([20.0, 100.0], [k.Value for k in right_extra_toe.z_curve.Keys])
+        self.assertEqual([20.0, 100.0], [k.Value for k in right_toe_aux.z_curve.Keys])
+
+        # Also verify standalone CharacterControlsWalkInPlaceStandalone discovers IDs 40..43 & auxiliaries
+        standalone_path = os.path.join(SCRIPTS_ROOT, "CharacterControlsWalkInPlaceStandalone.py")
+        standalone_ns = {
+            "FBEffectorId": FakeEffectorId,
+            "FBEffectorSetID": fake_set_enum,
+            "get_current_control_set": lambda _char: fake_control_set,
+            "unique_models": lambda models: list(dict.fromkeys(models)),
+        }
+        _load_functions(
+            standalone_path,
+            ("effector_id_from_int", "auxiliary_effector_set_ids", "all_character_effector_models"),
+            standalone_ns,
+        )
+        discovered = standalone_ns["all_character_effector_models"](fake_char)
+        for expected_model in (
+            hips_eff,
+            left_toe_base,
+            left_thumb_toe,
+            right_mid_toe,
+            right_extra_toe,
+            right_toe_aux,
+        ):
+            self.assertIn(expected_model, discovered)
 
 
 if __name__ == "__main__":

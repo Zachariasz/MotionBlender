@@ -124,12 +124,24 @@ DEFAULT_CHARACTER_PLOT_SETTINGS = {
     "plot_locked_properties": True,
     "plot_aux_effectors": True,
     "evaluate_deformation": True,
-    "rotation_filter": "gimbal_killer",
+    "rotation_filter": "unroll",
 }
 ROTATION_FILTER_ITEMS = (
     ("none", "None", "kFBRotationFilterNone"),
     ("gimbal_killer", "Gimbal Killer", "kFBRotationFilterGimbleKiller"),
     ("unroll", "Unroll", "kFBRotationFilterUnroll"),
+)
+DEFAULT_EXACT_BAKE_SETTINGS = {
+    "selected_only": False,
+    "per_frame": True,
+    "merge_to_base": True,
+    "all_takes": False,
+}
+EXACT_BAKE_TOGGLE_SPECS = (
+    ("selected_only", "Exact Bake: Selected Objects Only"),
+    ("per_frame", "Exact Bake: Per-Frame Keys (vs Sparse)"),
+    ("merge_to_base", "Exact Bake: Merge to Base (Remove Layers)"),
+    ("all_takes", "Exact Bake: All Takes"),
 )
 
 _TOOL = None
@@ -2504,7 +2516,18 @@ def rotation_filter_from_setting(name):
     for key, _label, enum_name in ROTATION_FILTER_ITEMS:
         if key == name:
             return getattr(FBRotationFilter, enum_name)
-    return FBRotationFilter.kFBRotationFilterGimbleKiller
+    return FBRotationFilter.kFBRotationFilterUnroll
+
+
+def _import_exact_bake():
+    import sys as _sys
+
+    scripts_dir = os.path.dirname(os.path.abspath(__file__))
+    if scripts_dir not in _sys.path:
+        _sys.path.insert(0, scripts_dir)
+    from mobu_tools_manager.fcurves import exact_bake
+
+    return exact_bake
 
 
 def create_character_plot_options(plot_to_skeleton=False, settings=None):
@@ -2905,7 +2928,7 @@ def rotate_vector_by_transpose(matrix, vector):
 
 def walk_in_place_character_models(character):
     if character is None:
-        return [], [], {}
+        return [], [], [], {}
     skeleton_roots = []
     for enum_name in ("kFBReferenceNodeId", "kFBHipsTranslationNodeId", "kFBHipsNodeId"):
         try:
@@ -2944,17 +2967,100 @@ def walk_in_place_character_models(character):
             control_roots.append(fk_model)
     control_roots = unique_models(control_roots)
 
+    def _is_control_root(model):
+        return model is None or any(same_component(model, root) for root in control_roots)
+
+    # Enumerate every FBEffectorId (including Toe Base 11/12 and individual Toe Tip
+    # effectors 32..43, not only the default FullBody picker XML items).
+    effector_ids = []
+    fb_eff_enum = globals().get("FBEffectorId")
+    effector_id_fn = globals().get("effector_id_from_int")
+    try:
+        last_eff_id = int(getattr(fb_eff_enum, "kFBLastEffectorId", 44))
+    except Exception:
+        last_eff_id = 44
+    numeric_ids = list(range(max(44, last_eff_id)))
+    try:
+        for val in fb_eff_enum.values.values():
+            num = int(val)
+            if num >= 0 and num not in numeric_ids:
+                numeric_ids.append(num)
+    except Exception:
+        pass
+    for numeric_id in numeric_ids:
+        if callable(effector_id_fn):
+            eff_id = effector_id_fn(numeric_id)
+        elif callable(fb_eff_enum):
+            try:
+                eff_id = fb_eff_enum(numeric_id)
+            except Exception:
+                eff_id = numeric_id
+        else:
+            eff_id = numeric_id
+        effector_ids.append(eff_id)
+
+    picker_eff_fn = globals().get("picker_effector_ids")
+    if callable(picker_eff_fn):
+        try:
+            for eff_id in picker_eff_fn(character, False):
+                if eff_id not in effector_ids:
+                    effector_ids.append(eff_id)
+        except Exception:
+            pass
+
+    fb_set_enum = globals().get("FBEffectorSetID")
+    default_set_id = getattr(fb_set_enum, "FBEffectorSetDefault", None)
+    aux_sets_fn = globals().get("auxiliary_effector_set_ids")
+    aux_set_ids = []
+    if callable(aux_sets_fn):
+        try:
+            aux_set_ids = [set_id for _num, set_id in aux_sets_fn()]
+        except Exception:
+            aux_set_ids = []
+
     control_effectors = []
-    for effector_id in picker_effector_ids(character, False):
+    for effector_id in effector_ids:
         try:
             eff_model = character.GetEffectorModel(effector_id)
         except Exception:
             eff_model = None
-        if eff_model is not None and not any(same_component(eff_model, root) for root in control_roots):
+        if not _is_control_root(eff_model):
             control_effectors.append(eff_model)
-    for aux_model in all_auxiliary_models(character):
-        if aux_model is not None and not any(same_component(aux_model, root) for root in control_roots):
-            control_effectors.append(aux_model)
+        if default_set_id is not None:
+            try:
+                eff_model = character.GetEffectorModel(effector_id, default_set_id)
+            except Exception:
+                eff_model = None
+            if not _is_control_root(eff_model):
+                control_effectors.append(eff_model)
+        for set_id in aux_set_ids:
+            try:
+                aux_model = character.GetEffectorModel(effector_id, set_id)
+            except Exception:
+                aux_model = None
+            if not _is_control_root(aux_model):
+                control_effectors.append(aux_model)
+        if control_set is not None:
+            try:
+                pivot_count = int(control_set.GetIKEffectorPivotCount(effector_id))
+            except Exception:
+                pivot_count = 0
+            for pivot_index in range(max(1, pivot_count)):
+                try:
+                    pivot_model = control_set.GetIKEffectorModel(effector_id, pivot_index)
+                except Exception:
+                    pivot_model = None
+                if not _is_control_root(pivot_model):
+                    control_effectors.append(pivot_model)
+
+    all_aux_fn = globals().get("all_auxiliary_models")
+    if callable(all_aux_fn):
+        try:
+            for aux_model in all_aux_fn(character):
+                if not _is_control_root(aux_model):
+                    control_effectors.append(aux_model)
+        except Exception:
+            pass
     control_effectors = unique_models(control_effectors)
 
     by_name = {}
@@ -4580,6 +4686,7 @@ class FullBodyPickerWidget(QtWidgets.QWidget):
         self.bake_buttons = {}
         self.bake_plot_menu = None
         self.bake_menu_actions = {}
+        self.exact_bake_menu_actions = {}
         self.bake_in_progress = False
         self.create_bake_controls()
         self.toolbar_buttons = {}
@@ -5351,19 +5458,33 @@ class FullBodyPickerWidget(QtWidgets.QWidget):
         skeleton_button.setStyleSheet(self.bake_button_style())
         skeleton_button.clicked.connect(self.bake_to_skeleton)
 
-        control_rig_button = QtWidgets.QPushButton("Bake Control Rig", self)
-        control_rig_button.setObjectName("bake_to_control_rig")
-        control_rig_button.setStyleSheet(self.bake_button_style())
-        control_rig_button.clicked.connect(self.bake_to_control_rig)
+        exact_bake_button = QtWidgets.QPushButton("Exact Bake Layers", self)
+        exact_bake_button.setObjectName("exact_bake_layers")
+        exact_bake_button.setToolTip(self.exact_bake_tooltip())
+        exact_bake_button.setStyleSheet(self.bake_button_style())
+        exact_bake_button.clicked.connect(self.exact_bake_layers)
 
         bake_menu_button = QtWidgets.QToolButton(self)
         bake_menu_button.setObjectName("bake_plot_menu")
         bake_menu_button.setText("...")
-        bake_menu_button.setToolTip("Bake (Plot) settings")
+        bake_menu_button.setToolTip("Exact Bake Layers toggles and Character Bake (Plot) settings")
         bake_menu_button.setPopupMode(QtWidgets.QToolButton.InstantPopup)
         bake_menu_button.setStyleSheet(self.bake_button_style())
         bake_menu = QtWidgets.QMenu(bake_menu_button)
         bake_menu.setStyleSheet(self.character_menu_style())
+
+        exact_settings = self.load_exact_bake_settings()
+        exact_toggle_actions = {}
+        for option_key, option_label in EXACT_BAKE_TOGGLE_SPECS:
+            toggle_action = bake_menu.addAction(option_label)
+            toggle_action.setCheckable(True)
+            toggle_action.setChecked(bool(exact_settings.get(option_key, False)))
+            toggle_action.toggled.connect(
+                lambda checked, key=option_key: self.set_exact_bake_option(key, checked)
+            )
+            exact_toggle_actions[option_key] = toggle_action
+
+        bake_menu.addSeparator()
         skeleton_action = bake_menu.addAction("Bake (Plot) To Skeleton...")
         skeleton_action.triggered.connect(self.bake_to_skeleton_with_settings)
         control_rig_action = bake_menu.addAction("Bake (Plot) To Control Rig...")
@@ -5376,9 +5497,10 @@ class FullBodyPickerWidget(QtWidgets.QWidget):
         self.bake_plot_menu = bake_menu
         self.bake_buttons = {
             "skeleton": skeleton_button,
-            "control_rig": control_rig_button,
+            "exact_layers": exact_bake_button,
             "menu": bake_menu_button,
         }
+        self.exact_bake_menu_actions = exact_toggle_actions
         self.bake_menu_actions = {
             "skeleton": skeleton_action,
             "control_rig": control_rig_action,
@@ -5394,10 +5516,79 @@ class FullBodyPickerWidget(QtWidgets.QWidget):
             # state is cosmetic and must never interrupt an active bake.
             pass
 
+    def exact_bake_settings_prefix(self):
+        return "exactBakeSettings/"
+
+    def load_exact_bake_settings(self):
+        values = dict(DEFAULT_EXACT_BAKE_SETTINGS)
+        prefix = self.exact_bake_settings_prefix()
+        try:
+            settings = self.picker_ui_settings()
+            for key, default in DEFAULT_EXACT_BAKE_SETTINGS.items():
+                value = settings.value(prefix + key, default)
+                values[key] = self.bake_setting_bool(value, default)
+        except Exception:
+            pass
+        return values
+
+    def save_exact_bake_settings(self, values):
+        normalized = dict(DEFAULT_EXACT_BAKE_SETTINGS)
+        if values:
+            for key, default in DEFAULT_EXACT_BAKE_SETTINGS.items():
+                if key in values:
+                    normalized[key] = self.bake_setting_bool(values[key], default)
+        prefix = self.exact_bake_settings_prefix()
+        try:
+            settings = self.picker_ui_settings()
+            for key, value in normalized.items():
+                settings.setValue(prefix + key, bool(value))
+            settings.sync()
+        except Exception:
+            pass
+        return normalized
+
+    def set_exact_bake_option(self, key, checked):
+        if key not in DEFAULT_EXACT_BAKE_SETTINGS:
+            return
+        values = self.load_exact_bake_settings()
+        values[key] = bool(checked)
+        self.save_exact_bake_settings(values)
+        exact_button = self.bake_buttons.get("exact_layers")
+        if exact_button is not None:
+            self._set_widget_tooltip_if_changed(
+                exact_button,
+                self.exact_bake_tooltip(values),
+            )
+
+    def exact_bake_tooltip(self, settings=None):
+        cfg = self.load_exact_bake_settings() if settings is None else settings
+        scope_label = "Selected" if cfg.get("selected_only") else "All Animated"
+        density_label = "Per-Frame" if cfg.get("per_frame", True) else "Sparse + Adaptive"
+        layer_label = "Merge to Base" if cfg.get("merge_to_base", True) else "New Layer + Mute"
+        take_label = "All Takes" if cfg.get("all_takes") else "Current Take"
+        return (
+            "Bake all active animation layers into one layer with exact Hermite tangents "
+            "(%s | %s | %s | %s)" % (scope_label, density_label, layer_label, take_label)
+        )
+
     def refresh_bake_menu_actions(self):
         has_character = get_current_character() is not None
         self.set_bake_menu_action_enabled("skeleton", has_character)
         self.set_bake_menu_action_enabled("control_rig", has_character)
+        exact_settings = self.load_exact_bake_settings()
+        for key, action in self.exact_bake_menu_actions.items():
+            try:
+                if action is None:
+                    continue
+                target = bool(exact_settings.get(key, False))
+                if action.isChecked() != target:
+                    was_blocked = action.blockSignals(True)
+                    try:
+                        action.setChecked(target)
+                    finally:
+                        action.blockSignals(was_blocked)
+            except Exception:
+                pass
 
     def bake_settings_prefix(self, plot_to_skeleton):
         return "bakeSettings/skeleton/" if plot_to_skeleton else "bakeSettings/controlRig/"
@@ -5537,7 +5728,7 @@ class FullBodyPickerWidget(QtWidgets.QWidget):
         self.bake_buttons["skeleton"].setGeometry(
             self.logical_geometry(0, bake_top, button_width, BAKE_ROW_HEIGHT)
         )
-        self.bake_buttons["control_rig"].setGeometry(
+        self.bake_buttons["exact_layers"].setGeometry(
             self.logical_geometry(button_width + gap, bake_top, button_width, BAKE_ROW_HEIGHT)
         )
         self.bake_buttons["menu"].setGeometry(
@@ -5572,54 +5763,53 @@ class FullBodyPickerWidget(QtWidgets.QWidget):
     def refresh_bake_ui(self, character=_UNSET, keying_mode=_UNSET):
         if character is _UNSET:
             character = get_current_character()
-        if keying_mode is _UNSET:
-            keying_mode = current_character_keying_mode(character)
+        del keying_mode
         skeleton_button = self.bake_buttons["skeleton"]
-        control_rig_button = self.bake_buttons["control_rig"]
+        exact_bake_button = self.bake_buttons["exact_layers"]
         bake_menu_button = self.bake_buttons["menu"]
         if self.bake_in_progress:
             self._set_widget_enabled_if_changed(skeleton_button, False)
-            self._set_widget_enabled_if_changed(control_rig_button, False)
+            self._set_widget_enabled_if_changed(exact_bake_button, False)
             self._set_widget_enabled_if_changed(bake_menu_button, False)
             self.set_bake_menu_action_enabled("skeleton", False)
             self.set_bake_menu_action_enabled("control_rig", False)
             return
 
         has_character = character is not None
+        has_take = current_take_or_default() is not None
         self._set_widget_enabled_if_changed(skeleton_button, has_character)
         self.set_bake_menu_action_enabled("skeleton", has_character)
-        label = control_rig_bake_label(character, keying_mode)
-        self._set_widget_text_if_changed(control_rig_button, label)
-
-        mode = keying_mode
-        scoped_mode = False
-        try:
-            scoped_mode = mode in (
-                FBCharacterKeyingMode.kFBCharacterKeyingBodyPart,
-                FBCharacterKeyingMode.kFBCharacterKeyingSelection,
-            )
-        except Exception:
-            scoped_mode = False
-        source_kind, _source_component = character_source_state(character) if has_character else ("none", None)
-        has_control_rig = get_current_control_set(character) is not None if has_character else False
-        has_scope_selection = has_selected_bake_scope(character) if scoped_mode else True
-        enabled = has_character and has_control_rig and has_scope_selection and (not scoped_mode or source_kind == "control_rig")
-        self._set_widget_enabled_if_changed(control_rig_button, enabled)
         self.set_bake_menu_action_enabled("control_rig", has_character)
-        if bake_menu_button.isEnabled() != has_character:
-            bake_menu_button.setEnabled(has_character)
+        self._set_widget_enabled_if_changed(exact_bake_button, has_take)
+        self._set_widget_enabled_if_changed(bake_menu_button, True)
+        self._set_widget_tooltip_if_changed(
+            exact_bake_button,
+            self.exact_bake_tooltip(),
+        )
 
-        if label == "Bake Body Part":
-            tooltip = "Bake only the selected Character Controls body part to the control rig"
-        elif label == "Bake Selection":
-            tooltip = "Bake only the selected control-rig bones"
-        else:
-            tooltip = "Bake the full character animation to the control rig"
-        if scoped_mode and source_kind != "control_rig":
-            tooltip += " (set Source to Control Rig for scoped baking)"
-        elif scoped_mode and not has_scope_selection:
-            tooltip += " (select a control or character extension first)"
-        self._set_widget_tooltip_if_changed(control_rig_button, tooltip)
+    def exact_bake_layers(self, settings=None):
+        take = current_take_or_default()
+        if take is None:
+            return
+        cfg = self.load_exact_bake_settings() if settings is None else settings
+        self.bake_in_progress = True
+        try:
+            self.refresh_bake_ui()
+            QtWidgets.QApplication.processEvents()
+            exact_bake = _import_exact_bake()
+            result = exact_bake.bake_take_layers_exact(take, cfg)
+            if not result or int(result.get("baked_properties", 0)) == 0:
+                FBMessageBox(TOOL_NAME, "No animated properties found to bake.", "OK")
+        except Exception:
+            FBMessageBox(TOOL_NAME, traceback.format_exc(), "OK")
+        finally:
+            self.bake_in_progress = False
+            evaluate_scene()
+            self.refresh_selector_ui()
+            self.refresh_bake_ui()
+            self.refresh_toolbar_ui()
+            self.refresh_slider_ui()
+            self.update()
 
     def run_character_bake(self, plot_where, plot_to_skeleton=False, settings=None):
         global _LAST_UI_KEYING_MODE
@@ -5811,7 +6001,9 @@ class FullBodyPickerWidget(QtWidgets.QWidget):
         if self.pin_bypass_active and not same_component(character, self.pin_bypass_character):
             self.restore_pin_bypass()
         has_character = character is not None
-        for button in self.toolbar_buttons.values():
+        for button_name, button in self.toolbar_buttons.items():
+            if button_name in ("pin_translation", "pin_rotation"):
+                continue
             self._set_widget_enabled_if_changed(button, has_character)
 
         self.set_toolbar_checked("ik_visibility", character_visibility(character, "GetIKVisibility"))
@@ -6677,13 +6869,16 @@ class FullBodyPickerWidget(QtWidgets.QWidget):
 
     def eventFilter(self, watched, event):
         try:
-            if event.type() == QtCore.QEvent.KeyPress:
+            event_type = event.type()
+            if event_type == QtCore.QEvent.KeyPress:
                 if self.detect_character_keying_shortcut(event):
                     return True
+            elif event_type != QtCore.QEvent.MouseButtonPress:
+                return False
             if (
-                self.slider_popup_menu is not None
+                event_type == QtCore.QEvent.MouseButtonPress
+                and self.slider_popup_menu is not None
                 and self.slider_popup_menu.isVisible()
-                and event.type() == QtCore.QEvent.MouseButtonPress
                 and event.button() in (QtCore.Qt.LeftButton, QtCore.Qt.RightButton)
             ):
                 target = watched if isinstance(watched, QtWidgets.QWidget) else None

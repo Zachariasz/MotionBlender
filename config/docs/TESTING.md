@@ -71,6 +71,7 @@ MotionBuilder's Python (`mobupy.exe -m unittest discover -s tests`).
 | `test_fcurve_visibility.py` | Focused visible-channel scope excludes hidden selected siblings. |
 | `test_fcurve_add_key.py` | Selected-curve insertion, existing-key no-op, shared undo/evaluation, rollback. |
 | `test_fcurve_loop_sync.py` | Syncing loop boundary key tangents across selected FCurves. |
+| `test_exact_layer_bake.py` | 4-point cubic Hermite derivative solver, stepped/constant detection, Euler unrolling, multi-layer merge/non-destructive bake, and player-state restoration. |
 | `test_selected_key_tangents_menu.py` | Selected key tangent/handle type menu UI and dispatch (requires PySide / `mobupy.exe`). |
 | `test_reference_mode.py` | Viewer Global/Local action selection, input-router ownership, cache fallback, and cleanup. |
 | `test_viewer_display_menu.py` | Viewer-only Z route, native action dispatch, Qt hide/trigger ordering, and service cleanup. |
@@ -126,7 +127,7 @@ zoom.
 | `test_export_fbx.py` | `ExportPreset` Null property reload, legacy persistence migration, exact-model-plus-preset export, take splitting, and selection restoration. |
 | `test_save_options_templates.py` | FBX export save-options dialog templates and Qt UI controls (requires PySide / `mobupy.exe`). |
 | `test_fast_render_feature.py` | Catalog ID and invocation forwarding. |
-| `test_full_body_picker.py` | Current-transport bake period, per-destination plot settings, selected character-extension scope, stable manager dispatch, picker catalog integration, RMB popup critical-path regressions, and coalesced slider evaluation lifecycle. |
+| `test_full_body_picker.py` | Current-transport bake period, `Unroll` default rotation filter, `Exact Bake Layers` button and `...` toggles, per-destination plot settings, selected character-extension scope, stable manager dispatch, picker catalog integration, RMB popup critical-path regressions, and coalesced slider evaluation lifecycle. |
 | `test_viewer_toolbar.py` | Viewer toolbar placement, delayed creation, rebuild, keyboard-focus safety, dispatch, cleanup. |
 | `test_motion_blender_menu.py` | Native top-bar MotionBlender menu registration via `FBMenuManager().InsertBefore(None, "Help", ...)` and cleanup. |
 | `test_codex_bridge.py` | Badge lifecycle, command execution/result, status stop, legacy retirement. |

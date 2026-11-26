@@ -125,7 +125,7 @@ Feature modules must not create competing lifecycle singletons in `builtins`.
 | [`features/`](features/) | Manager-native command, tool, and service entrypoints. |
 | [`interactions/`](interactions/) | Shared G/R/S state machine, input policy, constraints, numeric input, cursor, and overlay presentation. |
 | [`object_transforms/`](object_transforms/) | Viewer move/rotate/scale strategies, target snapshots, frozen axis guide, and HIK manipulation. |
-| [`fcurves/`](fcurves/) | Focused visible-channel discovery, direct key insertion, loop boundary tangent/value synchronization, key snapshots/mutation, view mapping, move/scale, and tangent operations. |
+| [`fcurves/`](fcurves/) | Focused visible-channel discovery, direct key insertion, loop boundary tangent/value synchronization, exact Hermite multi-layer baking, key snapshots/mutation, view mapping, move/scale, and tangent operations. |
 | [`constraints/`](constraints/) | Parent/Child constraint discovery, offset/weight key inspection, time-shifting, deletion, and timeline visualization helpers. |
 | [`story/`](story/) | Story clip operations, settings, native toolbar integration, and native context-menu integration. |
 | [`viewer/`](viewer/) | Manager-owned controls positioned beside the native Viewer toolbar. |
@@ -444,16 +444,23 @@ the alternate range is active and unchecked while the main range is active.
 
 The legacy-backed full-body picker is registered as `pickers.full_body`. Its
 Window-menu, startup, and scene auto-open paths dispatch that stable feature ID
-through the manager. **Bake to Skeleton** and **Bake Control Rig/Body Part**
-read the active MotionBuilder transport time mode when clicked and plot at one
-key per current transport frame. The bake row's `...` menu and the Character
-Controls **Bake (Plot)** menu open separate Skeleton or Control Rig plot
-settings before baking; those settings persist per destination. When a current
-character is available, both `...` settings entries remain enabled so users can
-configure either destination. Control Rig eligibility is checked only after
-clicking **Bake** in its settings dialog. With **Body Part** or **Selection**
-keying, a selected member of an extension attached to the active character also
-enables the scoped Control Rig bake, matching Character Controls.
+through the manager. The bake row exposes **Bake to Skeleton** and **Exact Bake
+Layers** alongside the `...` menu. **Bake to Skeleton** reads the active
+MotionBuilder transport time mode when clicked, plots at one key per current
+transport frame, and defaults its rotation filter to **Unroll** (instead of
+**Gimbal Killer**) to avoid half-frame key injection. **Exact Bake Layers**
+(`fcurves/exact_bake.py`) runs immediately without a modal dialog using the
+persisted checkable toggles in the `...` menu (**Selected Objects Only**,
+**Per-Frame Keys (vs Sparse)**, **Merge to Base (Remove Layers)**, and **All
+Takes**), baking active animation layers with 4-point cubic Hermite derivative
+matching, continuous Euler unwrapping, and stepped-key preservation. The `...`
+menu and the Character Controls **Bake (Plot)** menu retain separate **Bake
+(Plot) To Skeleton...** and **Bake (Plot) To Control Rig...** settings dialogs;
+those settings persist per destination, and both entries remain enabled when a
+current character is available. Control Rig eligibility is checked after
+clicking **Bake** in its settings dialog, and with **Body Part** or
+**Selection** keying a selected member of an attached character extension
+enables scoped Control Rig baking.
 
 Right-clicking an IK or auxiliary effector opens its slider popup without first
 refreshing the unrelated bake and toolbar controls. Periodic picker updates
