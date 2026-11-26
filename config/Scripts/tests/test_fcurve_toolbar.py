@@ -441,12 +441,13 @@ class FCurvesToolbarTests(unittest.TestCase):
             self.assertNotIn(controller.container, top_panel.children())
             self.assertEqual("...", controller.settings_button.text())
 
-            # Updating window spinbox & unchecking Lock Selected persists settings immediately
-            controller.feather_window_input.setValue(14)
-            controller.feather_window_input.valueChanged.emit(14)
+            # Updating mode combo & unchecking Lock Selected persists settings immediately
+            self.assertFalse(hasattr(controller, "feather_window_input"))
+            controller.feather_mode_combo.setCurrentIndex(1)
+            controller.feather_mode_combo.currentIndexChanged.emit(1)
             controller.brush_lock_check.setChecked(False)
             controller.brush_lock_check.toggled.emit(False)
-            self.assertEqual(14, state["feather_window_frames"])
+            self.assertEqual("relax", state["feather_mode"])
             self.assertFalse(state["brush_lock_selected"])
 
             # Quick run buttons dispatch features

@@ -138,6 +138,7 @@ class FCurveSmoothBrushController(object):
     """Multi-stroke interactive relax brush operating over the FCurve editor."""
 
     handles_wheel = True
+    wheel_requires_shift = True
 
     def __init__(self, context, surface, manager=None):
         self.context = context

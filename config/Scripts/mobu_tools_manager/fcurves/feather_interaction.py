@@ -2,7 +2,7 @@
 
 from __future__ import absolute_import
 
-from .discovery import displayed_curve_records
+from .discovery import displayed_curve_records, find_visible_fcurve_surface
 from .feather import (
     MAX_CAPTURE_WINDOW_FRAMES,
     FeatherService,
@@ -14,6 +14,23 @@ from ..interactions.constraints import AxisConstraint
 
 
 DRAG_PIXELS_FOR_FULL_STRENGTH = 220.0
+
+
+def _valid_widget(widget):
+    if widget is None:
+        return False
+    try:
+        try:
+            from shiboken6 import isValid
+        except ImportError:
+            from shiboken2 import isValid
+        return bool(isValid(widget))
+    except Exception:
+        try:
+            widget.rect()
+            return True
+        except Exception:
+            return False
 
 
 def _widget_global_rect(widget):
@@ -46,10 +63,10 @@ class FCurveFeatherStrategy(object):
         self.auto_tangents = True
         self.strength = 0.0
         self.segment_strength = 0.0
+        self._wheel_remainder = 0.0
         self._overlay_geometry = None
 
     def capture(self, session):
-        del session
         settings = dict(getattr(self.context, "fcurves_settings", {}) or {})
         self.window_frames = max(
             1,
@@ -74,6 +91,13 @@ class FCurveFeatherStrategy(object):
         if not self.plans:
             return False
         self.service = FeatherService(self.plans)
+        if not _valid_widget(self.widget):
+            reacquired = find_visible_fcurve_surface(self.context)
+            if _valid_widget(reacquired):
+                self.widget = reacquired
+        if not _valid_widget(self.widget):
+            return False
+        self._overlay_geometry = _widget_global_rect(self.widget)
         try:
             self.transform = FCurveViewTransform.capture(
                 self.context,
@@ -83,7 +107,15 @@ class FCurveFeatherStrategy(object):
             )
         except Exception:
             self.transform = None
-        self._overlay_geometry = _widget_global_rect(self.widget)
+        if not _valid_widget(self.widget):
+            reacquired = find_visible_fcurve_surface(self.context)
+            if _valid_widget(reacquired):
+                self.widget = reacquired
+                self._overlay_geometry = _widget_global_rect(reacquired)
+                if hasattr(session, "invocation") and isinstance(
+                    session.invocation, dict
+                ):
+                    session.invocation["surface"] = reacquired
         return True
 
     def undo_properties(self):
@@ -135,6 +167,27 @@ class FCurveFeatherStrategy(object):
         elif key in ("DOWN", "[", "91"):
             self.window_frames = max(1, self.window_frames - 1)
 
+    def handle_wheel(self, session, payload):
+        del session
+        delta = int(payload.get("wheel_delta") or 0)
+        if not delta:
+            return False
+        self._wheel_remainder += float(delta)
+        notches = int(self._wheel_remainder / 120.0)
+        if not notches:
+            return False
+        self._wheel_remainder -= float(notches * 120)
+        step = 5 if payload.get("control") else 1
+        previous = self.window_frames
+        self.window_frames = max(
+            1,
+            min(
+                MAX_CAPTURE_WINDOW_FRAMES,
+                self.window_frames + (notches * step),
+            ),
+        )
+        return self.window_frames != previous
+
     def input_signature(self, session, payload):
         cursor = payload.get("cursor", session.context.input.cursor_position())
         return (
@@ -178,6 +231,19 @@ class FCurveFeatherStrategy(object):
 
     def commit(self, session):
         del session
+        try:
+            import builtins
+
+            manager = getattr(
+                builtins,
+                "_motionbuilder_tools_manager",
+                None,
+            )
+            updater = getattr(manager, "update_fcurves_settings", None)
+            if callable(updater):
+                updater({"feather_window_frames": int(self.window_frames)})
+        except Exception:
+            pass
         self.context.evaluation.request_fcurve()
 
     def cancel(self, session):
@@ -234,7 +300,7 @@ class FCurveFeatherStrategy(object):
         return {
             "text": (
                 "Feather: %d%% | ±%df | %s | Tangents: %s | Keys: %d"
-                "  (M: Mode | T: Tangents | [/]: Win)"
+                "  (Wheel: Range | M: Mode | T: Tangents)"
                 % (
                     int(round(self.strength * 100.0)),
                     int(self.window_frames),

@@ -300,8 +300,134 @@ class FeatherTests(unittest.TestCase):
         strategy.handle_key_press(session, {"key": "]"})
         self.assertEqual(5, strategy.window_frames)
 
+        # Mouse wheel dynamically adjusts range (1 frame/notch, 5 frames with Ctrl)
+        self.assertTrue(strategy.handle_wheel(session, {"wheel_delta": 120, "control": False}))
+        self.assertEqual(6, strategy.window_frames)
+        self.assertTrue(strategy.handle_wheel(session, {"wheel_delta": 120, "control": True}))
+        self.assertEqual(11, strategy.window_frames)
+        self.assertTrue(strategy.handle_wheel(session, {"wheel_delta": -240, "control": False}))
+        self.assertEqual(9, strategy.window_frames)
+
+        # Small high-res wheel deltas accumulate smoothly across events
+        self.assertFalse(strategy.handle_wheel(session, {"wheel_delta": -60, "control": False}))
+        self.assertEqual(9, strategy.window_frames)
+        self.assertTrue(strategy.handle_wheel(session, {"wheel_delta": -60, "control": False}))
+        self.assertEqual(8, strategy.window_frames)
+
         strategy.cancel(session)
         self.assertAlmostEqual(10.0, states[5].value)
+
+    def test_feather_wheel_routes_through_interaction_session_and_persists_on_commit(self):
+        import builtins
+        from mobu_tools_manager.interactions.session import ACTIVE, InteractionSession
+
+        record, states = _make_step_curve()
+        prop = record.property
+
+        class FakePropAnim(object):
+            def __init__(self, c):
+                self._c = c
+                self.Nodes = ()
+
+            @property
+            def FCurve(self):
+                return self._c
+
+        prop.GetAnimationNode = lambda: FakePropAnim(record.curve)
+        prop.GetSubMemberCount = lambda: 1
+
+        widget = types.SimpleNamespace(
+            rect=lambda: types.SimpleNamespace(
+                topLeft=lambda: types.SimpleNamespace(x=lambda: 0, y=lambda: 0),
+                width=lambda: 600,
+                height=lambda: 300,
+            ),
+            mapToGlobal=lambda pt: pt,
+            width=lambda: 600,
+            height=lambda: 300,
+        )
+        overlay = types.SimpleNamespace(
+            set_rect=lambda r: None,
+            update=lambda s: None,
+            show=lambda: None,
+            repaint=lambda: None,
+        )
+        undo_tx = types.SimpleNamespace(
+            add_property=lambda p: None,
+            add_model_trs=lambda m: None,
+            commit=lambda: None,
+            cancel=lambda: None,
+        )
+        context = types.SimpleNamespace(
+            fcurves_settings={
+                "feather_window_frames": 4,
+                "feather_mode": "bridge",
+                "feather_auto_tangents": True,
+            },
+            animation_layer=None,
+            fcurves=types.SimpleNamespace(selected_properties=lambda: (prop,)),
+            player_control=types.SimpleNamespace(GetTransportFps=lambda: None),
+            evaluation=types.SimpleNamespace(
+                request=lambda: None,
+                request_fcurve=lambda: None,
+            ),
+            current_ui_surface_geometry=lambda _c: (0, 0, 600, 300),
+            policy=types.SimpleNamespace(
+                precision_modifier="Shift",
+                precision_multiplier=0.1,
+                snap_modifier="Control",
+            ),
+            undo=types.SimpleNamespace(begin=lambda _l: undo_tx),
+            overlays=types.SimpleNamespace(
+                claim=lambda o, r: overlay,
+                release=lambda o: None,
+                claim_cursor=lambda o, s, st=None: False,
+                release_cursor=lambda o: None,
+            ),
+            input=types.SimpleNamespace(
+                cursor_position=lambda: (100.0, 100.0),
+                claim=lambda o, cb, cancel, s: None,
+                release=lambda o: None,
+                is_key_down=lambda k: False,
+                mouse_button_down=lambda b: False,
+            ),
+            retire_legacy_precision_services=lambda: (),
+            restore_editor_focus=lambda s, w=None: None,
+        )
+        manager = types.SimpleNamespace(
+            finish_session=lambda s, c: None,
+            _session_closed=lambda s: None,
+        )
+        strategy = FCurveFeatherStrategy(context, widget)
+        session = InteractionSession(
+            manager,
+            "fcurves.feather_neighbors",
+            strategy,
+            context,
+            {"surface": widget, "activate_immediately": True, "launch_cursor": (100.0, 100.0)},
+        )
+        self.assertTrue(session.handles_wheel)
+        self.assertTrue(session.start())
+        self.assertEqual(ACTIVE, session.state)
+        strategy.frame_ticks = 100
+
+        session.handle_input({"type": "mouse_move", "cursor": (320.0, 100.0)})
+        session.handle_input({"type": "wheel", "wheel_delta": 240, "control": False, "cursor": (320.0, 100.0)})
+        self.assertEqual(6, strategy.window_frames)
+
+        persisted = []
+        old_mgr = getattr(builtins, "_motionbuilder_tools_manager", None)
+        builtins._motionbuilder_tools_manager = types.SimpleNamespace(
+            update_fcurves_settings=lambda vals: persisted.append(vals)
+        )
+        try:
+            session.commit()
+        finally:
+            if old_mgr is None:
+                delattr(builtins, "_motionbuilder_tools_manager")
+            else:
+                builtins._motionbuilder_tools_manager = old_mgr
+        self.assertEqual([{"feather_window_frames": 6}], persisted)
 
 
 if __name__ == "__main__":

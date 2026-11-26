@@ -59,6 +59,10 @@ class InteractionSession(object):
         return self.context.policy
 
     @property
+    def handles_wheel(self):
+        return callable(getattr(self.strategy, "handle_wheel", None))
+
+    @property
     def precision_multiplier(self):
         if self.precision_active:
             return self.policy.precision_multiplier
@@ -359,6 +363,12 @@ class InteractionSession(object):
             elif button == "right":
                 self.pending_finish = False
                 self.pending_finish_button = button
+            return True
+
+        if event_type == "wheel":
+            handle_wheel = getattr(self.strategy, "handle_wheel", None)
+            if callable(handle_wheel) and handle_wheel(self, payload):
+                self._preview(payload, force=True)
             return True
 
         self._handle_modifier_transition(payload)

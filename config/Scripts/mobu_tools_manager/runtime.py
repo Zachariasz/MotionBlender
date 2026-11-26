@@ -1385,6 +1385,8 @@ class InputRouter(object):
         self._native_wheel_capture = None
         self._native_wheel_timer = None
         self._native_wheel_started = False
+        self._owner_wheel_mode = None
+        self._last_owner_native_wheel_time = 0.0
 
     def start(self):
         if self._native_wheel_started:
@@ -1418,7 +1420,10 @@ class InputRouter(object):
         with self._native_wheel_lock:
             should_start = (
                 self._native_wheel_started
-                and bool(self._native_wheel_observers)
+                and (
+                    bool(self._native_wheel_observers)
+                    or self._owner_wheel_mode is not None
+                )
             )
         if not should_start:
             return False
@@ -1485,22 +1490,84 @@ class InputRouter(object):
                 (token, record[1])
                 for token, record in self._native_wheel_observers.items()
             )
+            owner_mode = self._owner_wheel_mode
         matched = []
         for token, virtual_keys in registrations:
             if self.virtual_keys_are_down(virtual_keys):
                 matched.append(int(token))
-        if not matched:
+        owner_matched = False
+        if owner_mode == "all":
+            owner_matched = True
+        elif owner_mode == "shift" and self.virtual_keys_are_down((0x10,)):
+            owner_matched = True
+        if not matched and not owner_matched:
             return False
         with self._native_wheel_lock:
             for token in matched:
                 if token in self._native_wheel_observers:
                     self._native_wheel_queue.append((token, delta))
+            if owner_matched and self._owner_wheel_mode is not None:
+                self._native_wheel_queue.append(("_owner", delta))
         return True
+
+    def _owner_wheel_payload(self, delta):
+        try:
+            modifiers = self.QtWidgets.QApplication.keyboardModifiers()
+            shift = self._modifier_down(modifiers, "ShiftModifier")
+            control = self._modifier_down(modifiers, "ControlModifier")
+            alt = self._modifier_down(modifiers, "AltModifier")
+            meta = self._modifier_down(modifiers, "MetaModifier")
+            keypad = self._modifier_down(modifiers, "KeypadModifier")
+        except Exception:
+            shift = self.is_key_down("SHIFT")
+            control = self.is_key_down("CONTROL")
+            alt = False
+            meta = False
+            keypad = False
+        try:
+            cursor = self.cursor_position()
+        except Exception:
+            cursor = (0.0, 0.0)
+        return {
+            "type": "wheel",
+            "cursor": cursor,
+            "shift": shift,
+            "control": control,
+            "alt": alt,
+            "meta": meta,
+            "keypad": keypad,
+            "key": None,
+            "text": "",
+            "button": None,
+            "auto_repeat": False,
+            "wheel_delta": int(delta),
+        }
 
     def _drain_native_wheel_queue(self):
         with self._native_wheel_lock:
             queue, self._native_wheel_queue = self._native_wheel_queue, []
         for token, delta in queue:
+            if token == "_owner":
+                callback = self.callback
+                if callable(callback) and self._owner_wheel_mode is not None:
+                    self._last_owner_native_wheel_time = time.perf_counter()
+                    payload = self._owner_wheel_payload(delta)
+                    try:
+                        pass_through = getattr(
+                            self.owner,
+                            "should_pass_through",
+                            None,
+                        )
+                        if not (callable(pass_through) and pass_through(payload)):
+                            callback(payload)
+                    except Exception:
+                        cancel = self.cancel_callback
+                        if callable(cancel):
+                            try:
+                                cancel()
+                            except Exception:
+                                pass
+                continue
             with self._native_wheel_lock:
                 record = self._native_wheel_observers.get(token)
             callback = record[0] if record is not None else None
@@ -1606,6 +1673,25 @@ class InputRouter(object):
         if callback is None or current is callback:
             self.fcurve_flatten_launcher = None
 
+    def _update_owner_wheel_mode(self):
+        lock = getattr(self, "_native_wheel_lock", None)
+        if lock is None:
+            return
+        handles_wheel = bool(getattr(self.owner, "handles_wheel", False))
+        requires_shift = bool(
+            getattr(self.owner, "wheel_requires_shift", False)
+        )
+        new_mode = None
+        if handles_wheel:
+            new_mode = "shift" if requires_shift else "all"
+        with lock:
+            self._owner_wheel_mode = new_mode
+            has_observers = bool(self._native_wheel_observers)
+        if new_mode is not None:
+            self._ensure_native_wheel_capture()
+        elif not has_observers:
+            self._stop_native_wheel_capture()
+
     def claim(self, owner, callback, cancel_callback, surface=None):
         if self.owner is not None and self.owner is not owner:
             previous_cancel = self.cancel_callback
@@ -1615,6 +1701,7 @@ class InputRouter(object):
         self.callback = callback
         self.cancel_callback = cancel_callback
         self.surface = surface
+        self._update_owner_wheel_mode()
 
     def rebind_surface(self, owner, surface):
         if self.owner is owner and surface is not None:
@@ -1632,6 +1719,7 @@ class InputRouter(object):
         self.surface = None
         self._queue = []
         self._drain_scheduled = False
+        self._update_owner_wheel_mode()
         self.release_captures(surface)
 
     @staticmethod
@@ -1708,6 +1796,7 @@ class InputRouter(object):
         self.surface = None
         self._queue = []
         self._drain_scheduled = False
+        self._update_owner_wheel_mode()
         self.release_captures(surface)
 
     def arm_terminal_guard(self, button):
@@ -2335,6 +2424,15 @@ class InputRouter(object):
         pass_through = getattr(self.owner, "should_pass_through", None)
         if callable(pass_through) and pass_through(payload):
             return False
+        if (
+            event_type == "wheel"
+            and getattr(self, "_owner_wheel_mode", None) is not None
+            and (
+                time.perf_counter()
+                - getattr(self, "_last_owner_native_wheel_time", 0.0)
+            ) < 0.08
+        ):
+            return True
         if event_type == "mouse_move" and self._queue:
             if self._queue[-1].get("type") == "mouse_move":
                 self._queue[-1] = payload

@@ -96,15 +96,36 @@ def selected_curve_records(context):
     return displayed_curve_records(context)
 
 
+def _valid_widget(widget):
+    if widget is None:
+        return False
+    try:
+        try:
+            from shiboken6 import isValid
+        except ImportError:
+            from shiboken2 import isValid
+        return bool(isValid(widget))
+    except Exception:
+        try:
+            widget.isVisible()
+            return True
+        except Exception:
+            return False
+
+
 def find_visible_fcurve_surface(context=None):
     """Return the active/visible FCurve canvas widget if available."""
     if context is not None:
         try:
             ui_context = context.ui_context
-            if ui_context.get("hovered") == "fcurve" and ui_context.get("surface") is not None:
-                return ui_context.get("surface")
-            if ui_context.get("active") == "fcurve" and ui_context.get("active_surface") is not None:
-                return ui_context.get("active_surface")
+            if ui_context.get("hovered") == "fcurve":
+                surface = ui_context.get("surface")
+                if _valid_widget(surface):
+                    return surface
+            if ui_context.get("active") == "fcurve":
+                active_surface = ui_context.get("active_surface")
+                if _valid_widget(active_surface):
+                    return active_surface
         except Exception:
             pass
     try:

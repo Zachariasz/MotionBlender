@@ -153,7 +153,6 @@ class FCurvesToolbarController(QtCore.QObject):
         self.started = False
         self._syncing_ui = False
 
-        self.feather_window_input = None
         self.feather_mode_combo = None
         self.feather_tangents_check = None
         self.brush_lock_check = None
@@ -271,7 +270,6 @@ class FCurvesToolbarController(QtCore.QObject):
         self.container = None
         self.settings_button = None
         self.settings_menu = None
-        self.feather_window_input = None
         self.feather_mode_combo = None
         self.feather_tangents_check = None
         self.brush_lock_check = None
@@ -347,15 +345,15 @@ class FCurvesToolbarController(QtCore.QObject):
         feather_form.setContentsMargins(8, 10, 8, 8)
         feather_form.setSpacing(6)
 
-        window_spin = QtWidgets.QSpinBox(feather_group)
-        window_spin.setRange(1, 240)
-        window_spin.setSingleStep(1)
-        window_spin.setSuffix(" frames")
-        window_spin.setToolTip(
-            "Number of frames before and after selected keys to blend smoothly."
+        range_hint = QtWidgets.QLabel(
+            "Mouse Wheel (1f / Ctrl: 5f)",
+            feather_group,
         )
-        window_spin.valueChanged.connect(self._commit_settings)
-        feather_form.addRow("Window:", window_spin)
+        range_hint.setToolTip(
+            "Scroll Mouse Wheel while Feather Neighbors is active to resize "
+            "the left/right smoothing range dynamically."
+        )
+        feather_form.addRow("Range:", range_hint)
 
         mode_combo = QtWidgets.QComboBox(feather_group)
         mode_combo.addItem("Bridge Ease", "bridge")
@@ -425,7 +423,6 @@ class FCurvesToolbarController(QtCore.QObject):
         menu.addAction(widget_action)
         menu.aboutToShow.connect(self._sync_inputs_from_settings)
 
-        self.feather_window_input = window_spin
         self.feather_mode_combo = mode_combo
         self.feather_tangents_check = tangents_check
         self.brush_lock_check = lock_check
@@ -445,14 +442,11 @@ class FCurvesToolbarController(QtCore.QObject):
         return merged
 
     def _sync_inputs_from_settings(self):
-        if not _valid(self.feather_window_input):
+        if not _valid(self.feather_mode_combo):
             return
         values = self._current_settings()
         self._syncing_ui = True
         try:
-            self.feather_window_input.setValue(
-                int(values["feather_window_frames"])
-            )
             mode_index = self.feather_mode_combo.findData(
                 str(values["feather_mode"])
             )
@@ -475,10 +469,9 @@ class FCurvesToolbarController(QtCore.QObject):
             self._syncing_ui = False
 
     def _commit_settings(self, *_args):
-        if self._syncing_ui or not _valid(self.feather_window_input):
+        if self._syncing_ui or not _valid(self.feather_mode_combo):
             return
         payload = {
-            "feather_window_frames": int(self.feather_window_input.value()),
             "feather_mode": str(
                 self.feather_mode_combo.currentData() or "bridge"
             ),
