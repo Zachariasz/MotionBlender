@@ -12,9 +12,9 @@ detailed lifecycle rules and migration contracts, see the
 
 ## Current scope
 
-The catalog currently contains 72 managed features:
+The catalog currently contains 73 managed features:
 
-- 49 use manager-native modules under `mobu_tools_manager`.
+- 50 use manager-native modules under `mobu_tools_manager`.
 - The remaining 23 entries use the compile-once legacy adapter for scripts that
   have not yet been migrated.
 - Features are grouped under Transform, FCurves, Objects/Scene,
@@ -210,6 +210,7 @@ These catalog entries currently point directly at modules in `features/`:
 | `fcurves.sync_loop_tangents` | command | `features/fcurve_sync_loop_tangents.py` |
 | `fcurves.feather_neighbors` | command | `features/fcurve_feather_neighbors.py` |
 | `fcurves.smooth_brush` | tool | `features/fcurve_smooth_brush.py` |
+| `fcurves.flatten_keys` | command (resident hotkey) | `features/fcurve_flatten.py` |
 | `objects.find_in_hierarchy` | command | `features/find_in_hierarchy.py` |
 | `objects.parent_child_constraint` | command | `features/parent_child_constraint.py` |
 | `objects.parent_child_manage` | command | `features/parent_child_manage.py` |
@@ -392,6 +393,20 @@ under the cursor when the menu next opens; the menu remains within the active
 screen. The feature currently defaults to disabled after MotionBuilder 2026
 crash investigation; enable it only after the native-action route is verified
 in an isolated host session.
+
+`Shift+V` starts **Flatten FCurve Keys** (`fcurves.flatten_keys`) exclusively
+while the pointer is over the FCurves editor (leaving `Shift+V` untouched as
+`pose.paste_selected` in the 3D Viewer and other windows, and keeping `Ctrl+V`
+Paste intact everywhere). It immediately enters a live bipolar interactive
+slider starting at `0%` with a Blender Breakdown-style HUD along the bottom of
+the FCurves canvas: moving right (`0%` to `+100%`) flattens selected keys on
+each visible curve toward that curve's last selected key, moving left (`0%` to
+`-100%`) flattens toward its first selected key, and inner cubic tangents
+smoothly flatten to `0°` while preserving outer boundary handles. Returning to
+`0%` or cancelling (`RMB`/`Esc`) losslessly restores original values, tangent
+modes, and selection; `Shift` (after releasing the launch chord) enables `0.1x`
+precision, `Ctrl` snaps in `10%` increments, `Tab` mirrors the active percent,
+and numeric entry accepts exact signed percentages.
 
 ### Timeline navigation bindings
 

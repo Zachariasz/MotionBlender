@@ -15,6 +15,7 @@ CURSOR_STYLE_BY_OPERATION = {
     "move": "move",
     "rotate": "rotate",
     "scale": "scale",
+    "flatten": "slider",
 }
 SCALE_CURSOR_ROTATION_OFFSET = 90.0
 SCALE_CURSOR_SIZE_DIVISOR = 1.5
@@ -69,6 +70,11 @@ def load_move_cursor():
 def load_blank_cursor():
     QtCore, QtGui, _QtWidgets = _qt_modules()
     return QtGui.QCursor(_enum(QtCore.Qt, "CursorShape", "BlankCursor"))
+
+
+def load_slider_cursor():
+    QtCore, QtGui, _QtWidgets = _qt_modules()
+    return QtGui.QCursor(_enum(QtCore.Qt, "CursorShape", "SizeHorCursor"))
 
 
 def _load_icon_pixmap(filename):
@@ -472,6 +478,12 @@ class InteractionOverlay(object):
             )
             painter.restore()
 
+        slider = self.status.get("slider")
+        if isinstance(slider, dict):
+            self._paint_slider(painter, widget, slider)
+            painter.end()
+            return
+
         text = str(self.status.get("text") or "")
         if text:
             font = painter.font()
@@ -497,6 +509,267 @@ class InteractionOverlay(object):
                 text,
             )
         painter.end()
+
+    def _paint_slider(self, painter, widget, slider):
+        """Render a Blender Breakdown-style bipolar slider at the bottom of the surface."""
+        widget_w = max(1, int(widget.width()))
+        widget_h = max(1, int(widget.height()))
+        panel_w = max(240, min(468, widget_w - 24))
+        panel_h = 74
+        panel_x = max(8, int((widget_w - panel_w) * 0.5))
+        panel_y = max(8, int(widget_h - panel_h - 16))
+
+        align_left = _enum(self.QtCore.Qt, "AlignmentFlag", "AlignLeft") | _enum(
+            self.QtCore.Qt, "AlignmentFlag", "AlignVCenter"
+        )
+        align_right = _enum(self.QtCore.Qt, "AlignmentFlag", "AlignRight") | _enum(
+            self.QtCore.Qt, "AlignmentFlag", "AlignVCenter"
+        )
+        align_center = _enum(self.QtCore.Qt, "AlignmentFlag", "AlignCenter")
+
+        # Backdrop capsule
+        backdrop_rect = self.QtCore.QRectF(
+            float(panel_x),
+            float(panel_y),
+            float(panel_w),
+            float(panel_h),
+        )
+        painter.setPen(self.QtGui.QPen(self.QtGui.QColor(88, 88, 88, 225), 1.0))
+        painter.setBrush(self.QtGui.QColor(28, 28, 28, 234))
+        painter.drawRoundedRect(backdrop_rect, 7.0, 7.0)
+
+        pad_x = 14
+        header_y = panel_y + 7
+        header_h = 18
+
+        # Right percentage readout
+        percent_text = str(slider.get("percent_text") or "0%")
+        factor = max(-1.0, min(1.0, float(slider.get("factor") or 0.0)))
+        percent_font = painter.font()
+        percent_font.setPointSize(9)
+        percent_font.setBold(True)
+        painter.setFont(percent_font)
+        percent_metrics = self.QtGui.QFontMetrics(percent_font)
+        percent_w = max(44, percent_metrics.horizontalAdvance(percent_text) + 6)
+        percent_x = panel_x + panel_w - pad_x - percent_w
+        painter.setPen(
+            self.QtGui.QColor(139, 184, 255)
+            if abs(factor) > 0.0001
+            else self.QtGui.QColor(238, 238, 238)
+        )
+        painter.drawText(
+            self.QtCore.QRect(percent_x, header_y, percent_w, header_h),
+            align_right,
+            percent_text,
+        )
+
+        # Optional modifier/numeric badges placed left of percentage readout
+        badges = []
+        if slider.get("numeric_text"):
+            badges.append(
+                (
+                    "INPUT %s" % str(slider.get("numeric_text")),
+                    self.QtGui.QColor(115, 198, 125, 220),
+                )
+            )
+        if slider.get("snap"):
+            badges.append(("SNAP", self.QtGui.QColor(94, 148, 224, 225)))
+        if slider.get("precision"):
+            badges.append(("PRECISION", self.QtGui.QColor(224, 168, 75, 225)))
+
+        badge_font = painter.font()
+        badge_font.setPointSize(7)
+        badge_font.setBold(True)
+        painter.setFont(badge_font)
+        badge_metrics = self.QtGui.QFontMetrics(badge_font)
+        cursor_right = percent_x - 6
+        for badge_text, badge_color in badges:
+            bw = badge_metrics.horizontalAdvance(badge_text) + 10
+            bx = cursor_right - bw
+            if bx < panel_x + pad_x + 110:
+                break
+            brect = self.QtCore.QRectF(
+                float(bx),
+                float(header_y + 2),
+                float(bw),
+                float(header_h - 4),
+            )
+            painter.setPen(self.QtGui.QPen(badge_color, 1.0))
+            painter.setBrush(
+                self.QtGui.QColor(
+                    badge_color.red(),
+                    badge_color.green(),
+                    badge_color.blue(),
+                    38,
+                )
+            )
+            painter.drawRoundedRect(brect, 3.0, 3.0)
+            painter.setPen(badge_color)
+            painter.drawText(
+                self.QtCore.QRect(int(bx), header_y + 1, int(bw), header_h - 2),
+                align_center,
+                badge_text,
+            )
+            cursor_right = bx - 5
+
+        # Left title
+        title = str(slider.get("title") or "Flatten Keys")
+        title_font = painter.font()
+        title_font.setPointSize(9)
+        title_font.setBold(True)
+        painter.setFont(title_font)
+        painter.setPen(self.QtGui.QColor(232, 232, 232))
+        title_w = max(40, cursor_right - (panel_x + pad_x))
+        painter.drawText(
+            self.QtCore.QRect(panel_x + pad_x, header_y, title_w, header_h),
+            align_left,
+            title,
+        )
+
+        # Endpoint labels and track layout
+        compact = panel_w < 360
+        left_label = "-100%" if compact else str(slider.get("left_label") or "-100%")
+        right_label = "+100%" if compact else str(slider.get("right_label") or "+100%")
+        end_font = painter.font()
+        end_font.setPointSize(8)
+        end_font.setBold(False)
+        painter.setFont(end_font)
+        end_metrics = self.QtGui.QFontMetrics(end_font)
+        left_w = end_metrics.horizontalAdvance(left_label) + 4
+        right_w = end_metrics.horizontalAdvance(right_label) + 4
+
+        track_y = panel_y + 34
+        track_h = 10
+        track_x = panel_x + pad_x + left_w + 8
+        track_right = panel_x + panel_w - pad_x - right_w - 8
+        track_w = max(80, track_right - track_x)
+
+        painter.setPen(
+            self.QtGui.QColor(190, 210, 240)
+            if factor < -0.0001
+            else self.QtGui.QColor(156, 156, 156)
+        )
+        painter.drawText(
+            self.QtCore.QRect(
+                panel_x + pad_x,
+                track_y - 3,
+                left_w,
+                track_h + 6,
+            ),
+            align_left,
+            left_label,
+        )
+        painter.setPen(
+            self.QtGui.QColor(190, 210, 240)
+            if factor > 0.0001
+            else self.QtGui.QColor(156, 156, 156)
+        )
+        painter.drawText(
+            self.QtCore.QRect(
+                track_x + track_w + 8,
+                track_y - 3,
+                right_w,
+                track_h + 6,
+            ),
+            align_right,
+            right_label,
+        )
+
+        # Slider track background
+        track_rect = self.QtCore.QRectF(
+            float(track_x),
+            float(track_y),
+            float(track_w),
+            float(track_h),
+        )
+        painter.setPen(self.QtGui.QPen(self.QtGui.QColor(74, 74, 74, 225), 1.0))
+        painter.setBrush(self.QtGui.QColor(18, 18, 18, 242))
+        painter.drawRoundedRect(track_rect, 3.0, 3.0)
+
+        # Blender-style tick marks across -100%..0%..+100% (every 10%)
+        for step in range(-10, 11):
+            frac = float(step + 10) / 20.0
+            tx = float(track_x) + frac * float(track_w)
+            if step == 0:
+                tick_pen = self.QtGui.QPen(
+                    self.QtGui.QColor(196, 196, 196, 235),
+                    1.5,
+                )
+                y0 = float(track_y) - 4.0
+                y1 = float(track_y + track_h) + 4.0
+            elif step in (-10, -5, 5, 10):
+                tick_pen = self.QtGui.QPen(
+                    self.QtGui.QColor(135, 135, 135, 205),
+                    1.0,
+                )
+                y0 = float(track_y) - 2.5
+                y1 = float(track_y + track_h) + 2.5
+            else:
+                tick_pen = self.QtGui.QPen(
+                    self.QtGui.QColor(92, 92, 92, 165),
+                    1.0,
+                )
+                y0 = float(track_y) + 1.0
+                y1 = float(track_y + track_h) - 1.0
+            painter.setPen(tick_pen)
+            painter.drawLine(
+                self.QtCore.QPointF(tx, y0),
+                self.QtCore.QPointF(tx, y1),
+            )
+
+        # Active blue fill radiating from center (0%) to current handle
+        center_x = float(track_x) + (float(track_w) * 0.5)
+        handle_x = float(track_x) + (((factor + 1.0) * 0.5) * float(track_w))
+        fill_span = abs(handle_x - center_x)
+        if fill_span >= 0.75:
+            fill_rect = self.QtCore.QRectF(
+                min(center_x, handle_x),
+                float(track_y) + 1.0,
+                fill_span,
+                float(track_h) - 2.0,
+            )
+            painter.setPen(
+                self.QtGui.QPen(self.QtGui.QColor(102, 152, 224, 240), 1.0)
+            )
+            painter.setBrush(self.QtGui.QColor(71, 114, 179, 235))
+            painter.drawRoundedRect(fill_rect, 2.0, 2.0)
+
+        # Crisp white handle indicator pill
+        handle_rect = self.QtCore.QRectF(
+            handle_x - 3.0,
+            float(track_y) - 3.0,
+            6.0,
+            float(track_h) + 6.0,
+        )
+        painter.setPen(
+            self.QtGui.QPen(self.QtGui.QColor(71, 114, 179, 255), 1.2)
+        )
+        painter.setBrush(self.QtGui.QColor(246, 246, 246, 250))
+        painter.drawRoundedRect(handle_rect, 2.5, 2.5)
+
+        # Bottom subtle hint line
+        hint = str(slider.get("hint") or "")
+        if hint:
+            hint_font = painter.font()
+            hint_font.setPointSize(7)
+            hint_font.setBold(False)
+            painter.setFont(hint_font)
+            painter.setPen(self.QtGui.QColor(148, 148, 148, 220))
+            hint_w = panel_w - (pad_x * 2)
+            try:
+                elide_mode = _enum(self.QtCore.Qt, "TextElideMode", "ElideRight")
+                hint = self.QtGui.QFontMetrics(hint_font).elidedText(
+                    hint,
+                    elide_mode,
+                    hint_w,
+                )
+            except Exception:
+                pass
+            painter.drawText(
+                self.QtCore.QRect(panel_x + pad_x, panel_y + 54, hint_w, 14),
+                align_center,
+                hint,
+            )
 
 
 class SessionPresentation(object):

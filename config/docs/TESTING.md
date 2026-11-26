@@ -74,6 +74,7 @@ MotionBuilder's Python (`mobupy.exe -m unittest discover -s tests`).
 | `test_fcurve_feather.py` | Anchor-locked neighbor feathering (`Bridge Ease` / `Taubin Relax`), multi-island isolation, tangent restore, and `FCurveFeatherStrategy` preview/cancel. |
 | `test_fcurve_brush.py` | FCurve Smooth Brush 2D/1D falloff, `Lock Selected` protection, $\Delta t$ weighting, `MiddleButton` pass-through, and per-stroke undo. |
 | `test_fcurve_toolbar.py` | Manager-owned FCurves `...` toolbar attachment on `FCurvePropertyView`, settings persistence, quick dispatch, and cleanup. |
+| `test_fcurve_flatten.py` | Bipolar `Shift+V` FCurve key flattening (`-100%` First Key to `+100%` Last Key), inner-tangent flattening with outer-handle preservation, lossless `0%`/cancel restore, `InputRouter` context gating, and Blender Breakdown slider overlay rendering. |
 | `test_exact_layer_bake.py` | 4-point cubic Hermite derivative solver, stepped/constant detection, Euler unrolling, multi-layer merge/non-destructive bake, and player-state restoration. |
 | `test_selected_key_tangents_menu.py` | Selected key tangent/handle type menu UI and dispatch (requires PySide / `mobupy.exe`). |
 | `test_reference_mode.py` | Viewer Global/Local action selection, input-router ownership, cache fallback, and cleanup. |

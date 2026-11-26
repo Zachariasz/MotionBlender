@@ -1331,6 +1331,7 @@ class InputRouter(object):
         "G": 0x47,
         "R": 0x52,
         "S": 0x53,
+        "V": 0x56,
         "SHIFT": 0x10,
         "CONTROL": 0x11,
         "LEFT": 0x01,
@@ -1366,6 +1367,7 @@ class InputRouter(object):
         self.parent_child_constraint_launcher = None
         self.parent_child_manage_launcher = None
         self.parent_child_key_offset_launcher = None
+        self.fcurve_flatten_launcher = None
         self.surface = None
         self._queue = []
         self._drain_scheduled = False
@@ -1595,6 +1597,14 @@ class InputRouter(object):
         current = getattr(self, "parent_child_key_offset_launcher", None)
         if callback is None or current is callback:
             self.parent_child_key_offset_launcher = None
+
+    def configure_fcurve_flatten_launcher(self, callback):
+        self.fcurve_flatten_launcher = callback
+
+    def clear_fcurve_flatten_launcher(self, callback=None):
+        current = getattr(self, "fcurve_flatten_launcher", None)
+        if callback is None or current is callback:
+            self.fcurve_flatten_launcher = None
 
     def claim(self, owner, callback, cancel_callback, surface=None):
         if self.owner is not None and self.owner is not owner:
@@ -2168,6 +2178,31 @@ class InputRouter(object):
         if cursor is not None:
             self._last_mouse_cursor = cursor
 
+    def _try_fcurve_flatten_launcher(self, event):
+        callback = getattr(self, "fcurve_flatten_launcher", None)
+        if not callable(callback):
+            return False
+        payload = self._payload("key_press", event)
+        launch_cursor = getattr(self, "_last_mouse_cursor", None)
+        if launch_cursor is not None:
+            payload["cursor"] = launch_cursor
+        if (
+            payload.get("auto_repeat")
+            or not payload.get("shift")
+            or payload.get("control")
+            or payload.get("alt")
+            or payload.get("meta")
+            or payload.get("keypad")
+            or str(payload.get("key") or "").upper() != "V"
+            or self._shortcut_focus_is_blocked()
+        ):
+            return False
+        try:
+            result = callback(payload)
+        except Exception:
+            return False
+        return result is not None and result is not False
+
     def _try_transform_launcher(self, event):
         callback = getattr(self, "transform_launcher", None)
         if not callable(callback):
@@ -2272,6 +2307,11 @@ class InputRouter(object):
             if (
                 event_type == "key_press"
                 and self._try_parent_child_manage_launcher(event)
+            ):
+                return True
+            if (
+                event_type == "key_press"
+                and self._try_fcurve_flatten_launcher(event)
             ):
                 return True
             if (
@@ -2419,6 +2459,7 @@ class InputRouter(object):
         self.parent_child_constraint_launcher = None
         self.parent_child_manage_launcher = None
         self.parent_child_key_offset_launcher = None
+        self.fcurve_flatten_launcher = None
 
 
 class OverlayCoordinator(object):
@@ -2432,6 +2473,7 @@ class OverlayCoordinator(object):
         qt_core=None,
         qt_widgets=None,
         blank_cursor=None,
+        slider_cursor=None,
     ):
         from .interactions.cursor_overlay import (
             InteractionOverlay,
@@ -2459,6 +2501,7 @@ class OverlayCoordinator(object):
             else load_blank_cursor()
         )
         self.cursor_owner = None
+        self._slider_cursor = slider_cursor
         self.cursor_surface = None
         self.surface_previous_cursor = None
         self.surface_had_explicit_cursor = None
@@ -2467,8 +2510,21 @@ class OverlayCoordinator(object):
         self.override_baseline_captured = False
         self.cursor_cleanup_generation = 0
 
+    def _get_slider_cursor(self):
+        if self._slider_cursor is None:
+            from .interactions.cursor_overlay import load_slider_cursor
+
+            try:
+                self._slider_cursor = load_slider_cursor()
+            except Exception:
+                return self.default_cursor
+        return self._slider_cursor
+
     def _cursor_for_style(self, style):
-        if str(style or "").lower() not in ("rotate", "scale", "brush"):
+        normalized = str(style or "").lower()
+        if normalized == "slider":
+            return self._get_slider_cursor()
+        if normalized not in ("rotate", "scale", "brush"):
             return self.default_cursor
         return self._blank_cursor
 
@@ -2544,7 +2600,11 @@ class OverlayCoordinator(object):
     def _is_manager_cursor(self, cursor):
         return any(
             self._cursors_equivalent(cursor, candidate)
-            for candidate in (self.default_cursor, self._blank_cursor)
+            for candidate in (
+                self.default_cursor,
+                self._blank_cursor,
+                self._slider_cursor,
+            )
             if candidate is not None
         )
 
