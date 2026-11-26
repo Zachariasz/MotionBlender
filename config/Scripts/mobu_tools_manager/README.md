@@ -507,6 +507,8 @@ property instances.
 
 The picker toolbar includes a lossless **Walk-In-Place / Root Motion** toggle button located directly after Stance Pose (T-Pose). It compensates horizontal pelvis trajectory (XZ) across the character skeleton and all Control Rig effectors (enumerating every `FBEffectorId` including Toe Base and individual multi-toe effectors `32..43`, default/auxiliary sets, and `FBControlSet` pivots) relative to the take start frame, keeping vertical bounce (Y), rotations, and foot-to-hip treadmill mechanics intact while storing the full-fidelity FCurve translation curves in the take's `MTM Walk In Place State` custom property for lossless restoration. Layer traversal checks `node.KeyCount` before accessing `.FCurve` and ignores static single-key offset layers (`span <= 1e-4`), preventing lazy 0-key `FBFCurve` allocation on Override / Override-Passthrough layers that would otherwise pull unkeyed Hips height toward `(0, 0, 0)`.
 
+The bottom-right corner of the picker canvas renders a minimalist vertical column of global **Effector Influence Preset** dots (3 defaults: **Feet & Hips**, **Full Body IK**, and **All 0% (FK)**), stored across scenes in `<UserConfigPath>/MotionBuilderToolsManager/full_body_picker_influence_presets.json`. Left-clicking a dot applies its `IK Reach Translation`, `IK Reach Rotation`, `IK Pull`, `Pin T`, and `Pin R` values across all default IK effectors inside a single undo transaction and highlights the matching dot with a blue outer ring; right-clicking any dot opens a context menu with **Save to this one**, **Add Preset**, **Rename...**, and **Delete** (guarded so at least one preset remains).
+
 ### Fast Render (video)
 
 **Fast Render** (`animation.render_side_front`, implemented in `features/render_two_cameras.py`)
@@ -589,6 +591,7 @@ The manager stores personal state outside the source package:
 ```text
 <UserConfigPath>/MotionBuilderToolsManager/settings.json
 <UserConfigPath>/MotionBuilderToolsManager/save_options_templates.json
+<UserConfigPath>/MotionBuilderToolsManager/full_body_picker_influence_presets.json
 <UserConfigPath>/MotionBuilderToolsManager/backups/runtime/
 <UserConfigPath>/MotionBuilderToolsManager/backups/native-actions/
 ```

@@ -1,7 +1,8 @@
 """Custom Full Body Bone Picker for Autodesk MotionBuilder.
 
 Provides interactive IK/FK selection, auxiliary effector controls, adaptive
-rig element resolution (including neck, fingers, toe base, and toe tips), and
+rig element resolution (including neck, fingers, toe base, and toe tips),
+global effector influence presets (Reach T/R, Pull, Pin T/R), and
 a lossless Walk-In-Place / Root Motion toggle synchronized between the picker
 toolbar and the native Character Controls window across MotionBuilder 2024-2027.
 """
@@ -11,6 +12,8 @@ from pyfbsdk_additions import *
 import builtins
 import json
 import os
+import shutil
+import tempfile
 import time
 import traceback
 import xml.etree.ElementTree as ET
@@ -71,6 +74,17 @@ TOOLBAR_BUTTON_SPECS = (
     ("walk_in_place", "HIKCharacterToolWalkInPlace.svg", "Toggle Walk In Place / Root Motion (lossless)"),
 )
 CUSTOM_PINNING_PRESET_SUFFIX = ".custom_full_body_picker.json"
+INFLUENCE_PRESETS_FILENAME = "full_body_picker_influence_presets.json"
+INFLUENCE_PRESETS_FALLBACK_FILENAME = "CustomFullBodyBonePickerInfluencePresets.json"
+INFLUENCE_PRESETS_VERSION = 1
+INFLUENCE_PRESET_DOT_RADIUS = 4.5
+INFLUENCE_PRESET_DOT_HIT_RADIUS = 7.5
+INFLUENCE_PRESET_DOT_STEP = 16.0
+INFLUENCE_PRESET_RIGHT_MARGIN = 13.0
+INFLUENCE_PRESET_BOTTOM_MARGIN = 13.0
+INFLUENCE_PRESET_MAX_ROWS = 8
+INFLUENCE_PRESET_MATCH_EPSILON = 0.5
+INFLUENCE_PRESET_FULL_BODY_IDS = (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 13, 14, 15)
 WALK_IN_PLACE_PROPERTY_NAME = "MTM Walk In Place State"
 WALK_IN_PLACE_STATE_VERSION = 1
 CHARACTER_CONTROLS_WIP_CONTAINER_NAME = "mobu_tools_manager_character_controls_wip_container"
@@ -2430,6 +2444,415 @@ def rename_pinning_preset(character, old_name, new_name):
         evaluate_scene()
 
 
+def default_effector_influence_presets():
+    feet_and_hips = {}
+    for effector_id in (0, 1, 2):
+        feet_and_hips[str(effector_id)] = {
+            "reach_t": 100.0,
+            "reach_r": 100.0,
+            "pull": 0.0,
+            "pin_t": False,
+            "pin_r": False,
+        }
+    full_body = {}
+    for effector_id in INFLUENCE_PRESET_FULL_BODY_IDS:
+        full_body[str(effector_id)] = {
+            "reach_t": 100.0,
+            "reach_r": 100.0,
+            "pull": 0.0,
+            "pin_t": False,
+            "pin_r": False,
+        }
+    return [
+        {
+            "id": "preset_1",
+            "name": "Feet & Hips",
+            "effectors": feet_and_hips,
+        },
+        {
+            "id": "preset_2",
+            "name": "Full Body IK",
+            "effectors": full_body,
+        },
+        {
+            "id": "preset_3",
+            "name": "All 0% (FK)",
+            "effectors": {},
+        },
+    ]
+
+
+def normalize_effector_influence_entry(raw_entry):
+    if not isinstance(raw_entry, dict):
+        raw_entry = {}
+
+    def _float_field(name):
+        try:
+            value = float(raw_entry.get(name, 0.0))
+        except Exception:
+            value = 0.0
+        return round(clamp(value, 0.0, 100.0), 1)
+
+    return {
+        "reach_t": _float_field("reach_t"),
+        "reach_r": _float_field("reach_r"),
+        "pull": _float_field("pull"),
+        "pin_t": bool(raw_entry.get("pin_t", False)),
+        "pin_r": bool(raw_entry.get("pin_r", False)),
+    }
+
+
+def is_default_effector_influence_entry(entry):
+    return (
+        entry.get("reach_t", 0.0) <= 0.001
+        and entry.get("reach_r", 0.0) <= 0.001
+        and entry.get("pull", 0.0) <= 0.001
+        and not bool(entry.get("pin_t", False))
+        and not bool(entry.get("pin_r", False))
+    )
+
+
+def normalize_effector_influence_preset(raw_preset, index, seen_ids=None):
+    if seen_ids is None:
+        seen_ids = set()
+    if not isinstance(raw_preset, dict):
+        raw_preset = {}
+
+    preset_id = str(raw_preset.get("id", "")).strip()
+    if not preset_id or preset_id in seen_ids:
+        counter = index + 1
+        while True:
+            candidate = "preset_%d" % counter
+            if candidate not in seen_ids:
+                preset_id = candidate
+                break
+            counter += 1
+    seen_ids.add(preset_id)
+
+    name = str(raw_preset.get("name", "")).strip()
+    if not name:
+        name = "Preset %d" % (index + 1)
+
+    raw_effectors = raw_preset.get("effectors")
+    effectors = {}
+    if isinstance(raw_effectors, dict):
+        for raw_key, raw_entry in raw_effectors.items():
+            try:
+                numeric_id = int(raw_key)
+            except Exception:
+                continue
+            if numeric_id < 0:
+                continue
+            entry = normalize_effector_influence_entry(raw_entry)
+            if not is_default_effector_influence_entry(entry):
+                effectors[str(numeric_id)] = entry
+
+    return {
+        "id": preset_id,
+        "name": name,
+        "effectors": effectors,
+    }
+
+
+def effector_influence_presets_path():
+    try:
+        user_config = str(FBSystem().UserConfigPath or "").strip()
+    except Exception:
+        user_config = ""
+    if user_config:
+        return os.path.join(
+            os.path.abspath(user_config),
+            "MotionBuilderToolsManager",
+            INFLUENCE_PRESETS_FILENAME,
+        )
+    return os.path.join(
+        os.path.dirname(os.path.abspath(__file__)),
+        INFLUENCE_PRESETS_FALLBACK_FILENAME,
+    )
+
+
+def load_effector_influence_presets(path=None):
+    target_path = path or effector_influence_presets_path()
+    if not os.path.isfile(target_path):
+        return default_effector_influence_presets()
+    try:
+        with open(target_path, "r", encoding="utf-8-sig") as stream:
+            payload = json.load(stream)
+        if not isinstance(payload, dict) or not isinstance(payload.get("presets"), list):
+            raise ValueError("Effector influence presets root must contain a presets list.")
+        seen_ids = set()
+        normalized = []
+        for index, raw_preset in enumerate(payload.get("presets", [])):
+            if not isinstance(raw_preset, dict):
+                continue
+            normalized.append(normalize_effector_influence_preset(raw_preset, index, seen_ids))
+        if not normalized:
+            raise ValueError("Effector influence presets list must not be empty.")
+        return normalized
+    except Exception:
+        try:
+            stamp = time.strftime("%Y%m%d-%H%M%S")
+            recovery_path = target_path + ".invalid-" + stamp
+            shutil.copy2(target_path, recovery_path)
+        except Exception:
+            pass
+        return default_effector_influence_presets()
+
+
+def save_effector_influence_presets(presets, path=None):
+    target_path = path or effector_influence_presets_path()
+    seen_ids = set()
+    normalized = []
+    for index, raw_preset in enumerate(presets or []):
+        if not isinstance(raw_preset, dict):
+            continue
+        normalized.append(normalize_effector_influence_preset(raw_preset, index, seen_ids))
+    if not normalized:
+        normalized = default_effector_influence_presets()
+
+    directory = os.path.dirname(os.path.abspath(target_path))
+    os.makedirs(directory, exist_ok=True)
+    payload = {
+        "version": INFLUENCE_PRESETS_VERSION,
+        "presets": normalized,
+    }
+    descriptor, temporary_path = tempfile.mkstemp(
+        prefix="influence-presets-", suffix=".tmp", dir=directory
+    )
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            json.dump(payload, stream, indent=2, sort_keys=True)
+            stream.flush()
+            try:
+                os.fsync(stream.fileno())
+            except Exception:
+                pass
+        os.replace(temporary_path, target_path)
+    finally:
+        if os.path.exists(temporary_path):
+            try:
+                os.unlink(temporary_path)
+            except Exception:
+                pass
+    return normalized
+
+
+def next_influence_preset_id(presets):
+    existing = set(str(preset.get("id", "")) for preset in (presets or []) if isinstance(preset, dict))
+    counter = len(existing) + 1
+    while True:
+        candidate = "preset_%d" % counter
+        if candidate not in existing:
+            return candidate
+        counter += 1
+
+
+def next_influence_preset_name(presets):
+    existing = set(str(preset.get("name", "")).strip().lower() for preset in (presets or []) if isinstance(preset, dict))
+    counter = len(existing) + 1
+    while True:
+        candidate = "Preset %d" % counter
+        if candidate.lower() not in existing:
+            return candidate
+        counter += 1
+
+
+def influence_preset_effector_models(character):
+    if character is None:
+        return []
+    result = []
+    seen_ids = set()
+    seen_models = set()
+    for item in picker_data().get("items", []):
+        if item.get("kind") != "ik":
+            continue
+        try:
+            numeric_id = int(item.get("id"))
+        except Exception:
+            continue
+        if numeric_id < 0 or numeric_id in seen_ids:
+            continue
+        seen_ids.add(numeric_id)
+        effector_id = effector_id_from_int(numeric_id)
+        model = None
+        try:
+            model = character.GetEffectorModel(effector_id, FBEffectorSetID.FBEffectorSetDefault)
+        except Exception:
+            model = None
+        if model is None:
+            try:
+                model = character.GetEffectorModel(effector_id)
+            except Exception:
+                model = None
+        if model is None:
+            continue
+        identity = model_identity(model)
+        if identity in seen_models:
+            continue
+        seen_models.add(identity)
+        result.append((numeric_id, effector_id, model))
+    return result
+
+
+def read_effector_influence_snapshot(character):
+    snapshot = {}
+    for numeric_id, effector_id, model in influence_preset_effector_models(character):
+        reach_t_prop = find_property(model, "IK Reach Translation")
+        reach_r_prop = find_property(model, "IK Reach Rotation")
+        pull_prop = find_property(model, "IK Pull")
+        has_reach_t = is_property_accessible(reach_t_prop)
+        has_reach_r = is_property_accessible(reach_r_prop)
+        has_pull = is_property_accessible(pull_prop)
+        try:
+            pin_t = bool(character.IsTranslationPin(effector_id))
+        except Exception:
+            pin_t = False
+        try:
+            pin_r = bool(character.IsRotationPin(effector_id))
+        except Exception:
+            pin_r = False
+        snapshot[str(numeric_id)] = {
+            "reach_t": round(clamp(property_float(reach_t_prop), 0.0, 100.0), 1) if has_reach_t else 0.0,
+            "reach_r": round(clamp(property_float(reach_r_prop), 0.0, 100.0), 1) if has_reach_r else 0.0,
+            "pull": round(clamp(property_float(pull_prop), 0.0, 100.0), 1) if has_pull else 0.0,
+            "pin_t": pin_t,
+            "pin_r": pin_r,
+            "has_reach_t": has_reach_t,
+            "has_reach_r": has_reach_r,
+            "has_pull": has_pull,
+        }
+    return snapshot
+
+
+def capture_effector_influence_state(character):
+    snapshot = read_effector_influence_snapshot(character)
+    captured = {}
+    for key, live_entry in snapshot.items():
+        entry = normalize_effector_influence_entry(live_entry)
+        if not is_default_effector_influence_entry(entry):
+            captured[key] = entry
+    return captured
+
+
+def apply_effector_influence_preset(character, preset):
+    if character is None or not isinstance(preset, dict):
+        return False
+    targets = influence_preset_effector_models(character)
+    if not targets:
+        return False
+
+    raw_effectors = preset.get("effectors") if isinstance(preset.get("effectors"), dict) else {}
+    scene = None
+    transaction_open = False
+    try:
+        scene = FBSystem().Scene
+    except Exception:
+        scene = None
+    if scene is not None and hasattr(scene, "TransactionBegin") and hasattr(scene, "TransactionEnd"):
+        try:
+            scene.TransactionBegin("Apply Effector Influence Preset")
+            transaction_open = True
+        except Exception:
+            transaction_open = False
+
+    try:
+        for numeric_id, effector_id, model in targets:
+            raw_entry = raw_effectors.get(str(numeric_id))
+            if raw_entry is None:
+                raw_entry = raw_effectors.get(numeric_id)
+            entry = normalize_effector_influence_entry(raw_entry)
+
+            for prop_name, field_name in (
+                ("IK Reach Translation", "reach_t"),
+                ("IK Reach Rotation", "reach_r"),
+                ("IK Pull", "pull"),
+            ):
+                prop = find_property(model, prop_name)
+                if is_property_accessible(prop):
+                    set_property_float(prop, entry[field_name])
+
+            try:
+                character.SetTranslationPin(effector_id, bool(entry["pin_t"]))
+            except Exception:
+                pass
+            try:
+                character.SetRotationPin(effector_id, bool(entry["pin_r"]))
+            except Exception:
+                pass
+        evaluate_scene()
+    finally:
+        if transaction_open:
+            try:
+                scene.TransactionEnd()
+            except Exception:
+                pass
+    return True
+
+
+def effector_influence_snapshot_matches_preset(snapshot, preset, epsilon=INFLUENCE_PRESET_MATCH_EPSILON):
+    if not snapshot or not isinstance(preset, dict):
+        return False
+    raw_effectors = preset.get("effectors") if isinstance(preset.get("effectors"), dict) else {}
+    for key, live_entry in snapshot.items():
+        target = normalize_effector_influence_entry(raw_effectors.get(key))
+        if live_entry.get("has_reach_t", True):
+            if abs(float(live_entry.get("reach_t", 0.0)) - target["reach_t"]) > epsilon:
+                return False
+        if live_entry.get("has_reach_r", True):
+            if abs(float(live_entry.get("reach_r", 0.0)) - target["reach_r"]) > epsilon:
+                return False
+        if live_entry.get("has_pull", True):
+            if abs(float(live_entry.get("pull", 0.0)) - target["pull"]) > epsilon:
+                return False
+        if bool(live_entry.get("pin_t", False)) != bool(target["pin_t"]):
+            return False
+        if bool(live_entry.get("pin_r", False)) != bool(target["pin_r"]):
+            return False
+    return True
+
+
+def match_active_influence_preset_id(character, presets, preferred_id=None):
+    if character is None or not presets:
+        return None
+    snapshot = read_effector_influence_snapshot(character)
+    if not snapshot:
+        return None
+    if preferred_id:
+        for preset in presets:
+            if preset.get("id") == preferred_id and effector_influence_snapshot_matches_preset(snapshot, preset):
+                return preferred_id
+    for preset in presets:
+        if effector_influence_snapshot_matches_preset(snapshot, preset):
+            return preset.get("id")
+    return None
+
+
+def influence_preset_dot_positions(presets, background_left, background_top):
+    positions = []
+    if not presets:
+        return positions
+    max_rows = max(1, int(INFLUENCE_PRESET_MAX_ROWS))
+    total = len(presets)
+    col_index = 0
+    cursor = 0
+    while cursor < total:
+        chunk = presets[cursor:cursor + max_rows]
+        col_count = len(chunk)
+        x = (
+            float(background_left)
+            + float(BACKGROUND_WIDTH)
+            - float(INFLUENCE_PRESET_RIGHT_MARGIN)
+            - float(col_index) * float(INFLUENCE_PRESET_DOT_STEP)
+        )
+        bottom_y = float(background_top) + float(BACKGROUND_HEIGHT) - float(INFLUENCE_PRESET_BOTTOM_MARGIN)
+        for row_index, preset in enumerate(chunk):
+            y = bottom_y - float(col_count - 1 - row_index) * float(INFLUENCE_PRESET_DOT_STEP)
+            positions.append((preset, (x, y)))
+        cursor += col_count
+        col_index += 1
+    return positions
+
+
 def selected_picker_models(character):
     models = []
     for item in picker_items_for_character(character):
@@ -4718,6 +5141,14 @@ class FullBodyPickerWidget(QtWidgets.QWidget):
         self.auxiliary_menu_actions = {}
         self.auxiliary_context_item = None
         self.create_auxiliary_menu()
+        self.influence_presets = load_effector_influence_presets()
+        self.active_influence_preset_id = None
+        self.hover_influence_preset_id = None
+        self.pressed_influence_preset_id = None
+        self.influence_preset_menu = None
+        self.influence_preset_menu_actions = {}
+        self.influence_preset_context_id = None
+        self.create_influence_preset_menu()
         self.refresh_adaptive_picker_items()
         self.refresh_auxiliary_items()
         QtWidgets.QApplication.instance().installEventFilter(self)
@@ -6944,6 +7375,13 @@ class FullBodyPickerWidget(QtWidgets.QWidget):
     def closeEvent(self, event):
         self.restore_pin_bypass()
         self.close_effector_slider_popup()
+        if self.influence_preset_menu is not None:
+            try:
+                self.influence_preset_menu.hide()
+                self.influence_preset_menu.deleteLater()
+            except Exception:
+                pass
+            self.influence_preset_menu = None
         self.slider_evaluation_pending = False
         try:
             self.slider_evaluation_timer.stop()
@@ -6982,11 +7420,15 @@ class FullBodyPickerWidget(QtWidgets.QWidget):
             (item.get("model_name"), is_model_selected(get_model_for_item(character, item)))
             for item in self.auxiliary_items_cache
         )
+        active_preset_id = self.current_active_influence_preset_id(character)
+        preset_ids = tuple(str(preset.get("id", "")) for preset in self.influence_presets)
         return (
             char_key,
             self.adaptive_neck_signature,
             tuple(item_states),
             aux_states,
+            active_preset_id,
+            preset_ids,
         )
 
     def on_refresh_timer(self):
@@ -7220,6 +7662,7 @@ class FullBodyPickerWidget(QtWidgets.QWidget):
         else:
             painter.drawPixmap(target.toRect(), self.background_pixmap)
         self.draw_items(painter)
+        self.draw_influence_presets(painter)
         self.draw_box_selection(painter)
         painter.end()
 
@@ -7519,6 +7962,212 @@ class FullBodyPickerWidget(QtWidgets.QWidget):
                 best_distance = distance
         return best
 
+    def create_influence_preset_menu(self):
+        self.influence_preset_menu = QtWidgets.QMenu(self)
+        self.influence_preset_menu.setObjectName("effector_influence_preset_menu")
+        self.influence_preset_menu.setStyleSheet(self.character_menu_style())
+
+        save_action = QtGui.QAction("Save to this one", self.influence_preset_menu)
+        save_action.setObjectName("influence_preset_save_to_this")
+        save_action.triggered.connect(
+            lambda checked=False: self.save_current_to_influence_preset(self.influence_preset_context_id)
+        )
+        self.influence_preset_menu.addAction(save_action)
+        self.influence_preset_menu_actions["save"] = save_action
+
+        add_action = QtGui.QAction("Add Preset", self.influence_preset_menu)
+        add_action.setObjectName("influence_preset_add")
+        add_action.triggered.connect(lambda checked=False: self.add_influence_preset())
+        self.influence_preset_menu.addAction(add_action)
+        self.influence_preset_menu_actions["add"] = add_action
+
+        rename_action = QtGui.QAction("Rename...", self.influence_preset_menu)
+        rename_action.setObjectName("influence_preset_rename")
+        rename_action.triggered.connect(
+            lambda checked=False: self.rename_influence_preset(self.influence_preset_context_id)
+        )
+        self.influence_preset_menu.addAction(rename_action)
+        self.influence_preset_menu_actions["rename"] = rename_action
+
+        self.influence_preset_menu.addSeparator()
+
+        delete_action = QtGui.QAction("Delete", self.influence_preset_menu)
+        delete_action.setObjectName("influence_preset_delete")
+        delete_action.triggered.connect(
+            lambda checked=False: self.delete_influence_preset(self.influence_preset_context_id)
+        )
+        self.influence_preset_menu.addAction(delete_action)
+        self.influence_preset_menu_actions["delete"] = delete_action
+
+    def find_influence_preset_by_id(self, preset_id):
+        for preset in self.influence_presets:
+            if preset.get("id") == preset_id:
+                return preset
+        return None
+
+    def current_active_influence_preset_id(self, character=None):
+        if character is None:
+            character = get_current_character()
+        return match_active_influence_preset_id(
+            character, self.influence_presets, self.active_influence_preset_id
+        )
+
+    def influence_preset_dot_centers(self):
+        return influence_preset_dot_positions(
+            self.influence_presets,
+            self.logical_background_left(),
+            self.logical_background_top(),
+        )
+
+    def influence_preset_hit_test(self, point):
+        best_preset = None
+        best_distance = 99999.0
+        for preset, (cx, cy) in self.influence_preset_dot_centers():
+            distance = ((point.x() - cx) ** 2 + (point.y() - cy) ** 2) ** 0.5
+            if distance <= INFLUENCE_PRESET_DOT_HIT_RADIUS and distance < best_distance:
+                best_preset = preset
+                best_distance = distance
+        return best_preset
+
+    def show_influence_preset_context_menu(self, preset, global_point):
+        if preset is None or self.influence_preset_menu is None:
+            return
+        self.close_effector_slider_popup()
+        if self.auxiliary_menu is not None and self.auxiliary_menu.isVisible():
+            self.auxiliary_menu.hide()
+        if self.influence_preset_menu.isVisible():
+            self.influence_preset_menu.hide()
+        self.influence_preset_context_id = preset.get("id")
+        has_character = bool(influence_preset_effector_models(get_current_character()))
+        save_action = self.influence_preset_menu_actions.get("save")
+        if save_action is not None:
+            save_action.setEnabled(has_character)
+        delete_action = self.influence_preset_menu_actions.get("delete")
+        if delete_action is not None:
+            delete_action.setEnabled(len(self.influence_presets) > 1)
+        self.influence_preset_menu.popup(global_point)
+
+    def apply_influence_preset_by_id(self, preset_id):
+        preset = self.find_influence_preset_by_id(preset_id)
+        character = get_current_character()
+        if preset is None or character is None:
+            return False
+        try:
+            if self.pin_bypass_active:
+                if same_component(character, self.pin_bypass_character):
+                    self.discard_pin_bypass()
+                else:
+                    self.restore_pin_bypass()
+            applied = apply_effector_influence_preset(character, preset)
+            if applied:
+                self.active_influence_preset_id = preset.get("id")
+        except Exception:
+            FBMessageBox(TOOL_NAME, traceback.format_exc(), "OK")
+            return False
+        self.refresh_toolbar_ui()
+        self.refresh_slider_ui()
+        self.update()
+        return applied
+
+    def save_current_to_influence_preset(self, preset_id):
+        preset = self.find_influence_preset_by_id(preset_id)
+        character = get_current_character()
+        if preset is None or character is None:
+            return False
+        if not influence_preset_effector_models(character):
+            return False
+        try:
+            preset["effectors"] = capture_effector_influence_state(character)
+            self.influence_presets = save_effector_influence_presets(self.influence_presets)
+            self.active_influence_preset_id = preset.get("id")
+        except Exception:
+            FBMessageBox(TOOL_NAME, traceback.format_exc(), "OK")
+            return False
+        self.update()
+        return True
+
+    def add_influence_preset(self):
+        character = get_current_character()
+        effectors = capture_effector_influence_state(character) if character is not None else {}
+        new_preset = {
+            "id": next_influence_preset_id(self.influence_presets),
+            "name": next_influence_preset_name(self.influence_presets),
+            "effectors": effectors,
+        }
+        try:
+            updated = list(self.influence_presets) + [new_preset]
+            self.influence_presets = save_effector_influence_presets(updated)
+            self.active_influence_preset_id = new_preset["id"]
+        except Exception:
+            FBMessageBox(TOOL_NAME, traceback.format_exc(), "OK")
+            return False
+        self.update()
+        return True
+
+    def rename_influence_preset(self, preset_id):
+        preset = self.find_influence_preset_by_id(preset_id)
+        if preset is None:
+            return False
+        current_name = str(preset.get("name", ""))
+        new_name, accepted = QtWidgets.QInputDialog.getText(
+            self, "Rename Influence Preset", "Preset name:", text=current_name
+        )
+        new_name = str(new_name).strip()
+        if not accepted or not new_name or new_name == current_name:
+            return False
+        try:
+            preset["name"] = new_name
+            self.influence_presets = save_effector_influence_presets(self.influence_presets)
+        except Exception:
+            FBMessageBox(TOOL_NAME, traceback.format_exc(), "OK")
+            return False
+        self.update()
+        return True
+
+    def delete_influence_preset(self, preset_id):
+        if len(self.influence_presets) <= 1:
+            return False
+        remaining = [preset for preset in self.influence_presets if preset.get("id") != preset_id]
+        if len(remaining) == len(self.influence_presets) or not remaining:
+            return False
+        try:
+            self.influence_presets = save_effector_influence_presets(remaining)
+            if self.active_influence_preset_id == preset_id:
+                self.active_influence_preset_id = None
+            if self.hover_influence_preset_id == preset_id:
+                self.hover_influence_preset_id = None
+            if self.pressed_influence_preset_id == preset_id:
+                self.pressed_influence_preset_id = None
+        except Exception:
+            FBMessageBox(TOOL_NAME, traceback.format_exc(), "OK")
+            return False
+        self.update()
+        return True
+
+    def draw_influence_presets(self, painter):
+        character = get_current_character()
+        active_id = self.current_active_influence_preset_id(character)
+        radius = INFLUENCE_PRESET_DOT_RADIUS
+        for preset, (cx, cy) in self.influence_preset_dot_centers():
+            preset_id = preset.get("id")
+            is_active = active_id is not None and preset_id == active_id
+            is_hovered = preset_id == self.hover_influence_preset_id
+            center = QtCore.QPointF(cx, cy)
+
+            if is_active:
+                painter.setBrush(QtCore.Qt.NoBrush)
+                painter.setPen(QtGui.QPen(QtGui.QColor(56, 156, 255), 1.8))
+                painter.drawEllipse(center, radius + 2.2, radius + 2.2)
+                painter.setBrush(QtGui.QColor(148, 206, 255) if not is_hovered else QtGui.QColor(180, 224, 255))
+                painter.setPen(QtGui.QPen(QtGui.QColor(18, 42, 68), 0.9))
+            elif is_hovered:
+                painter.setBrush(QtGui.QColor(156, 156, 156))
+                painter.setPen(QtGui.QPen(QtGui.QColor(212, 212, 212), 1.0))
+            else:
+                painter.setBrush(QtGui.QColor(102, 102, 102))
+                painter.setPen(QtGui.QPen(QtGui.QColor(24, 24, 24), 1.0))
+            painter.drawEllipse(center, radius, radius)
+
     def shift_pressed(self, event=None):
         try:
             if event is not None and event.modifiers() & QtCore.Qt.ShiftModifier:
@@ -7549,15 +8198,48 @@ class FullBodyPickerWidget(QtWidgets.QWidget):
                 if (dx * dx + dy * dy) ** 0.5 >= BOX_DRAG_THRESHOLD:
                     self.box_selecting = True
                     self.hover_item = None
+                    self.hover_influence_preset_id = None
                 self.update()
                 return
+        preset = self.influence_preset_hit_test(point) if self.point_in_bone_ui(point) else None
+        if preset is not None:
+            preset_id = preset.get("id")
+            if self.hover_influence_preset_id != preset_id or self.hover_item is not None:
+                self.hover_influence_preset_id = preset_id
+                self.hover_item = None
+                self.update()
+            try:
+                QtWidgets.QToolTip.showText(
+                    self.slider_popup_global_point(event),
+                    str(preset.get("name", "")),
+                    self,
+                )
+            except Exception:
+                pass
+            return
+        changed = False
+        if self.hover_influence_preset_id is not None:
+            self.hover_influence_preset_id = None
+            changed = True
+            try:
+                QtWidgets.QToolTip.hideText()
+            except Exception:
+                pass
         item = self.hit_test(point)
         if item is not self.hover_item:
             self.hover_item = item
+            changed = True
+        if changed:
             self.update()
 
     def leaveEvent(self, event):
         self.hover_item = None
+        if self.hover_influence_preset_id is not None:
+            self.hover_influence_preset_id = None
+            try:
+                QtWidgets.QToolTip.hideText()
+            except Exception:
+                pass
         self.update()
 
     def mousePressEvent(self, event):
@@ -7574,6 +8256,14 @@ class FullBodyPickerWidget(QtWidgets.QWidget):
                 self.auxiliary_menu.hide()
             return
         if event.button() == QtCore.Qt.RightButton:
+            preset = self.influence_preset_hit_test(point) if self.point_in_bone_ui(point) else None
+            if preset is not None:
+                try:
+                    self.show_influence_preset_context_menu(preset, self.slider_popup_global_point(event))
+                    event.accept()
+                except Exception:
+                    FBMessageBox(TOOL_NAME, traceback.format_exc(), "OK")
+                return
             item = self.hit_test(point) if self.point_in_bone_ui(point) else None
             if item is not None and item.get("kind") in ("ik", "aux_effector", "aux_pivot"):
                 try:
@@ -7598,6 +8288,14 @@ class FullBodyPickerWidget(QtWidgets.QWidget):
             return
         if event.button() != QtCore.Qt.LeftButton or not self.point_in_bone_ui(point):
             return
+        preset = self.influence_preset_hit_test(point)
+        if preset is not None:
+            self.close_effector_slider_popup()
+            if self.influence_preset_menu is not None and self.influence_preset_menu.isVisible():
+                self.influence_preset_menu.hide()
+            self.pressed_influence_preset_id = preset.get("id")
+            event.accept()
+            return
         press_item = self.hit_test(point)
         if press_item is None:
             self.close_effector_slider_popup()
@@ -7608,6 +8306,14 @@ class FullBodyPickerWidget(QtWidgets.QWidget):
         self.box_selecting = False
 
     def mouseReleaseEvent(self, event):
+        if event.button() == QtCore.Qt.LeftButton and self.pressed_influence_preset_id is not None:
+            pressed_id = self.pressed_influence_preset_id
+            self.pressed_influence_preset_id = None
+            released_preset = self.influence_preset_hit_test(self.event_point(event))
+            if released_preset is not None and released_preset.get("id") == pressed_id:
+                self.apply_influence_preset_by_id(pressed_id)
+            event.accept()
+            return
         if event.button() != QtCore.Qt.LeftButton or self.drag_start is None:
             return
         point = self.event_point(event)

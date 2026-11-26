@@ -2461,6 +2461,398 @@ class FullBodyPickerTests(unittest.TestCase):
         ):
             self.assertIn(expected_model, discovered)
 
+    def _build_influence_preset_namespace(self, fake_picker_items=None, fake_system=None):
+        import json as _json
+        import shutil as _shutil
+        import tempfile as _tempfile
+        import time as _time
+
+        class _FakeEffectorId(int):
+            pass
+
+        class _FakeEffectorSetID(object):
+            FBEffectorSetDefault = 0
+
+        if fake_picker_items is None:
+            fake_picker_items = [
+                {"kind": "ik", "id": 0, "tooltip": "Hips"},
+                {"kind": "ik", "id": 1, "tooltip": "Left Ankle"},
+                {"kind": "ik", "id": 2, "tooltip": "Right Ankle"},
+                {"kind": "ik", "id": 3, "tooltip": "Left Wrist"},
+                {"kind": "ik", "id": 11, "tooltip": "Left Toe Base"},
+                {"kind": "ik", "id": 33, "tooltip": "Left Toe Tip"},
+                {"kind": "fk", "id": 50, "tooltip": "Spine"},
+            ]
+
+        eval_calls = []
+        ns = {
+            "os": os,
+            "json": _json,
+            "shutil": _shutil,
+            "tempfile": _tempfile,
+            "time": _time,
+            "__file__": PICKER_PATH,
+            "BACKGROUND_WIDTH": 250,
+            "BACKGROUND_HEIGHT": 380,
+            "INFLUENCE_PRESETS_FILENAME": "full_body_picker_influence_presets.json",
+            "INFLUENCE_PRESETS_FALLBACK_FILENAME": "CustomFullBodyBonePickerInfluencePresets.json",
+            "INFLUENCE_PRESETS_VERSION": 1,
+            "INFLUENCE_PRESET_DOT_RADIUS": 4.5,
+            "INFLUENCE_PRESET_DOT_HIT_RADIUS": 7.5,
+            "INFLUENCE_PRESET_DOT_STEP": 16.0,
+            "INFLUENCE_PRESET_RIGHT_MARGIN": 13.0,
+            "INFLUENCE_PRESET_BOTTOM_MARGIN": 13.0,
+            "INFLUENCE_PRESET_MAX_ROWS": 8,
+            "INFLUENCE_PRESET_MATCH_EPSILON": 0.5,
+            "INFLUENCE_PRESET_FULL_BODY_IDS": (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 13, 14, 15),
+            "FBEffectorId": _FakeEffectorId,
+            "FBEffectorSetID": _FakeEffectorSetID,
+            "FBSystem": (lambda: fake_system) if fake_system is not None else (lambda: types.SimpleNamespace(UserConfigPath="", Scene=None)),
+            "picker_data": lambda: {"items": list(fake_picker_items)},
+            "effector_id_from_int": lambda val: _FakeEffectorId(int(val)),
+            "model_identity": lambda model: id(model),
+            "evaluate_scene": lambda: eval_calls.append(True),
+        }
+        _load_functions(
+            PICKER_PATH,
+            (
+                "clamp",
+                "find_property",
+                "is_property_accessible",
+                "property_range",
+                "property_float",
+                "set_property_float",
+                "default_effector_influence_presets",
+                "normalize_effector_influence_entry",
+                "is_default_effector_influence_entry",
+                "normalize_effector_influence_preset",
+                "effector_influence_presets_path",
+                "load_effector_influence_presets",
+                "save_effector_influence_presets",
+                "next_influence_preset_id",
+                "next_influence_preset_name",
+                "influence_preset_effector_models",
+                "read_effector_influence_snapshot",
+                "capture_effector_influence_state",
+                "apply_effector_influence_preset",
+                "effector_influence_snapshot_matches_preset",
+                "match_active_influence_preset_id",
+                "influence_preset_dot_positions",
+            ),
+            ns,
+        )
+        return ns, eval_calls
+
+    def _make_fake_effector_rig(self):
+        class _FakeProp(object):
+            def __init__(self, name, value=0.0, accessible=True):
+                self._name = name
+                self._value = float(value)
+                self._accessible = accessible
+
+            def GetName(self):
+                return self._name
+
+            def GetMin(self):
+                return 0.0
+
+            def GetMax(self):
+                return 100.0
+
+            @property
+            def Data(self):
+                if not self._accessible:
+                    raise RuntimeError("Property inaccessible")
+                return self._value
+
+            @Data.setter
+            def Data(self, value):
+                if not self._accessible:
+                    raise RuntimeError("Property inaccessible")
+                self._value = float(value)
+
+        class _FakePropList(list):
+            def Find(self, name):
+                for prop in self:
+                    if prop.GetName() == name:
+                        return prop
+                return None
+
+        class _FakeEffectorModel(object):
+            def __init__(self, name, reach_t=0.0, reach_r=0.0, pull=0.0, has_pull=True):
+                self.Name = name
+                props = [
+                    _FakeProp("IK Reach Translation", reach_t),
+                    _FakeProp("IK Reach Rotation", reach_r),
+                ]
+                if has_pull:
+                    props.append(_FakeProp("IK Pull", pull))
+                self.PropertyList = _FakePropList(props)
+
+        class _FakeCharacterRig(object):
+            def __init__(self, models_by_id):
+                self.models_by_id = dict(models_by_id)
+                self.pin_t = {}
+                self.pin_r = {}
+
+            def GetEffectorModel(self, effector_id, set_id=0):
+                return self.models_by_id.get(int(effector_id))
+
+            def IsTranslationPin(self, effector_id):
+                return bool(self.pin_t.get(int(effector_id), False))
+
+            def IsRotationPin(self, effector_id):
+                return bool(self.pin_r.get(int(effector_id), False))
+
+            def SetTranslationPin(self, effector_id, value):
+                self.pin_t[int(effector_id)] = bool(value)
+
+            def SetRotationPin(self, effector_id, value):
+                self.pin_r[int(effector_id)] = bool(value)
+
+        hips = _FakeEffectorModel("Hips", has_pull=False)
+        left_ankle = _FakeEffectorModel("LeftAnkle")
+        right_ankle = _FakeEffectorModel("RightAnkle")
+        left_wrist = _FakeEffectorModel("LeftWrist")
+        left_toe_base = _FakeEffectorModel("LeftToeBase")
+        # Intentionally share ToeBase model on ToeTip id 33 to test deduplication safety
+        rig = _FakeCharacterRig({
+            0: hips,
+            1: left_ankle,
+            2: right_ankle,
+            3: left_wrist,
+            11: left_toe_base,
+            33: left_toe_base,
+        })
+        return rig, {
+            0: hips,
+            1: left_ankle,
+            2: right_ankle,
+            3: left_wrist,
+            11: left_toe_base,
+        }
+
+    def test_influence_presets_default_load_save_and_corrupt_recovery(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            fake_system = types.SimpleNamespace(UserConfigPath=temp_dir, Scene=None)
+            ns, _ = self._build_influence_preset_namespace(fake_system=fake_system)
+
+            resolved = ns["effector_influence_presets_path"]()
+            self.assertEqual(
+                resolved,
+                os.path.join(os.path.abspath(temp_dir), "MotionBuilderToolsManager", "full_body_picker_influence_presets.json"),
+            )
+
+            defaults = ns["load_effector_influence_presets"](resolved)
+            self.assertEqual(len(defaults), 3)
+            self.assertEqual(defaults[0]["name"], "Feet & Hips")
+            self.assertEqual(defaults[0]["effectors"]["0"]["reach_t"], 100.0)
+            self.assertEqual(defaults[0]["effectors"]["1"]["reach_r"], 100.0)
+            self.assertEqual(defaults[0]["effectors"]["2"]["reach_t"], 100.0)
+            self.assertEqual(defaults[2]["effectors"], {})
+
+            custom = list(defaults) + [{
+                "id": "preset_4",
+                "name": "Pinned Feet",
+                "effectors": {
+                    "1": {"reach_t": 100.0, "reach_r": 80.0, "pull": 45.5, "pin_t": True, "pin_r": True},
+                    "3": {"reach_t": 0.0, "reach_r": 0.0, "pull": 0.0, "pin_t": False, "pin_r": False},
+                },
+            }]
+            saved = ns["save_effector_influence_presets"](custom, resolved)
+            self.assertEqual(len(saved), 4)
+            # All-zero unpinned entry should be stripped cleanly
+            self.assertNotIn("3", saved[3]["effectors"])
+
+            reloaded = ns["load_effector_influence_presets"](resolved)
+            self.assertEqual(len(reloaded), 4)
+            self.assertEqual(reloaded[3]["effectors"]["1"], {
+                "reach_t": 100.0,
+                "reach_r": 80.0,
+                "pull": 45.5,
+                "pin_t": True,
+                "pin_r": True,
+            })
+
+            # Corrupt JSON should back up and recover to 3 defaults
+            with open(resolved, "w", encoding="utf-8") as stream:
+                stream.write("{broken json")
+            recovered = ns["load_effector_influence_presets"](resolved)
+            self.assertEqual(len(recovered), 3)
+            backup_files = [
+                name for name in os.listdir(os.path.dirname(resolved))
+                if ".invalid-" in name
+            ]
+            self.assertTrue(backup_files)
+
+    def test_influence_preset_capture_and_apply_reach_pull_and_pins(self):
+        tx_events = []
+
+        class _FakeScene(object):
+            def TransactionBegin(self, label):
+                tx_events.append(("begin", label))
+
+            def TransactionEnd(self):
+                tx_events.append(("end",))
+
+        fake_system = types.SimpleNamespace(UserConfigPath="", Scene=_FakeScene())
+        ns, eval_calls = self._build_influence_preset_namespace(fake_system=fake_system)
+        rig, models = self._make_fake_effector_rig()
+
+        # Set custom state including Reach T/R, Pull, Pin T/R and ToeBase
+        models[0].PropertyList.Find("IK Reach Translation").Data = 100.0
+        models[0].PropertyList.Find("IK Reach Rotation").Data = 100.0
+        models[1].PropertyList.Find("IK Reach Translation").Data = 100.0
+        models[1].PropertyList.Find("IK Reach Rotation").Data = 75.0
+        models[1].PropertyList.Find("IK Pull").Data = 60.0
+        rig.SetTranslationPin(1, True)
+        rig.SetRotationPin(1, False)
+        models[11].PropertyList.Find("IK Reach Translation").Data = 90.0
+        rig.SetRotationPin(11, True)
+
+        captured = ns["capture_effector_influence_state"](rig)
+        self.assertEqual(captured["0"], {"reach_t": 100.0, "reach_r": 100.0, "pull": 0.0, "pin_t": False, "pin_r": False})
+        self.assertEqual(captured["1"], {"reach_t": 100.0, "reach_r": 75.0, "pull": 60.0, "pin_t": True, "pin_r": False})
+        self.assertEqual(captured["11"], {"reach_t": 90.0, "reach_r": 0.0, "pull": 0.0, "pin_t": False, "pin_r": True})
+        # Alias ID 33 shares ToeBase model and must be deduplicated
+        self.assertNotIn("33", captured)
+        self.assertNotIn("3", captured)
+
+        # Mutate rig to different values, then apply captured preset
+        models[3].PropertyList.Find("IK Reach Translation").Data = 100.0
+        models[3].PropertyList.Find("IK Pull").Data = 100.0
+        rig.SetTranslationPin(3, True)
+        models[1].PropertyList.Find("IK Pull").Data = 0.0
+        rig.SetTranslationPin(1, False)
+        models[11].PropertyList.Find("IK Reach Translation").Data = 0.0
+
+        preset = {"id": "p1", "name": "Captured", "effectors": captured}
+        applied = ns["apply_effector_influence_preset"](rig, preset)
+        self.assertTrue(applied)
+        self.assertEqual(tx_events, [("begin", "Apply Effector Influence Preset"), ("end",)])
+        self.assertEqual(len(eval_calls), 1)
+
+        # Restored values match captured state and unmentioned wrist is zeroed & unpinned
+        self.assertEqual(models[1].PropertyList.Find("IK Reach Translation").Data, 100.0)
+        self.assertEqual(models[1].PropertyList.Find("IK Reach Rotation").Data, 75.0)
+        self.assertEqual(models[1].PropertyList.Find("IK Pull").Data, 60.0)
+        self.assertTrue(rig.IsTranslationPin(1))
+        self.assertFalse(rig.IsRotationPin(1))
+        self.assertEqual(models[11].PropertyList.Find("IK Reach Translation").Data, 90.0)
+        self.assertTrue(rig.IsRotationPin(11))
+        self.assertEqual(models[3].PropertyList.Find("IK Reach Translation").Data, 0.0)
+        self.assertEqual(models[3].PropertyList.Find("IK Pull").Data, 0.0)
+        self.assertFalse(rig.IsTranslationPin(3))
+
+    def test_influence_preset_active_matching_and_preferred_tiebreaker(self):
+        ns, _ = self._build_influence_preset_namespace()
+        rig, models = self._make_fake_effector_rig()
+        defaults = ns["default_effector_influence_presets"]()
+
+        # Initially all 0% -> matches preset_3
+        self.assertEqual(ns["match_active_influence_preset_id"](rig, defaults), "preset_3")
+
+        # Apply preset_1 (Feet & Hips) -> matches preset_1 even though Hips has no IK Pull property
+        self.assertTrue(ns["apply_effector_influence_preset"](rig, defaults[0]))
+        self.assertEqual(ns["match_active_influence_preset_id"](rig, defaults), "preset_1")
+
+        # Changing Pull breaks match so active blue ring clears
+        models[1].PropertyList.Find("IK Pull").Data = 25.0
+        self.assertIsNone(ns["match_active_influence_preset_id"](rig, defaults))
+
+        # Changing back restores match; toggling Pin T breaks match
+        models[1].PropertyList.Find("IK Pull").Data = 0.0
+        rig.SetTranslationPin(1, True)
+        self.assertIsNone(ns["match_active_influence_preset_id"](rig, defaults))
+        rig.SetTranslationPin(1, False)
+
+        # Duplicate preset prefers last clicked/saved preset ID
+        duplicate = dict(defaults[0], id="preset_dup", name="Copy")
+        presets_with_dup = defaults + [duplicate]
+        self.assertEqual(
+            ns["match_active_influence_preset_id"](rig, presets_with_dup, preferred_id="preset_dup"),
+            "preset_dup",
+        )
+
+    def test_influence_preset_dot_layout_and_hit_test(self):
+        ns, _ = self._build_influence_preset_namespace()
+        defaults = ns["default_effector_influence_presets"]()
+        positions = ns["influence_preset_dot_positions"](defaults, 0.0, 100.0)
+
+        self.assertEqual(len(positions), 3)
+        xs = [pos[0] for _, pos in positions]
+        ys = [pos[1] for _, pos in positions]
+        self.assertEqual(xs, [237.0, 237.0, 237.0])
+        self.assertEqual(ys, [435.0, 451.0, 467.0])
+
+        # More than 8 presets wraps cleanly into a second column to the left
+        ten_presets = [{"id": "p_%d" % i, "name": "P %d" % i, "effectors": {}} for i in range(10)]
+        wrapped = ns["influence_preset_dot_positions"](ten_presets, 0.0, 0.0)
+        self.assertEqual(wrapped[0][1][0], 237.0)
+        self.assertEqual(wrapped[7][1], (237.0, 367.0))
+        self.assertEqual(wrapped[8][1][0], 221.0)
+        self.assertEqual(wrapped[9][1], (221.0, 367.0))
+
+    def test_influence_preset_crud_save_add_delete_guards(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            preset_file = os.path.join(temp_dir, "presets.json")
+            ns, _ = self._build_influence_preset_namespace()
+            rig, models = self._make_fake_effector_rig()
+            models[2].PropertyList.Find("IK Reach Translation").Data = 50.0
+            models[2].PropertyList.Find("IK Pull").Data = 30.0
+            rig.SetRotationPin(2, True)
+
+            class _DummyCanvas(object):
+                def __init__(self):
+                    self.influence_presets = ns["default_effector_influence_presets"]()
+                    self.active_influence_preset_id = None
+                    self.hover_influence_preset_id = None
+                    self.pressed_influence_preset_id = None
+                    self.updates = 0
+
+                def find_influence_preset_by_id(self, preset_id):
+                    for preset in self.influence_presets:
+                        if preset.get("id") == preset_id:
+                            return preset
+                    return None
+
+                def update(self):
+                    self.updates += 1
+
+            method_ns = dict(ns)
+            method_ns["get_current_character"] = lambda: rig
+            method_ns["save_effector_influence_presets"] = lambda presets: ns["save_effector_influence_presets"](presets, preset_file)
+            method_ns["FBMessageBox"] = lambda *args: None
+
+            save_fn = _load_class_method(PICKER_PATH, "FullBodyPickerWidget", "save_current_to_influence_preset", method_ns)
+            add_fn = _load_class_method(PICKER_PATH, "FullBodyPickerWidget", "add_influence_preset", method_ns)
+            del_fn = _load_class_method(PICKER_PATH, "FullBodyPickerWidget", "delete_influence_preset", method_ns)
+
+            canvas = _DummyCanvas()
+            # Save to this one overwrites preset_2 with live rig state
+            self.assertTrue(save_fn(canvas, "preset_2"))
+            self.assertEqual(canvas.active_influence_preset_id, "preset_2")
+            self.assertEqual(canvas.find_influence_preset_by_id("preset_2")["effectors"]["2"]["reach_t"], 50.0)
+            self.assertEqual(canvas.find_influence_preset_by_id("preset_2")["effectors"]["2"]["pull"], 30.0)
+            self.assertTrue(canvas.find_influence_preset_by_id("preset_2")["effectors"]["2"]["pin_r"])
+
+            # Add creates preset_4 and persists globally
+            self.assertTrue(add_fn(canvas))
+            self.assertEqual(len(canvas.influence_presets), 4)
+            self.assertEqual(len(ns["load_effector_influence_presets"](preset_file)), 4)
+
+            # Delete down to 1 works, deleting the last 1 is blocked
+            self.assertTrue(del_fn(canvas, canvas.influence_presets[-1]["id"]))
+            self.assertTrue(del_fn(canvas, "preset_3"))
+            self.assertTrue(del_fn(canvas, "preset_2"))
+            self.assertEqual(len(canvas.influence_presets), 1)
+            self.assertFalse(del_fn(canvas, "preset_1"))
+            self.assertEqual(len(canvas.influence_presets), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
