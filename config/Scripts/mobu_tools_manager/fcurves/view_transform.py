@@ -16,6 +16,24 @@ MARKER_MAX_FIT_COMBINATIONS = 6000
 MARKER_MAX_RESIDUAL = 2.5
 GRID_INCREMENT_RELATIVE_TOLERANCE = 0.08
 
+class _SurfaceProxy(object):
+    """Cached widget metrics captured before grab() can invalidate wrappers."""
+
+    def __init__(self, width, height, font):
+        self._width = float(width)
+        self._height = float(height)
+        self._font = font
+
+    def width(self):
+        return self._width
+
+    def height(self):
+        return self._height
+
+    def font(self):
+        return self._font
+
+
 class FCurveViewTransformCache(object):
     """Runtime-owned visual calibration cache and instrumentation."""
 
@@ -281,6 +299,119 @@ def _row_candidates(snapshot, rows, widget, anchors, cache):
             if score <= OCR_MAX_SCORE:
                 scored.append((score, value, text))
         result.append(sorted(scored)[:24])
+    return result
+
+
+def _zero_axis_row(snapshot):
+    """Detect the blue horizontal 0-axis row if visible inside the plot."""
+    image, raw, bytes_per_line = snapshot
+    width = int(image.width())
+    height = int(image.height())
+    sample_xs = list(range(60, max(61, width - 30), 12))
+    if not sample_xs:
+        return None
+    minimum_score = max(3, int(len(sample_xs) * 0.8))
+    best = None
+    for image_y in range(4, max(5, height - 34)):
+        row_offset = image_y * bytes_per_line
+        score = 0
+        for image_x in sample_xs:
+            offset = row_offset + (image_x * 4)
+            red = raw[offset]
+            green = raw[offset + 1]
+            blue = raw[offset + 2]
+            if blue >= 140 and blue - max(red, green) >= 40:
+                score += 1
+        if score >= minimum_score:
+            if best is None or score > best[0]:
+                best = (score, image_y)
+    return None if best is None else best[1]
+
+
+def _direct_row_candidates(snapshot, rows, font, cache):
+    """Read numeric axis row labels directly by right-to-left glyph matching."""
+    metrics, _glyph_masks = _font_resources(font, cache)
+    result = []
+    for image_y in rows:
+        actual = _axis_row_mask(snapshot, image_y)
+        if not actual:
+            result.append([])
+            continue
+        min_actual_x = min(point[0] for point in actual)
+        beam = [("", 0, 0)]
+        completed = {}
+        for _step in range(9):
+            next_beam = []
+            for suffix, _left_x, _err in beam:
+                if suffix.startswith("-"):
+                    continue
+                for ch in "0123456789.-":
+                    if ch == ".":
+                        if not suffix or not suffix.isdigit():
+                            continue
+                    elif ch == "-":
+                        if not suffix or suffix.startswith("."):
+                            continue
+                    candidate_text = ch + suffix
+                    advance = int(metrics.horizontalAdvance(candidate_text))
+                    left_x = AXIS_LABEL_WIDTH - advance
+                    if left_x < 0 or advance <= 0:
+                        continue
+                    prev_advance = (
+                        int(metrics.horizontalAdvance(suffix))
+                        if suffix
+                        else 0
+                    )
+                    prev_left_x = AXIS_LABEL_WIDTH - prev_advance
+                    if left_x >= prev_left_x:
+                        continue
+                    candidate_mask = _label_mask(
+                        candidate_text,
+                        font,
+                        metrics,
+                        cache,
+                    )
+                    slice_actual = {
+                        point
+                        for point in actual
+                        if left_x <= point[0] < prev_left_x
+                    }
+                    slice_cand = {
+                        point
+                        for point in candidate_mask
+                        if left_x <= point[0] < prev_left_x
+                    }
+                    slice_err = len(slice_actual ^ slice_cand)
+                    total_err = _err + slice_err
+                    if (
+                        candidate_text != "-"
+                        and not candidate_text.startswith(".")
+                        and not candidate_text.startswith("-.")
+                    ):
+                        union = actual | candidate_mask
+                        full_score = float(
+                            len(actual ^ candidate_mask)
+                        ) / max(1.0, float(len(union)))
+                        if full_score <= OCR_MAX_SCORE:
+                            try:
+                                val = float(candidate_text)
+                            except Exception:
+                                val = None
+                            if val is not None and math.isfinite(val):
+                                existing = completed.get(candidate_text)
+                                if existing is None or full_score < existing[0]:
+                                    completed[candidate_text] = (
+                                        full_score,
+                                        val,
+                                        candidate_text,
+                                    )
+                    if left_x > max(0, min_actual_x - 4):
+                        next_beam.append((candidate_text, left_x, total_err))
+            if not next_beam:
+                break
+            next_beam.sort(key=lambda item: (item[2], -len(item[0])))
+            beam = next_beam[:8]
+        result.append(sorted(completed.values())[:24])
     return result
 
 
@@ -665,30 +796,77 @@ def _axis_hypotheses(rows, candidates):
     return hypotheses
 
 
+def _inject_zero_axis_row(snapshot, rows):
+    if len(rows) != 1:
+        return rows, None
+    zero_y = _zero_axis_row(snapshot)
+    if zero_y is None or abs(int(zero_y) - int(rows[0])) < 6:
+        return rows, None
+    return tuple(sorted((int(rows[0]), int(zero_y)))), int(zero_y)
+
+
+def _merge_zero_candidate(effective_rows, candidates, zero_y):
+    if zero_y is None:
+        return candidates
+    merged = list(candidates)
+    for idx, row_y in enumerate(effective_rows):
+        if int(row_y) == int(zero_y):
+            row_list = list(merged[idx])
+            if not any(abs(float(val)) <= 1e-9 for _s, val, _t in row_list):
+                row_list.insert(0, (0.0, 0.0, "0"))
+            merged[idx] = row_list
+    return merged
+
+
 def _axis_scale(snapshot, rows, widget, anchors, cache):
-    if len(rows) < 2:
+    effective_rows, zero_y = _inject_zero_axis_row(snapshot, rows)
+    if len(effective_rows) < 2:
         return None
     horizontal_guides = _selected_horizontal_guides(snapshot, widget)
-    bounded = _multi_key_guide_scale(
-        anchors,
-        horizontal_guides,
-        rows,
-    )
-    if bounded is not None:
-        return bounded
+    if anchors:
+        bounded = _multi_key_guide_scale(
+            anchors,
+            horizontal_guides,
+            effective_rows,
+        )
+        if bounded is not None:
+            return bounded
     guide = _selected_guides(snapshot, widget)
-    guided = _guided_axis_scale(
-        snapshot,
-        rows,
-        widget,
-        anchors,
-        cache,
-        None if guide is None else guide[1],
-    )
-    if guided is not None:
-        return guided
-    candidates = _row_candidates(snapshot, rows, widget, anchors, cache)
-    hypotheses = _axis_hypotheses(rows, candidates)
+    if anchors:
+        guided = _guided_axis_scale(
+            snapshot,
+            effective_rows,
+            widget,
+            anchors,
+            cache,
+            None if guide is None else guide[1],
+        )
+        if guided is not None:
+            return guided
+    hypotheses = ()
+    if anchors:
+        candidates = _row_candidates(
+            snapshot,
+            effective_rows,
+            widget,
+            anchors,
+            cache,
+        )
+        candidates = _merge_zero_candidate(effective_rows, candidates, zero_y)
+        hypotheses = _axis_hypotheses(effective_rows, candidates)
+    if not hypotheses:
+        direct_candidates = _direct_row_candidates(
+            snapshot,
+            effective_rows,
+            widget.font(),
+            cache,
+        )
+        direct_candidates = _merge_zero_candidate(
+            effective_rows,
+            direct_candidates,
+            zero_y,
+        )
+        hypotheses = _axis_hypotheses(effective_rows, direct_candidates)
     if not hypotheses:
         return None
 
@@ -696,7 +874,7 @@ def _axis_scale(snapshot, rows, widget, anchors, cache):
         hypotheses,
         anchors,
         None if guide is None else guide[1],
-        rows,
+        effective_rows,
         horizontal_guides,
     )
     return best[2], best[3]
@@ -912,6 +1090,60 @@ def _dense_markers(snapshot):
     return sorted(markers, key=lambda marker: marker[1])
 
 
+def _x_aligned_marker_fit(snapshot, widget, entries, markers, time_span):
+    span_start, span_stop = sorted(time_span)
+    visible_ticks = float(span_stop - span_start)
+    if visible_ticks <= 0.0 or len(entries) < 3 or len(markers) < 3:
+        return None
+    image = snapshot[0]
+    width = max(1.0, float(widget.width()))
+    image_width = max(1.0, float(image.width()))
+    scale_x = image_width / width
+    plot_left = min(width - 1.0, 50.0)
+    plot_right = max(plot_left + 1.0, width - 20.0)
+    plot_span_px = max(1.0, plot_right - plot_left)
+    tolerance_x = max(4.0, 4.5 * scale_x)
+
+    marker_xs = [float(marker[1]) for marker in markers]
+    marker_ys = [float(marker[2]) for marker in markers]
+    used_markers = set()
+    matched_values = []
+    matched_ys = []
+    for ticks, value in entries:
+        expected_x = (
+            plot_left
+            + (float(ticks - span_start) / visible_ticks) * plot_span_px
+        ) * scale_x
+        best_idx = None
+        best_dist = tolerance_x + 1.0
+        for m_idx, mx in enumerate(marker_xs):
+            if m_idx in used_markers:
+                continue
+            dist = abs(mx - expected_x)
+            if dist <= tolerance_x and dist < best_dist:
+                best_dist = dist
+                best_idx = m_idx
+        if best_idx is not None:
+            used_markers.add(best_idx)
+            matched_values.append(float(value))
+            matched_ys.append(marker_ys[best_idx])
+    if len(matched_values) < 3:
+        return None
+    if max(matched_values) - min(matched_values) <= 1e-6:
+        return None
+    vertical = _linear_fit(matched_values, matched_ys)
+    if vertical is None:
+        return None
+    if vertical[0] >= -0.000001 or vertical[2] > MARKER_MAX_RESIDUAL:
+        return None
+    return (
+        -len(matched_values),
+        vertical[2],
+        vertical[0],
+        vertical[1],
+    )
+
+
 def _marker_value_scale(snapshot, widget, records, time_span):
     markers = _dense_markers(snapshot)
     if len(markers) < 2:
@@ -921,6 +1153,7 @@ def _marker_value_scale(snapshot, widget, records, time_span):
     tested = 0
     for record in records:
         entries = []
+        tick_entries = []
         try:
             keys = tuple(record.curve.Keys)
         except Exception:
@@ -935,9 +1168,20 @@ def _marker_value_scale(snapshot, widget, records, time_span):
                             float(key.Value),
                         )
                     )
+                    tick_entries.append((ticks, float(key.Value)))
             except Exception:
                 pass
         entries.sort()
+        tick_entries.sort()
+        x_fit = _x_aligned_marker_fit(
+            snapshot,
+            widget,
+            tick_entries,
+            markers,
+            time_span,
+        )
+        if x_fit is not None and (best is None or x_fit[:2] < best[:2]):
+            best = x_fit
         maximum = min(len(entries), len(markers))
         minimum = 2 if maximum == 2 else max(3, maximum - 2)
         for size in range(maximum, minimum - 1, -1):
@@ -986,13 +1230,54 @@ def _marker_value_scale(snapshot, widget, records, time_span):
     )
 
 
-def _fallback_value_scale(records, widget):
-    values = []
+def _collect_record_values(records, time_span=None):
+    visible = []
+    all_values = []
+    span_bounds = sorted(time_span) if time_span is not None else None
     for record in records:
         try:
-            values.extend(float(key.Value) for key in record.curve.Keys)
+            keys = tuple(record.curve.Keys)
         except Exception:
-            pass
+            continue
+        for key in keys:
+            try:
+                value = float(key.Value)
+                if not math.isfinite(value):
+                    continue
+                all_values.append(value)
+                if span_bounds is not None:
+                    ticks = int(key.Time.Get())
+                    if span_bounds[0] <= ticks <= span_bounds[1]:
+                        visible.append(value)
+            except Exception:
+                pass
+    return visible, all_values
+
+
+def _sample_anchor_values(values, maximum=12):
+    unique = sorted({round(float(val), 6) for val in values if math.isfinite(val)})
+    if not unique:
+        return [0.0]
+    if len(unique) <= maximum:
+        sampled = list(unique)
+    else:
+        sampled = [
+            unique[
+                min(
+                    len(unique) - 1,
+                    int(round(index * (len(unique) - 1) / float(maximum - 1))),
+                )
+            ]
+            for index in range(maximum)
+        ]
+    if 0.0 not in sampled:
+        sampled.append(0.0)
+    return sampled
+
+
+def _fallback_value_scale(records, widget, time_span=None):
+    visible_values, all_values = _collect_record_values(records, time_span)
+    values = visible_values if visible_values else all_values
     graph_height = max(1.0, float(widget.height()) - 38.0)
     if not values:
         return 2.0 / graph_height
@@ -1108,9 +1393,15 @@ class FCurveViewTransform(object):
             dpr = round(float(widget.devicePixelRatioF()), 4)
         except Exception:
             dpr = 1.0
+        raw_width = max(1.0, float(widget.width()))
+        raw_height = max(1.0, float(widget.height()))
+        try:
+            widget_font = widget.font()
+        except Exception:
+            widget_font = None
         signature = (
-            int(widget.width()),
-            int(widget.height()),
+            int(raw_width),
+            int(raw_height),
             dpr,
             time_span,
             property_signature,
@@ -1122,15 +1413,16 @@ class FCurveViewTransform(object):
         if cached is not None:
             return cached
 
+        surface_proxy = _SurfaceProxy(raw_width, raw_height, widget_font)
         cache.note_expensive_capture()
         snapshot = _snapshot(widget)
         if snapshot is None:
             cache.invalidate_surface(widget)
             raise RuntimeError("could not capture the FCurve graph")
         image = snapshot[0]
-        rows, minor_spacing = _grid_layout(snapshot)
-        width = max(1.0, float(widget.width()))
-        height = max(1.0, float(widget.height()))
+        rows, _minor_spacing = _grid_layout(snapshot)
+        width = raw_width
+        height = raw_height
         plot_left = min(width - 1.0, 50.0)
         plot_right = max(plot_left + 1.0, width - 20.0)
         plot_top = 4.0
@@ -1142,10 +1434,15 @@ class FCurveViewTransform(object):
             snapshot_state.original_value
             for snapshot_state in key_snapshots
         ]
+        visible_values, all_values = _collect_record_values(records, time_span)
+        if not anchors:
+            anchors = _sample_anchor_values(
+                visible_values if visible_values else all_values
+            )
         value_calibration = _axis_scale(
             snapshot,
             rows,
-            widget,
+            surface_proxy,
             anchors,
             cache,
         )
@@ -1153,7 +1450,7 @@ class FCurveViewTransform(object):
             value_calibration = _single_key_axis_scale(
                 snapshot,
                 rows,
-                widget,
+                surface_proxy,
                 key_snapshots,
                 cache,
             )
@@ -1167,7 +1464,7 @@ class FCurveViewTransform(object):
         if value_per_pixel is None:
             value_calibration = _marker_value_scale(
                 snapshot,
-                widget,
+                surface_proxy,
                 records,
                 time_span,
             )
@@ -1176,20 +1473,29 @@ class FCurveViewTransform(object):
             else:
                 value_per_pixel = value_calibration
         if value_per_pixel is None:
-            value_per_pixel = _fallback_value_scale(records, widget)
+            value_per_pixel = _fallback_value_scale(
+                records,
+                surface_proxy,
+                time_span=time_span,
+            )
         if value_at_y_zero is None:
             selected_values = sorted(
                 float(snapshot_state.original_value)
                 for snapshot_state in key_snapshots
             )
-            if selected_values:
-                middle = len(selected_values) // 2
-                if len(selected_values) % 2:
-                    center_value = selected_values[middle]
+            fallback_pool = (
+                selected_values
+                or sorted(visible_values)
+                or sorted(all_values)
+            )
+            if fallback_pool:
+                middle = len(fallback_pool) // 2
+                if len(fallback_pool) % 2:
+                    center_value = fallback_pool[middle]
                 else:
                     center_value = (
-                        selected_values[middle - 1]
-                        + selected_values[middle]
+                        fallback_pool[middle - 1]
+                        + fallback_pool[middle]
                     ) * 0.5
             else:
                 center_value = 0.0

@@ -443,6 +443,9 @@ class FCurvesToolbarTests(unittest.TestCase):
 
             # Updating mode combo & unchecking Lock Selected persists settings immediately
             self.assertFalse(hasattr(controller, "feather_window_input"))
+            controller.feather_mode_combo.setCurrentIndex(2)
+            controller.feather_mode_combo.currentIndexChanged.emit(2)
+            self.assertEqual("match_edge", state["feather_mode"])
             controller.feather_mode_combo.setCurrentIndex(1)
             controller.feather_mode_combo.currentIndexChanged.emit(1)
             controller.brush_lock_check.setChecked(False)

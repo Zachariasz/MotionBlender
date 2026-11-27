@@ -42,6 +42,28 @@ def _cosine_falloff(u):
     return 0.5 * (1.0 - math.cos(math.pi * u))
 
 
+def ticks_per_second_for_context(context):
+    """Return ticks per second for the active MotionBuilder transport FPS."""
+    try:
+        mode = context.player_control.GetTransportFps()
+        from pyfbsdk import FBTime
+
+        ticks = abs(int(FBTime(0, 0, 1, 0, 0, mode).Get()))
+        if ticks > 0:
+            return float(ticks)
+    except Exception:
+        pass
+    try:
+        from pyfbsdk import FBTime
+
+        ticks = abs(int(FBTime(0, 0, 1, 0).Get()))
+        if ticks > 0:
+            return float(ticks)
+    except Exception:
+        pass
+    return 46186158000.0
+
+
 def _hermite_bridge(s, v0, m0, v1, m1):
     s = _clamp(s, 0.0, 1.0)
     s2 = s * s
@@ -117,7 +139,17 @@ class FeatherWing(object):
 class CurveFeatherPlan(object):
     """Captured curve topology and immutable snapshots for neighbor feathering."""
 
-    def __init__(self, record, times, values, selected_flags, wings, neighbor_map):
+    def __init__(
+        self,
+        record,
+        times,
+        values,
+        selected_flags,
+        wings,
+        neighbor_map,
+        islands=(),
+        selection_map=None,
+    ):
         self.record = record
         self.curve = record.curve
         self.property = record.property
@@ -126,6 +158,8 @@ class CurveFeatherPlan(object):
         self.selected_flags = tuple(selected_flags)
         self.wings = tuple(wings)
         self.neighbor_map = dict(neighbor_map)
+        self.islands = tuple(tuple(island) for island in islands)
+        self.selection_map = dict(selection_map or {})
 
 
 def _selected_islands(selected_flags):
@@ -259,7 +293,10 @@ def build_feather_plans(records, max_window_ticks):
                 )
                 neighbor_indices.update(right_candidates)
 
-        if not wings:
+        has_match_island = any(
+            (end_idx - start_idx) >= 2 for start_idx, end_idx in islands
+        )
+        if not wings and not has_match_island:
             continue
 
         neighbor_map = {}
@@ -270,6 +307,17 @@ def build_feather_plans(records, max_window_ticks):
                 times[idx],
                 values[idx],
             )
+        selection_map = {}
+        for start_idx, end_idx in islands:
+            if (end_idx - start_idx) < 2:
+                continue
+            for idx in range(start_idx + 1, end_idx):
+                selection_map[idx] = NeighborKeySnapshot(
+                    record,
+                    idx,
+                    times[idx],
+                    values[idx],
+                )
         plans.append(
             CurveFeatherPlan(
                 record,
@@ -278,6 +326,8 @@ def build_feather_plans(records, max_window_ticks):
                 selected_flags,
                 wings,
                 neighbor_map,
+                islands=islands,
+                selection_map=selection_map,
             )
         )
     return tuple(plans)
@@ -390,14 +440,135 @@ def _compute_relax_wing(plan, wing, active_indices, outer_idx, strength):
     return updates
 
 
+def _hermite_derivative(s, v0, m0, v1, m1):
+    s = _clamp(s, 0.0, 1.0)
+    s2 = s * s
+    dh00 = 6.0 * s2 - 6.0 * s
+    dh10 = 3.0 * s2 - 4.0 * s + 1.0
+    dh01 = -6.0 * s2 + 6.0 * s
+    dh11 = 3.0 * s2 - 2.0 * s
+    return (dh00 * v0) + (dh10 * m0) + (dh01 * v1) + (dh11 * m1)
+
+
+def _clamp_monotone_endpoint_slope(slope_u, chord_u):
+    if abs(chord_u) <= EPSILON:
+        return 0.0
+    if (slope_u * chord_u) <= 0.0:
+        return 0.0
+    limit = 3.0 * abs(chord_u)
+    if abs(slope_u) > limit:
+        return math.copysign(limit, slope_u)
+    return float(slope_u)
+
+
+def _edge_outer_slope_dt(plan, idx, direction_right):
+    if direction_right:
+        if idx < len(plan.times) - 1:
+            dt = float(plan.times[idx + 1] - plan.times[idx])
+            if abs(dt) > EPSILON:
+                return (plan.original_values[idx + 1] - plan.original_values[idx]) / dt
+        return 0.0
+    if idx > 0:
+        dt = float(plan.times[idx] - plan.times[idx - 1])
+        if abs(dt) > EPSILON:
+            return (plan.original_values[idx] - plan.original_values[idx - 1]) / dt
+    return 0.0
+
+
+def _compute_match_edge_island(plan, start_idx, end_idx, signed_strength, tension=0.65):
+    """Adjust interior selected keys toward the left or right boundary of an island.
+
+    When ``signed_strength > 0`` (drag right), ``start_idx`` stays anchored and keys
+    adapt toward ``end_idx``. When ``signed_strength < 0`` (drag left), ``end_idx``
+    stays anchored and keys adapt toward ``start_idx``. Islands with fewer than 3
+    selected keys have no interior keys and remain untouched.
+    """
+    if (end_idx - start_idx) < 2:
+        return {}
+    strength_abs = _clamp(abs(float(signed_strength)), 0.0, 1.0)
+    if strength_abs <= EPSILON:
+        return {}
+
+    tension = _clamp(tension, 0.0, 1.0)
+    moving_right = float(signed_strength) > 0.0
+    if moving_right:
+        anchor_idx = start_idx
+        dest_idx = end_idx
+        d_anchor_dt = _edge_outer_slope_dt(plan, start_idx, direction_right=False)
+        d_dest_dt = _edge_outer_slope_dt(plan, end_idx, direction_right=True)
+    else:
+        anchor_idx = end_idx
+        dest_idx = start_idx
+        d_anchor_dt = _edge_outer_slope_dt(plan, end_idx, direction_right=True)
+        d_dest_dt = _edge_outer_slope_dt(plan, start_idx, direction_right=False)
+
+    t_anchor = float(plan.times[anchor_idx])
+    v_anchor = float(plan.original_values[anchor_idx])
+    t_dest = float(plan.times[dest_idx])
+    v_dest = float(plan.original_values[dest_idx])
+    span = t_dest - t_anchor
+    if abs(span) <= EPSILON:
+        return {}
+
+    chord_u = v_dest - v_anchor
+    m_anchor = _clamp_monotone_endpoint_slope(d_anchor_dt * span, chord_u)
+    m_dest = _clamp_monotone_endpoint_slope(d_dest_dt * span, chord_u)
+
+    updates = {}
+    gamma = 1.4
+    for idx in range(start_idx + 1, end_idx):
+        t = float(plan.times[idx])
+        u = _clamp((t - t_anchor) / span, 0.0, 1.0)
+        v_linear = v_anchor + (chord_u * u)
+        v_hermite = _hermite_bridge(u, v_anchor, m_anchor, v_dest, m_dest)
+        dh_du = _hermite_derivative(u, v_anchor, m_anchor, v_dest, m_dest)
+
+        if tension <= 0.5:
+            blend = tension * 2.0
+            v_target = ((1.0 - blend) * v_linear) + (blend * v_hermite)
+            dv_du = ((1.0 - blend) * chord_u) + (blend * dh_du)
+        else:
+            blend = (tension - 0.5) * 2.0
+            u_soft = _cosine_falloff(u)
+            v_soft = v_anchor + (chord_u * u_soft)
+            dv_soft_du = chord_u * (0.5 * math.pi * math.sin(math.pi * u))
+            v_target = ((1.0 - blend) * v_hermite) + (blend * v_soft)
+            dv_du = ((1.0 - blend) * dh_du) + (blend * dv_soft_du)
+
+        weight = strength_abs ** (1.0 + (gamma * (1.0 - u)))
+        v_orig = float(plan.original_values[idx])
+        new_value = ((1.0 - weight) * v_orig) + (weight * v_target)
+        slope_per_tick = dv_du / span
+        updates[idx] = (new_value, weight, slope_per_tick)
+    return updates
+
+
 class FeatherService(object):
     """Applies, previews, and restores neighbor feathering safely."""
 
-    def __init__(self, plans):
+    def __init__(self, plans, ticks_per_second=None):
         self.plans = tuple(plans)
+        self.ticks_per_second = (
+            float(ticks_per_second)
+            if ticks_per_second is not None and ticks_per_second > 0
+            else 46186158000.0
+        )
 
-    def active_neighbor_snapshots(self, window_ticks):
-        """Return active NeighborKeySnapshots within window_ticks."""
+    def active_neighbor_snapshots(self, window_ticks, mode="bridge"):
+        """Return active NeighborKeySnapshots for the requested mode/window."""
+        mode = str(mode or "bridge").strip().lower()
+        if mode == "match_edge":
+            snapshots = []
+            for plan in self.plans:
+                for start_idx, end_idx in plan.islands:
+                    if (end_idx - start_idx) < 2:
+                        continue
+                    for idx in range(start_idx + 1, end_idx):
+                        snap = plan.selection_map.get(idx)
+                        if snap is not None:
+                            snapshots.append(snap)
+            return tuple(snapshots)
+
         w_ticks = max(1, int(window_ticks))
         snapshots = []
         for plan in self.plans:
@@ -412,8 +583,20 @@ class FeatherService(object):
                         snapshots.append(plan.neighbor_map[idx])
         return tuple(snapshots)
 
-    def preview_zones(self, window_ticks):
-        """Return (t_start, t_end) tick pairs for every active left/right zone."""
+    def preview_zones(self, window_ticks, mode="bridge"):
+        """Return (t_start, t_end) tick pairs for every active zone."""
+        mode = str(mode or "bridge").strip().lower()
+        if mode == "match_edge":
+            zones = []
+            for plan in self.plans:
+                for start_idx, end_idx in plan.islands:
+                    if (end_idx - start_idx) < 2:
+                        continue
+                    t0 = min(plan.times[start_idx], plan.times[end_idx])
+                    t1 = max(plan.times[start_idx], plan.times[end_idx])
+                    zones.append((int(t0), int(t1)))
+            return tuple(zones)
+
         zones = []
         w_ticks = max(1, int(window_ticks))
         for plan in self.plans:
@@ -426,12 +609,42 @@ class FeatherService(object):
                 zones.append((int(t0), int(t1)))
         return tuple(zones)
 
-    def compute_targets(self, strength, window_ticks, mode="bridge"):
-        """Compute {plan: {index: target_value}} for current parameters."""
-        strength = _clamp(strength, 0.0, 1.0)
-        w_ticks = max(1, int(window_ticks))
+    def _compute_targets_with_meta(
+        self,
+        strength,
+        window_ticks,
+        mode="bridge",
+        edge_tension=0.65,
+    ):
         mode = str(mode or "bridge").strip().lower()
         all_targets = {}
+        meta = {}
+        if mode == "match_edge":
+            signed_strength = _clamp(strength, -1.0, 1.0)
+            for plan in self.plans:
+                plan_targets = {}
+                plan_meta = {}
+                for start_idx, end_idx in plan.islands:
+                    updates = _compute_match_edge_island(
+                        plan,
+                        start_idx,
+                        end_idx,
+                        signed_strength,
+                        tension=edge_tension,
+                    )
+                    for idx, (val, weight, slope_tick) in updates.items():
+                        plan_targets[idx] = val
+                        plan_meta[idx] = (weight, slope_tick)
+                for idx, snap in plan.selection_map.items():
+                    if idx not in plan_targets:
+                        plan_targets[idx] = snap.original_value
+                        plan_meta[idx] = (0.0, 0.0)
+                all_targets[plan] = plan_targets
+                meta[plan] = plan_meta
+            return all_targets, meta
+
+        strength = _clamp(strength, 0.0, 1.0)
+        w_ticks = max(1, int(window_ticks))
         for plan in self.plans:
             accum = {}
             counts = {}
@@ -459,12 +672,31 @@ class FeatherService(object):
                     accum[idx] = accum.get(idx, 0.0) + float(val)
                     counts[idx] = counts.get(idx, 0) + 1
             plan_targets = {}
+            plan_meta = {}
             for idx, snap in plan.neighbor_map.items():
                 if idx in accum and counts.get(idx, 0) > 0:
                     plan_targets[idx] = accum[idx] / float(counts[idx])
                 else:
                     plan_targets[idx] = snap.original_value
+                plan_meta[idx] = (1.0, 0.0)
             all_targets[plan] = plan_targets
+            meta[plan] = plan_meta
+        return all_targets, meta
+
+    def compute_targets(
+        self,
+        strength,
+        window_ticks,
+        mode="bridge",
+        edge_tension=0.65,
+    ):
+        """Compute {plan: {index: target_value}} for current parameters."""
+        all_targets, _meta = self._compute_targets_with_meta(
+            strength,
+            window_ticks,
+            mode=mode,
+            edge_tension=edge_tension,
+        )
         return all_targets
 
     @staticmethod
@@ -530,65 +762,207 @@ class FeatherService(object):
         finally:
             snap.tangent_dirty = False
 
-    def apply(self, strength, window_ticks, mode="bridge", auto_tangents=True):
-        """Apply feather values and optional boundary auto-tangents."""
-        all_targets = self.compute_targets(strength, window_ticks, mode=mode)
-        changed_count = 0
-        for plan, targets in all_targets.items():
-            curve = plan.curve
-            dirty_snaps = []
-            for idx, snap in plan.neighbor_map.items():
-                target_val = float(targets[idx])
-                val_changed = abs(target_val - snap.current_value) > EPSILON
-                modified_from_orig = (
-                    abs(target_val - snap.original_value) > EPSILON
-                )
-                want_auto = bool(auto_tangents) and modified_from_orig
-                if val_changed or (want_auto != snap.tangent_dirty):
-                    dirty_snaps.append((snap, target_val, want_auto))
-            if not dirty_snaps:
-                continue
+    @staticmethod
+    def _is_auto_tangent(snap):
+        mode = snap.original_tangent_mode
+        if mode is None:
+            return False
+        if isinstance(mode, str):
+            return mode.strip().lower() == "auto"
+        try:
+            from pyfbsdk import FBTangentMode
 
-            began = False
+            return mode == FBTangentMode.kFBTangentModeAuto
+        except Exception:
+            return "auto" in str(mode).lower()
+
+    def _set_blended_tangent(self, curve, snap, weight, target_slope_per_tick):
+        if weight >= 0.70 or self._is_auto_tangent(snap):
+            self._set_auto_tangent(curve, snap)
+            return
+        if weight <= 0.05:
+            if snap.tangent_dirty:
+                self._restore_tangent(curve, snap)
+            return
+        if (
+            snap.tangent_dirty
+            and snap.original_tangent_mode is not None
+            and hasattr(curve, "KeySetTangentMode")
+        ):
             try:
+                curve.KeySetTangentMode(snap.index, snap.original_tangent_mode)
+                if (
+                    snap.original_tangent_break is not None
+                    and hasattr(curve, "KeySetTangentBreak")
+                ):
+                    curve.KeySetTangentBreak(
+                        snap.index,
+                        bool(snap.original_tangent_break),
+                    )
+            except Exception:
+                pass
+        target_deriv = float(target_slope_per_tick) * self.ticks_per_second
+        updated = False
+        if (
+            snap.original_left_derivative is not None
+            and hasattr(curve, "KeySetLeftDerivative")
+        ):
+            try:
+                orig_l = float(snap.original_left_derivative)
+                new_l = ((1.0 - weight) * orig_l) + (weight * target_deriv)
+                curve.KeySetLeftDerivative(snap.index, new_l)
+                updated = True
+            except Exception:
+                pass
+        if (
+            snap.original_right_derivative is not None
+            and hasattr(curve, "KeySetRightDerivative")
+        ):
+            try:
+                orig_r = float(snap.original_right_derivative)
+                new_r = ((1.0 - weight) * orig_r) + (weight * target_deriv)
+                curve.KeySetRightDerivative(snap.index, new_r)
+                updated = True
+            except Exception:
+                pass
+        if updated:
+            snap.tangent_dirty = True
+
+    def _apply_plan_map(
+        self,
+        curve,
+        snap_map,
+        targets,
+        meta_map,
+        auto_tangents,
+        preserve_partial,
+    ):
+        dirty_snaps = []
+        for idx, snap in snap_map.items():
+            target_val = float(targets.get(idx, snap.original_value))
+            val_changed = abs(target_val - snap.current_value) > EPSILON
+            modified_from_orig = (
+                abs(target_val - snap.original_value) > EPSILON
+            )
+            weight, slope_per_tick = meta_map.get(idx, (1.0, 0.0))
+            want_auto = bool(auto_tangents) and modified_from_orig
+            if val_changed or want_auto or snap.tangent_dirty:
+                dirty_snaps.append(
+                    (snap, target_val, want_auto, weight, slope_per_tick)
+                )
+        if not dirty_snaps:
+            return 0
+
+        changed_count = 0
+        began = False
+        try:
+            try:
+                curve.EditBegin()
+                began = True
+            except Exception:
                 try:
-                    curve.EditBegin()
+                    curve.KeyModifyBegin()
                     began = True
                 except Exception:
-                    try:
-                        curve.KeyModifyBegin()
-                        began = True
-                    except Exception:
-                        pass
-                for snap, target_val, want_auto in dirty_snaps:
+                    pass
+            for snap, target_val, want_auto, weight, slope_per_tick in dirty_snaps:
+                if abs(target_val - snap.current_value) > EPSILON:
                     try:
                         curve.KeySetValue(snap.index, target_val)
                     except Exception:
                         curve.Keys[snap.index].Value = target_val
                     snap.current_value = target_val
-                    if want_auto:
-                        self._set_auto_tangent(curve, snap)
-                    elif snap.tangent_dirty:
-                        self._restore_tangent(curve, snap)
                     changed_count += 1
-            finally:
-                if began:
+                if want_auto:
+                    if preserve_partial:
+                        self._set_blended_tangent(
+                            curve,
+                            snap,
+                            weight,
+                            slope_per_tick,
+                        )
+                    else:
+                        self._set_auto_tangent(curve, snap)
+                elif snap.tangent_dirty:
+                    self._restore_tangent(curve, snap)
+        finally:
+            if began:
+                try:
+                    curve.EditEnd()
+                except Exception:
                     try:
-                        curve.EditEnd()
+                        curve.KeyModifyEnd()
                     except Exception:
-                        try:
-                            curve.KeyModifyEnd()
-                        except Exception:
-                            pass
+                        pass
+        return changed_count
+
+    def apply(
+        self,
+        strength,
+        window_ticks,
+        mode="bridge",
+        auto_tangents=True,
+        edge_tension=0.65,
+    ):
+        """Apply feather values and optional boundary/partial tangents."""
+        mode_norm = str(mode or "bridge").strip().lower()
+        all_targets, all_meta = self._compute_targets_with_meta(
+            strength,
+            window_ticks,
+            mode=mode_norm,
+            edge_tension=edge_tension,
+        )
+        changed_count = 0
+        for plan in self.plans:
+            curve = plan.curve
+            targets = all_targets.get(plan, {})
+            meta_map = all_meta.get(plan, {})
+            if mode_norm == "match_edge":
+                changed_count += self._apply_plan_map(
+                    curve,
+                    plan.neighbor_map,
+                    {},
+                    {},
+                    auto_tangents=False,
+                    preserve_partial=False,
+                )
+                changed_count += self._apply_plan_map(
+                    curve,
+                    plan.selection_map,
+                    targets,
+                    meta_map,
+                    auto_tangents=auto_tangents,
+                    preserve_partial=True,
+                )
+            else:
+                changed_count += self._apply_plan_map(
+                    curve,
+                    plan.selection_map,
+                    {},
+                    {},
+                    auto_tangents=False,
+                    preserve_partial=False,
+                )
+                changed_count += self._apply_plan_map(
+                    curve,
+                    plan.neighbor_map,
+                    targets,
+                    meta_map,
+                    auto_tangents=auto_tangents,
+                    preserve_partial=False,
+                )
         return changed_count
 
     def restore(self):
-        """Restore all neighbor keys and tangents to their original state."""
+        """Restore all neighbor and selected-interior keys and tangents."""
         for plan in self.plans:
             curve = plan.curve
+            combined = list(plan.neighbor_map.values()) + list(
+                plan.selection_map.values()
+            )
             dirty = [
                 snap
-                for snap in plan.neighbor_map.values()
+                for snap in combined
                 if abs(snap.current_value - snap.original_value) > EPSILON
                 or snap.tangent_dirty
             ]

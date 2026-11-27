@@ -1,5 +1,6 @@
 import types
 import unittest
+from unittest import mock
 
 from mobu_tools_manager.fcurves.brush import (
     FCurveSmoothBrushController,
@@ -324,6 +325,157 @@ class SmoothBrushTests(unittest.TestCase):
         self.assertIn("input", releases)
         self.assertIn("overlay", releases)
         self.assertIn("cursor", releases)
+
+    def test_should_pass_through_allows_zoom_controls_and_modifiers(self):
+        states = [KeyState(100, 0.0, False), KeyState(120, 10.0, False)]
+        curve = FakeCurve(states)
+        prop = types.SimpleNamespace(
+            Name="Tx",
+            GetAnimationNode=lambda: types.SimpleNamespace(Nodes=(), FCurve=curve),
+            GetSubMemberCount=lambda: 1,
+        )
+        surface = types.SimpleNamespace(
+            rect=lambda: types.SimpleNamespace(
+                topLeft=lambda: types.SimpleNamespace(x=lambda: 100, y=lambda: 100),
+                width=lambda: 300,
+                height=lambda: 200,
+            ),
+            mapToGlobal=lambda pt: pt,
+            width=lambda: 300,
+            height=lambda: 200,
+        )
+        controller = FCurveSmoothBrushController(
+            types.SimpleNamespace(
+                fcurves_settings={},
+                animation_layer=None,
+                fcurves=types.SimpleNamespace(selected_properties=lambda: (prop,)),
+                evaluation=types.SimpleNamespace(request_fcurve=lambda: None),
+                undo=types.SimpleNamespace(begin=lambda _l: FakeUndoTx([])),
+                overlays=types.SimpleNamespace(
+                    claim=lambda o, r: FakeOverlay(),
+                    release=lambda o: None,
+                    claim_cursor=lambda o, s, st: True,
+                    release_cursor=lambda o: None,
+                ),
+                input=types.SimpleNamespace(
+                    cursor_position=lambda: (150.0, 150.0),
+                    claim=lambda o, c, k, s: None,
+                    release=lambda o: None,
+                    mouse_button_down=lambda _b: False,
+                ),
+                graph_transforms=types.SimpleNamespace(invalidate_surface=lambda _s: None),
+            ),
+            surface,
+        )
+        controller.active = True
+        controller._overlay_rect = (100, 100, 300, 200)
+        controller.transform = types.SimpleNamespace(
+            plot_rect=(50.0, 4.0, 280.0, 166.0)
+        )
+
+        # Ctrl+LMB drag passes through for zoom/box-pan gestures
+        self.assertTrue(
+            controller.should_pass_through(
+                {"type": "mouse_press", "button": "left", "control": True, "cursor": (200.0, 150.0)}
+            )
+        )
+        self.assertTrue(
+            controller.should_pass_through(
+                {"type": "mouse_move", "button": "left", "cursor": (210.0, 160.0)}
+            )
+        )
+        self.assertTrue(
+            controller.should_pass_through(
+                {"type": "mouse_release", "button": "left", "cursor": (210.0, 160.0)}
+            )
+        )
+
+        # Click outside plot_rect (top-right Zoom icon / scrollbars) passes through
+        self.assertTrue(
+            controller.should_pass_through(
+                {"type": "mouse_press", "button": "left", "cursor": (390.0, 120.0)}
+            )
+        )
+        self.assertTrue(
+            controller.should_pass_through(
+                {"type": "mouse_release", "button": "left", "cursor": (390.0, 120.0)}
+            )
+        )
+
+        # Inside plot_rect unmodified LMB stays claimed by Smooth Brush
+        self.assertFalse(
+            controller.should_pass_through(
+                {"type": "mouse_press", "button": "left", "cursor": (220.0, 150.0)}
+            )
+        )
+
+    def test_ensure_transform_reacquires_surface_when_capture_invalidates_widget(self):
+        states = [KeyState(100, 0.0, False), KeyState(120, 10.0, False)]
+        curve = FakeCurve(states)
+        prop = types.SimpleNamespace(
+            Name="Tx",
+            GetAnimationNode=lambda: types.SimpleNamespace(Nodes=(), FCurve=curve),
+            GetSubMemberCount=lambda: 1,
+        )
+
+        def _make_surface():
+            return types.SimpleNamespace(
+                _deleted=False,
+                rect=lambda: types.SimpleNamespace(
+                    topLeft=lambda: types.SimpleNamespace(x=lambda: 10, y=lambda: 20),
+                    width=lambda: 400,
+                    height=lambda: 300,
+                ),
+                mapToGlobal=lambda pt: pt,
+                width=lambda: 400,
+                height=lambda: 300,
+            )
+
+        old_surface = _make_surface()
+        new_surface = _make_surface()
+        stored = {}
+        rebound = []
+        overlay = FakeOverlay()
+        context = types.SimpleNamespace(
+            fcurves_settings={},
+            animation_layer=None,
+            fcurves=types.SimpleNamespace(selected_properties=lambda: (prop,)),
+            evaluation=types.SimpleNamespace(request_fcurve=lambda: None),
+            undo=types.SimpleNamespace(begin=lambda _l: FakeUndoTx([])),
+            overlays=types.SimpleNamespace(),
+            input=types.SimpleNamespace(
+                rebind_surface=lambda owner, surf: rebound.append((owner, surf))
+            ),
+            graph_transforms=types.SimpleNamespace(
+                invalidate_surface=lambda _s: None,
+                put=lambda surf, tx: stored.__setitem__(id(surf), tx),
+            ),
+        )
+        controller = FCurveSmoothBrushController(context, old_surface)
+        controller._overlay = overlay
+        controller.records = ()
+        expected_tx = FakeTransform(x_scale=1.0, y_scale=1.0)
+
+        def fake_capture(_ctx, surf, _recs, _snaps):
+            surf._deleted = True
+            return expected_tx
+
+        with mock.patch(
+            "mobu_tools_manager.fcurves.brush._valid_widget",
+            side_effect=lambda w: w is not None and not getattr(w, "_deleted", False),
+        ), mock.patch(
+            "mobu_tools_manager.fcurves.brush.find_visible_fcurve_surface",
+            return_value=new_surface,
+        ), mock.patch(
+            "mobu_tools_manager.fcurves.brush.FCurveViewTransform.capture",
+            side_effect=fake_capture,
+        ):
+            controller._ensure_transform(force=True)
+
+        self.assertIs(controller.transform, expected_tx)
+        self.assertIs(controller.surface, new_surface)
+        self.assertEqual([(controller, new_surface)], rebound)
+        self.assertIs(stored.get(id(new_surface)), expected_tx)
 
 
 if __name__ == "__main__":

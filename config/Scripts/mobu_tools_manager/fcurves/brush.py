@@ -170,6 +170,8 @@ class FCurveSmoothBrushController(object):
         self._cursor_global = (0.0, 0.0)
         self._shift_down = False
         self._snapshot_cache = {}
+        self._native_drag_active = False
+        self._refresh_timer = None
 
     def _load_settings(self):
         settings = {}
@@ -258,6 +260,8 @@ class FCurveSmoothBrushController(object):
         self.active = False
         self.painting = False
         self.pending_right_exit = False
+        self._native_drag_active = False
+        self._stop_refresh_timer()
         self._end_stroke(commit=True)
         try:
             self.context.input.release(self)
@@ -277,16 +281,87 @@ class FCurveSmoothBrushController(object):
         if _ACTIVE_BRUSH is self:
             _ACTIVE_BRUSH = None
 
+    def _stop_refresh_timer(self):
+        timer = self._refresh_timer
+        self._refresh_timer = None
+        if timer is not None:
+            try:
+                timer.stop()
+                timer.deleteLater()
+            except Exception:
+                pass
+
+    def _schedule_transform_refresh(self):
+        self._transform_dirty = True
+        if not self.active:
+            return
+        try:
+            try:
+                from PySide6 import QtCore
+            except ImportError:
+                from PySide2 import QtCore
+        except Exception:
+            return
+        if self._refresh_timer is None:
+            timer = QtCore.QTimer()
+            timer.setSingleShot(True)
+            timer.timeout.connect(self._on_delayed_refresh)
+            self._refresh_timer = timer
+        try:
+            self._refresh_timer.start(30)
+        except Exception:
+            pass
+
+    def _on_delayed_refresh(self):
+        if not self.active:
+            return
+        self._transform_dirty = True
+        self._ensure_transform(force=True)
+        self._refresh_curve_cache()
+        self._update_overlay()
+
+    def _cursor_outside_plot(self, payload):
+        cursor = payload.get("cursor") or self._cursor_global
+        if self._overlay_rect is None or self.transform is None or cursor is None:
+            return False
+        local_x, local_y = _local_cursor_in_rect(cursor, self._overlay_rect)
+        plot_left, plot_top, plot_right, plot_bottom = self.transform.plot_rect
+        return (
+            local_x < float(plot_left)
+            or local_x > float(plot_right)
+            or local_y < float(plot_top)
+            or local_y > float(plot_bottom)
+        )
+
     def should_pass_through(self, payload):
         event_type = payload.get("type")
         button = payload.get("button")
         if event_type in ("mouse_press", "mouse_move", "mouse_release"):
             if button == "middle" or self.context.input.mouse_button_down("middle"):
-                self._transform_dirty = True
+                self._schedule_transform_refresh()
+                return True
+            if not self.painting and (
+                payload.get("control") or payload.get("alt")
+            ):
+                if event_type == "mouse_press":
+                    self._native_drag_active = True
+                elif event_type == "mouse_release":
+                    self._native_drag_active = False
+                self._schedule_transform_refresh()
+                return True
+            if not self.painting and event_type == "mouse_press" and button == "left":
+                if self._cursor_outside_plot(payload):
+                    self._native_drag_active = True
+                    self._schedule_transform_refresh()
+                    return True
+            if self._native_drag_active:
+                if event_type == "mouse_release":
+                    self._native_drag_active = False
+                self._schedule_transform_refresh()
                 return True
         if event_type == "wheel":
             if not payload.get("shift"):
-                self._transform_dirty = True
+                self._schedule_transform_refresh()
                 return True
         return False
 
@@ -309,15 +384,33 @@ class FCurveSmoothBrushController(object):
                     self._overlay.set_rect(self._overlay_rect)
             except Exception:
                 pass
+            surface_before = self.surface
             try:
                 self.transform = FCurveViewTransform.capture(
                     self.context,
-                    self.surface,
+                    surface_before,
                     self.records,
                     (),
                 )
             except Exception:
                 self.transform = None
+            if not _valid_widget(surface_before):
+                reacquired = self._ensure_surface()
+                if reacquired is not None:
+                    if self.transform is not None:
+                        try:
+                            self.context.graph_transforms.put(
+                                reacquired,
+                                self.transform,
+                            )
+                        except Exception:
+                            pass
+                    try:
+                        self._overlay_rect = _widget_global_rect(reacquired)
+                        if self._overlay is not None:
+                            self._overlay.set_rect(self._overlay_rect)
+                    except Exception:
+                        pass
 
     def _refresh_curve_cache(self):
         self.records = displayed_curve_records(self.context)

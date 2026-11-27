@@ -116,9 +116,9 @@ Displayed-curve and selected-key operations:
 - displayed property/curve discovery;
 - immutable key/tangent snapshots;
 - collision-aware mutation;
-- cached screen/time/value transforms (including inverse local-to-time/value mapping);
+- cached screen/time/value transforms (including inverse local-to-time/value mapping, pre-grab wrapper safety, and direct axis-label OCR fallback in `view_transform.py`);
 - Move, Scale, tangent Rotate, and tangent handling;
-- neighbor feathering with dynamic Mouse Wheel range (`feather.py`, `feather_interaction.py`), interactive Smooth Brush (`brush.py`), bipolar key flattening (`flatten.py`), interactive contact/foot-lock stabilization (`contact_lock.py`, `contact_lock_interaction.py`), and manager-owned FCurves `...` settings toolbar (`settings.py`, `toolbar.py`).
+- neighbor feathering with dynamic Mouse Wheel range (`Bridge Ease` / `Taubin Relax`) and bidirectional `Match Edge (L/R)` tension (`feather.py`, `feather_interaction.py`), interactive Smooth Brush (`brush.py`), bipolar key flattening (`flatten.py`), interactive contact/foot-lock stabilization (`contact_lock.py`, `contact_lock_interaction.py`), and manager-owned FCurves `...` settings toolbar (`settings.py`, `toolbar.py`).
 
 ### `story/`
 
