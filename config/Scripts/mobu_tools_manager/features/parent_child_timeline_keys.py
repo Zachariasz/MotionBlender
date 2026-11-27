@@ -1191,7 +1191,8 @@ class ParentChildTimelineKeysService(object):
             return self._handle_key_event(event, is_shortcut_override=False)
 
         if event_type == self._key_release_event:
-            self._schedule(delay_ms=EDIT_SETTLE_MS)
+            if not self._shortcut_focus_blocked():
+                self._schedule(delay_ms=EDIT_SETTLE_MS)
             return False
 
         if event_type == self._hide_event:
@@ -1219,6 +1220,9 @@ class ParentChildTimelineKeysService(object):
         if not self.running or self._interaction_active():
             return
         if self._drag_state is not None or self._marquee_state is not None:
+            return
+        active_modal = _safe(self.QtWidgets.QApplication.activeModalWidget, None)
+        if active_modal is not None:
             return
         if not self._sync_geometry() or self.overlay is None:
             return

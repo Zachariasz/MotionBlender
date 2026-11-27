@@ -54,22 +54,57 @@ class SceneIndex(object):
         self._by_name = {}
         self._dirty = True
 
+    @staticmethod
+    def _is_alive(component):
+        if component is None:
+            return False
+        is_valid = getattr(component, "IsValid", None)
+        if callable(is_valid):
+            try:
+                return bool(is_valid())
+            except Exception:
+                return False
+        try:
+            _ = getattr(component, "Name")
+            return True
+        except Exception:
+            return False
+
+    @classmethod
+    def _same_component(cls, left, right):
+        if left is right:
+            return True
+        if left is None or right is None:
+            return False
+        try:
+            return bool(left == right)
+        except Exception:
+            return False
+
     def invalidate(self):
         self.generation += 1
         self._dirty = True
+        self._components = ()
+        self._by_name = {}
 
     def reset(self, scene):
         self.scene = scene
-        self._components = ()
-        self._by_name = {}
         self.invalidate()
 
     def add(self, component):
         self.generation += 1
-        if self._dirty or component is None:
+        if self._dirty or not self._is_alive(component):
             return
-        if component not in self._components:
-            self._components = self._components + (component,)
+        retained = []
+        already_present = False
+        for existing in self._components:
+            if not self._is_alive(existing):
+                continue
+            retained.append(existing)
+            if not already_present and self._same_component(existing, component):
+                already_present = True
+        if not already_present:
+            retained.append(component)
             for attribute in ("LongName", "Name"):
                 try:
                     name = getattr(component, attribute)
@@ -77,23 +112,38 @@ class SceneIndex(object):
                     continue
                 if name:
                     bucket = self._by_name.setdefault(str(name), [])
-                    if all(existing is not component for existing in bucket):
+                    if not any(
+                        self._same_component(existing, component)
+                        for existing in bucket
+                    ):
                         bucket.append(component)
+        self._components = tuple(retained)
 
     def remove(self, component):
         self.generation += 1
         if self._dirty or component is None:
+            self._components = ()
+            self._by_name = {}
             return
-        self._components = tuple(
-            candidate
-            for candidate in self._components
-            if candidate is not component
-        )
+        removed = False
+        retained_components = []
+        for candidate in self._components:
+            if not self._is_alive(candidate) or self._same_component(
+                candidate, component
+            ):
+                removed = True
+                continue
+            retained_components.append(candidate)
+        if not removed:
+            self.invalidate()
+            return
+        self._components = tuple(retained_components)
         for name, candidates in list(self._by_name.items()):
             retained = [
                 candidate
                 for candidate in candidates
-                if candidate is not component
+                if self._is_alive(candidate)
+                and not self._same_component(candidate, component)
             ]
             if retained:
                 self._by_name[name] = retained
@@ -723,6 +773,9 @@ class UIContextService(object):
                 event_value("ThreadChange"),
                 event_value("PolishRequest"),
                 event_value("ChildPolished"),
+                event_value("ChildAdded"),
+                event_value("ChildRemoved"),
+                event_value("Create"),
                 event_value("HoverMove"),
             )
             if value is not None
@@ -850,10 +903,38 @@ class UIContextService(object):
             ):
                 self.surface_enter_callback(self.hovered_surface)
 
+        if event_type == destroy_type:
+            # Never call Qt hierarchy/RTTI methods (classify, parentWidget,
+            # findChildren) during QEvent::Destroy: ancestor QWidgets may
+            # already be inside ~QWidget(), where PySide6 getTypeForQObject()
+            # triggers std::bad_typeid -> abort() (0xc0000409).
+            if watched is self.active_widget or watched is self.active_surface:
+                self.active_widget = None
+                self.active_surface = None
+            if watched is self.hovered_widget or watched is self.hovered_surface:
+                self.hovered_widget = None
+                self.hovered_surface = None
+            self._bump_surface_generation(watched)
+            if callable(self.invalidation_callback):
+                try:
+                    self.invalidation_callback(watched)
+                except Exception:
+                    pass
+            self._surface_cache = dict(
+                (key, value)
+                for key, value in self._surface_cache.items()
+                if value is not watched
+            )
+            self._mouse_tracking = dict(
+                (key, value)
+                for key, value in self._mouse_tracking.items()
+                if value[0] is not watched
+            )
+            return False
+
         needs_surface = (
             event_type in generation_types
             or event_type == mouse_move
-            or event_type == destroy_type
         )
         surface = None
         if needs_surface:
@@ -872,26 +953,6 @@ class UIContextService(object):
                     self._bump_surface_generation(surface)
             except Exception:
                 pass
-        if event_type == destroy_type:
-            if watched is self.active_widget:
-                self.active_widget = None
-                self.active_surface = None
-            if watched is self.hovered_widget:
-                self.hovered_widget = None
-                self.hovered_surface = None
-            self._bump_surface_generation(surface)
-            if callable(self.invalidation_callback):
-                self.invalidation_callback(surface or watched)
-            self._surface_cache = dict(
-                (key, value)
-                for key, value in self._surface_cache.items()
-                if value is not watched and value is not surface
-            )
-            self._mouse_tracking = dict(
-                (key, value)
-                for key, value in self._mouse_tracking.items()
-                if value[0] is not watched and value[0] is not surface
-            )
         consumed = False
         for observer in tuple(self._event_observers):
             try:
@@ -3542,25 +3603,26 @@ class RuntimeServices(object):
         name = self._change_name(event).lower()
         if any(token in name for token in ("destroy", "removechild", "detach")):
             self.interactions.cancel_active()
-        if "select" in name:
             self.selection.invalidate()
-        component = None
-        for attribute in ("ChildComponent", "Component"):
-            try:
-                component = getattr(event, attribute)
-            except Exception:
-                component = None
-            if component is not None:
-                break
-        if any(token in name for token in ("addchild", "attach")):
-            self.scene_index.add(component)
-            self.fcurves.invalidate()
-            self.hik.invalidate()
-        elif any(token in name for token in ("destroy", "removechild", "detach")):
-            self.scene_index.remove(component)
+            self.scene_index.invalidate()
             self.fcurves.invalidate()
             self.hik.invalidate()
             self.graph_transforms.clear()
+            return
+        if "select" in name:
+            self.selection.invalidate()
+        if any(token in name for token in ("addchild", "attach")):
+            component = None
+            for attribute in ("ChildComponent", "Component"):
+                try:
+                    component = getattr(event, attribute)
+                except Exception:
+                    component = None
+                if component is not None:
+                    break
+            self.scene_index.add(component)
+            self.fcurves.invalidate()
+            self.hik.invalidate()
         elif any(token in name for token in ("rename", "changedname", "changename")):
             self.scene_index.invalidate()
             self.fcurves.invalidate()

@@ -135,6 +135,17 @@ def resolve_reference_groups(constraint):
     return constrained_index, source_index
 
 
+def _same_component(left, right):
+    if left is right:
+        return True
+    if left is None or right is None:
+        return False
+    try:
+        return bool(left == right)
+    except Exception:
+        return False
+
+
 def is_parent_child_constraint(constraint):
     if not is_valid_component(constraint):
         return False
@@ -160,10 +171,13 @@ def is_parent_child_constraint(constraint):
             return True
     desc = str(getattr(constraint, "Description", "") or "").casefold()
     name = str(getattr(constraint, "Name", "") or "").casefold()
+    has_parent_child_groups = any("parent" in n for n in names) and any(
+        "child" in n for n in names
+    )
     return (
         ("parent" in desc and "child" in desc)
         or ("parent" in name and "child" in name)
-        or (has_child and has_parent)
+        or has_parent_child_groups
     )
 
 
@@ -197,7 +211,7 @@ def constraints_for_child(scene, child_model):
             continue
         constrained_idx, _source_idx = resolve_reference_groups(constraint)
         children = _group_models(constraint, constrained_idx)
-        if any(candidate is child_model for candidate in children):
+        if any(_same_component(candidate, child_model) for candidate in children):
             matches.append(constraint)
     return tuple(matches)
 
@@ -212,7 +226,7 @@ def constraint_parents(constraint):
 def find_constraint_pair(scene, parent_model, child_model):
     for constraint in constraints_for_child(scene, child_model):
         parents = constraint_parents(constraint)
-        if any(candidate is parent_model for candidate in parents):
+        if any(_same_component(candidate, parent_model) for candidate in parents):
             return constraint
     return None
 

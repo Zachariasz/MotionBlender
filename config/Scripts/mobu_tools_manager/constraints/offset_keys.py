@@ -112,17 +112,33 @@ def _current_layer_index(take):
     return None
 
 
-def _curve_for_node(node, layer_index):
+def _is_override_layer(take, layer_index):
+    if take is None or layer_index is None or int(layer_index) <= 0:
+        return False
+    layer = _safe(lambda: take.GetLayer(int(layer_index)), None)
+    if layer is None:
+        return False
+    mode = _safe(lambda: getattr(layer, "LayerMode", None), None)
+    if mode is None:
+        return False
+    return "override" in str(mode).casefold()
+
+
+def _curve_for_node(node, layer_index, avoid_lazy_override=False):
     if node is None:
         return None
     if layer_index is not None:
         get_fcurve = getattr(node, "GetFCurve", None)
         if callable(get_fcurve):
             return _safe(lambda: get_fcurve(int(layer_index)), None)
+    if avoid_lazy_override:
+        # Never touch .FCurve directly on an unverified Override layer; reading
+        # it lazily allocates a (0, 0, 0) override curve blocking BaseAnimation.
+        return None
     return getattr(node, "FCurve", None)
 
 
-def _curves_for_property(prop, layer_index):
+def _curves_for_property(prop, layer_index, take=None):
     """Return FCurves for an already-animated property without mutating unkeyed nodes."""
     if prop is None:
         return ()
@@ -135,12 +151,15 @@ def _curves_for_property(prop, layer_index):
     root = _safe(get_node, None)
     if root is None:
         return ()
+    avoid_lazy_override = _is_override_layer(take, layer_index)
     sub_nodes = tuple(_safe(lambda: getattr(root, "Nodes", ()), ()) or ())
     nodes = sub_nodes if sub_nodes else (root,)
     curves = []
     seen = set()
     for node in nodes:
-        curve = _curve_for_node(node, layer_index)
+        curve = _curve_for_node(
+            node, layer_index, avoid_lazy_override=avoid_lazy_override
+        )
         if curve is not None and id(curve) not in seen:
             seen.add(id(curve))
             curves.append(curve)
@@ -263,7 +282,7 @@ def collect_offset_key_snapshot(context, sdk=None, models=None):
 
     offset_by_frame = {}
     for cname, axis_kind, prop in offset_entries:
-        for curve in _curves_for_property(prop, layer_index):
+        for curve in _curves_for_property(prop, layer_index, take=take):
             for key in _safe(lambda curve=curve: tuple(getattr(curve, "Keys", ()) or ()), ()):
                 key_time = getattr(key, "Time", None)
                 ticks = _time_ticks(key_time)
@@ -287,7 +306,7 @@ def collect_offset_key_snapshot(context, sdk=None, models=None):
 
     weight_by_frame = {}
     for cname, prop in weight_entries:
-        for curve in _curves_for_property(prop, layer_index):
+        for curve in _curves_for_property(prop, layer_index, take=take):
             for key in _safe(lambda curve=curve: tuple(getattr(curve, "Keys", ()) or ()), ()):
                 key_time = getattr(key, "Time", None)
                 ticks = _time_ticks(key_time)

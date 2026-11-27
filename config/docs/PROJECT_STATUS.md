@@ -1,6 +1,6 @@
 # Project Status
 
-Snapshot date: **2026-11-26**
+Snapshot date: **2026-11-27**
 
 This file is a dated orientation aid. Code, the live catalog, and tests remain
 the source of truth.
@@ -206,6 +206,25 @@ These areas require live checks and should receive focused tests when modified.
   in `read_keying_mode_from_ui()`, gated `FullBodyPickerWidget.on_refresh_timer()`
   on visibility and visual signatures, and added offline regression coverage in
   `tests/test_full_body_picker.py` (28 tests passing).
+- Constraint creation (`Shift+A`) & Qt teardown crash fix pass (2026-11-27):
+  blocked widget-tree traversal (`classify`/`parentWidget`/`findChildren`) and
+  observer forwarding during `QEvent::Destroy`, `ChildRemoved`, `ChildAdded`,
+  and `Create` in `runtime.py` (`UIContextService`) and removed
+  `ChildAdded`/`ChildRemoved` from `CharacterControlsWalkInPlaceController` in
+  `CustomFullBodyBonePicker.py` to prevent PySide6 `std::bad_typeid` (`0xc0000409`)
+  crashes during panel/dialog teardown; hardened `SceneIndex` against retaining
+  or comparing unbound `pyfbsdk` wrappers; hardened `custom/AddAssetDropdown.py`
+  (`Shift+A`) to clear selection only on models/constraints (preserving
+  `FBAnimationLayer` and internal components), preserve native deduplicated
+  constraint names, wrap creation in an Undo transaction, validate Qt pointers
+  via Shiboken, close submenus before deferred creation, and use the shared UI
+  observer; tightened `is_parent_child_constraint()` in
+  `constraints/parent_child_ops.py`, guarded Override-layer `.FCurve` reads in
+  `constraints/offset_keys.py`, and paused timeline-key overlay refreshes during
+  text-input/modal dialogs in `features/parent_child_timeline_keys.py`. Verified
+  with 496/496 `py` tests, 67/67 `mobupy.exe` PySide6 tests (including new
+  regressions in `tests/test_runtime_services.py`), and live MotionBuilder 2026
+  `Shift+A` + rename + plot + undo + `FileNew` verification.
 - Local documentation links must be verified after all edits.
 
 Do not infer that code tests passed from this documentation pass.

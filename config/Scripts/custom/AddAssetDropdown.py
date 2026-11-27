@@ -12,14 +12,18 @@ from pyfbsdk import (
     FBCharacterFace,
     FBConstraintManager,
     FBCreateObject,
+    FBGetSelectedModels,
     FBMessageBox,
+    FBModel,
     FBModelCube,
+    FBModelList,
     FBModelMarker,
     FBModelNull,
     FBModelPlane,
     FBModelRoot,
     FBModelSkeleton,
     FBSystem,
+    FBUndoManager,
 )
 
 try:
@@ -189,12 +193,64 @@ def _norm(text):
     return "".join(ch.lower() for ch in str(text) if ch.isalnum())
 
 
-def _clear_selection():
-    for component in FBSystem().Scene.Components:
+def _is_valid_qobject(value):
+    if value is None:
+        return False
+    try:
         try:
-            component.Selected = False
+            import shiboken6 as shiboken
+        except ImportError:
+            import shiboken2 as shiboken
+        return bool(shiboken.isValid(value))
+    except Exception:
+        try:
+            return value.metaObject() is not None
         except Exception:
-            pass
+            return False
+
+
+def _shared_ui_context():
+    try:
+        from mobu_tools_manager import get_manager
+
+        manager = get_manager()
+        runtime = getattr(manager, "runtime", None)
+        ui = getattr(runtime, "ui", None)
+        if ui is not None and callable(getattr(ui, "add_event_observer", None)):
+            return ui
+    except Exception:
+        pass
+    return None
+
+
+def _clear_selection():
+    # Only clear selected models and constraints; never iterate Scene.Components
+    # wholesale, which deselects FBAnimationLayer, FBKeyingGroup, FBTake, and
+    # internal engine components and destabilizes subsequent rename/plot passes.
+    try:
+        selected_models = FBModelList()
+        FBGetSelectedModels(selected_models, None, True, True)
+        for model in tuple(selected_models):
+            try:
+                model.Selected = False
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+    try:
+        scene = FBSystem().Scene
+        for constraint in tuple(getattr(scene, "Constraints", ()) or ()):
+            try:
+                class_name = str(constraint.ClassName() or "")
+                if "Story" in class_name:
+                    continue
+                if getattr(constraint, "Selected", False):
+                    constraint.Selected = False
+            except Exception:
+                pass
+    except Exception:
+        pass
 
 
 def _select_created(created):
@@ -212,6 +268,8 @@ def _select_created(created):
 
 
 def _show_component(component):
+    if not isinstance(component, FBModel):
+        return
     for attr_name in ("Show", "Visible", "Visibility"):
         try:
             setattr(component, attr_name, True)
@@ -282,6 +340,22 @@ def _constraint_type_map(manager):
     return type_map, type_names
 
 
+def _ensure_constraint_name(constraint, fallback_label):
+    # Preserve MotionBuilder's native C++ auto-deduplicated name (e.g.
+    # 'Parent-Child', 'Parent-Child 1', 'Multi Referential') so we never
+    # inject '/' into names, desync auto-created keying groups, or trigger
+    # duplicate-name collision renames on subsequent creations.
+    try:
+        current_name = str(getattr(constraint, "Name", "") or "").strip()
+    except Exception:
+        current_name = ""
+    if not current_name and fallback_label:
+        try:
+            constraint.Name = str(fallback_label).replace("/", "-")
+        except Exception:
+            pass
+
+
 def _create_constraint_from_manager(spec):
     manager = FBConstraintManager()
     type_map, type_names = _constraint_type_map(manager)
@@ -293,7 +367,7 @@ def _create_constraint_from_manager(spec):
         if match is not None:
             constraint = manager.TypeCreateConstraint(match[0])
             if constraint is not None:
-                constraint.Name = spec["label"]
+                _ensure_constraint_name(constraint, spec["label"])
                 return constraint, type_names
 
     for candidate in candidates:
@@ -302,7 +376,7 @@ def _create_constraint_from_manager(spec):
         except Exception:
             constraint = None
         if constraint is not None:
-            constraint.Name = spec["label"]
+            _ensure_constraint_name(constraint, spec["label"])
             return constraint, type_names
 
     return None, type_names
@@ -316,7 +390,11 @@ def _create_constraint(spec):
     candidates = [spec["label"]]
     candidates.extend(spec.get("aliases", ()))
     for candidate in candidates:
-        component = _create_from_template(CONSTRAINT_TEMPLATE_PATHS, candidate, spec["label"])
+        component = _create_from_template(
+            CONSTRAINT_TEMPLATE_PATHS,
+            candidate,
+            str(spec["label"]).replace("/", "-"),
+        )
         if component is not None:
             return component
 
@@ -329,23 +407,45 @@ def _create_constraint(spec):
 
 
 def create_asset(spec):
-    kind = spec.get("kind")
-    if kind == "class":
-        component = _create_with_class(spec)
-    elif kind == "template_or_class":
-        component = _create_template_or_class(spec)
-    elif kind == "primitive":
-        component = _create_primitive(spec)
-    elif kind == "constraint":
-        component = _create_constraint(spec)
-    else:
-        raise RuntimeError("Unknown asset type: {0}".format(kind))
+    undo_manager = None
+    owns_transaction = False
+    try:
+        undo_manager = FBUndoManager()
+        is_open = getattr(undo_manager, "TransactionIsOpen", None)
+        if not (callable(is_open) and is_open()):
+            undo_manager.TransactionBegin("Add {0}".format(spec.get("label", "Asset")))
+            owns_transaction = True
+    except Exception:
+        undo_manager = None
+        owns_transaction = False
 
-    if component is None:
-        raise RuntimeError("MotionBuilder returned no object for '{0}'.".format(spec["label"]))
+    try:
+        kind = spec.get("kind")
+        if kind == "class":
+            component = _create_with_class(spec)
+        elif kind == "template_or_class":
+            component = _create_template_or_class(spec)
+        elif kind == "primitive":
+            component = _create_primitive(spec)
+        elif kind == "constraint":
+            component = _create_constraint(spec)
+        else:
+            raise RuntimeError("Unknown asset type: {0}".format(kind))
 
-    _show_component(component)
-    _select_created(component)
+        if component is None:
+            raise RuntimeError(
+                "MotionBuilder returned no object for '{0}'.".format(spec["label"])
+            )
+
+        _show_component(component)
+        _select_created(component)
+    finally:
+        if owns_transaction and undo_manager is not None:
+            try:
+                undo_manager.TransactionEnd()
+            except Exception:
+                pass
+
     _evaluate_scene()
     print("{0}: created {1}".format(TOOL_NAME, spec["label"]))
     return component
@@ -418,24 +518,41 @@ class DeferredAssetDropdownPopup(QtCore.QObject):
         self.pressed_virtual_inputs = tuple(pressed_virtual_inputs)
         self.cancelled = False
         self.open_scheduled = False
+        self._ui_context = _shared_ui_context()
+        self._installed_app_filter = False
         self.timer = QtCore.QTimer(self)
         self.timer.setInterval(10)
         self.timer.timeout.connect(self._poll)
 
     def start(self):
-        self.app.installEventFilter(self)
+        if self._ui_context is not None:
+            self._ui_context.add_event_observer(self._observe_ui_event)
+        else:
+            self.app.installEventFilter(self)
+            self._installed_app_filter = True
         self.timer.start()
         return self
+
+    def _detach_observer(self):
+        if self._ui_context is not None:
+            try:
+                self._ui_context.remove_event_observer(self._observe_ui_event)
+            except Exception:
+                pass
+            self._ui_context = None
+        if self._installed_app_filter:
+            try:
+                self.app.removeEventFilter(self)
+            except Exception:
+                pass
+            self._installed_app_filter = False
 
     def cancel(self):
         if self.cancelled:
             return
         self.cancelled = True
         self.timer.stop()
-        try:
-            self.app.removeEventFilter(self)
-        except Exception:
-            pass
+        self._detach_observer()
         if getattr(builtins, PENDING_STATE_NAME, None) is self:
             builtins.__dict__[PENDING_STATE_NAME] = None
         self.deleteLater()
@@ -446,7 +563,9 @@ class DeferredAssetDropdownPopup(QtCore.QObject):
         except Exception:
             return False
 
-    def eventFilter(self, watched, event):
+    def _observe_ui_event(self, _watched, event):
+        if self.cancelled or self.open_scheduled:
+            return False
         release_types = (
             _qt_event_type("KeyRelease"),
             _qt_event_type("MouseButtonRelease"),
@@ -456,6 +575,10 @@ class DeferredAssetDropdownPopup(QtCore.QObject):
             # takes focus and starts its own mouse grab.
             QtCore.QTimer.singleShot(0, self._schedule_if_released)
         return False
+
+    def eventFilter(self, watched, event):
+        del watched
+        return self._observe_ui_event(None, event)
 
     def _poll(self):
         if not self._inputs_are_down():
@@ -471,10 +594,7 @@ class DeferredAssetDropdownPopup(QtCore.QObject):
             return
         self.open_scheduled = True
         self.timer.stop()
-        try:
-            self.app.removeEventFilter(self)
-        except Exception:
-            pass
+        self._detach_observer()
         if getattr(builtins, PENDING_STATE_NAME, None) is self:
             builtins.__dict__[PENDING_STATE_NAME] = None
         _show_dropdown_now(self.global_position)
@@ -484,18 +604,22 @@ class DeferredAssetDropdownPopup(QtCore.QObject):
 class AddAssetDropdown(QtWidgets.QMenu):
     def __init__(self, parent=None, focus_target=None):
         QtWidgets.QMenu.__init__(self, parent)
-        self._focus_target = focus_target
+        self._focus_target = focus_target if _is_valid_qobject(focus_target) else None
         self._focus_window = None
-        if focus_target is not None:
+        if self._focus_target is not None:
             try:
-                self._focus_window = focus_target.window()
+                window = self._focus_target.window()
+                if _is_valid_qobject(window):
+                    self._focus_window = window
             except Exception:
                 pass
-        if self._focus_window is None:
+        if self._focus_window is None and _is_valid_qobject(parent):
             self._focus_window = parent
         self._focus_restore_generation = 0
         self._launching_asset = False
         self._outside_dismiss_button = _qt_mouse_button("NoButton")
+        self._ui_context = _shared_ui_context()
+        self._installed_app_filter = False
         self.setObjectName("AddAssetDropdown")
         self.setWindowTitle(TOOL_NAME)
         self.setTearOffEnabled(False)
@@ -523,25 +647,45 @@ class AddAssetDropdown(QtWidgets.QMenu):
     def _add_asset(self, spec):
         self._launching_asset = True
         self.cancel_focus_restore()
-        self._restore_source_focus(force=True)
+        # Close the popup and submenu completely BEFORE creating SDK objects or
+        # restoring focus, avoiding re-entrant QMenu/QWidgetWindow teardown.
         self.close()
-        # Return to MotionBuilder before creating the SDK object so QMenu can
-        # release its popup and mouse grabs completely.
-        QtCore.QTimer.singleShot(
-            0,
-            lambda asset_spec=spec: _run_asset_with_error_dialog(asset_spec),
-        )
+        focus_window = self._focus_window
+        focus_target = self._focus_target
+
+        def finish_create(asset_spec=spec):
+            _run_asset_with_error_dialog(asset_spec)
+            _restore_focus_safely(focus_window, focus_target)
+
+        QtCore.QTimer.singleShot(15, finish_create)
 
     def _install_outside_click_filter(self):
+        if self._ui_context is not None:
+            self._ui_context.add_event_observer(self._observe_outside_click)
+            return
         app = QtWidgets.QApplication.instance()
         if app is not None:
             app.removeEventFilter(self)
             app.installEventFilter(self)
+            self._installed_app_filter = True
+
+    def _remove_outside_click_filter(self):
+        if self._ui_context is not None:
+            try:
+                self._ui_context.remove_event_observer(self._observe_outside_click)
+            except Exception:
+                pass
+        if self._installed_app_filter:
+            app = QtWidgets.QApplication.instance()
+            if app is not None:
+                try:
+                    app.removeEventFilter(self)
+                except Exception:
+                    pass
+            self._installed_app_filter = False
 
     def _on_hidden(self):
-        app = QtWidgets.QApplication.instance()
-        if app is not None:
-            app.removeEventFilter(self)
+        self._remove_outside_click_filter()
 
         if self._launching_asset:
             self.cancel_focus_restore()
@@ -551,9 +695,13 @@ class AddAssetDropdown(QtWidgets.QMenu):
         QtCore.QTimer.singleShot(0, self._dispose)
 
     def _dispose(self):
+        self._remove_outside_click_filter()
+        self._focus_target = None
+        self._focus_window = None
         if getattr(builtins, STATE_NAME, None) is self:
             builtins.__dict__[STATE_NAME] = None
-        self.deleteLater()
+        if _is_valid_qobject(self):
+            self.deleteLater()
 
     def cancel_focus_restore(self):
         self._focus_restore_generation += 1
@@ -581,29 +729,19 @@ class AddAssetDropdown(QtWidgets.QMenu):
         if not force and active_popup is not None and active_popup is not self:
             return False
 
-        if self._focus_window is not None:
-            try:
-                if self._focus_window.isVisible():
-                    self._focus_window.activateWindow()
-            except Exception:
-                pass
-
-        if self._focus_target is not None:
-            try:
-                if (
-                    self._focus_target.isVisible()
-                    and self._focus_target.isEnabled()
-                ):
-                    self._focus_target.setFocus(_qt_focus_reason("PopupFocusReason"))
-                    return self._focus_target.hasFocus()
-            except Exception:
-                pass
-        return False
+        return _restore_focus_safely(self._focus_window, self._focus_target)
 
     def _is_inside_menu_tree(self, global_position):
+        if not _is_valid_qobject(self):
+            return False
         menus = [self]
-        menus.extend(self.findChildren(QtWidgets.QMenu))
+        try:
+            menus.extend(self.findChildren(QtWidgets.QMenu))
+        except Exception:
+            pass
         for menu in menus:
+            if not _is_valid_qobject(menu):
+                continue
             try:
                 if menu.isVisible() and menu.frameGeometry().contains(global_position):
                     return True
@@ -612,6 +750,8 @@ class AddAssetDropdown(QtWidgets.QMenu):
         return False
 
     def _begin_outside_dismiss(self, event):
+        if not _is_valid_qobject(self):
+            return False
         global_position = _event_global_position(event)
         if self.isVisible() and not self._is_inside_menu_tree(global_position):
             self._outside_dismiss_button = event.button()
@@ -626,10 +766,14 @@ class AddAssetDropdown(QtWidgets.QMenu):
         event.accept()
         if event.button() == self._outside_dismiss_button:
             self._outside_dismiss_button = _qt_mouse_button("NoButton")
-            self.close()
+            if _is_valid_qobject(self):
+                self.close()
         return True
 
-    def eventFilter(self, watched, event):
+    def _observe_outside_click(self, _watched, event):
+        if not _is_valid_qobject(self):
+            self._remove_outside_click_filter()
+            return False
         event_type = event.type()
         mouse_press_types = (
             _qt_event_type("MouseButtonPress"),
@@ -642,7 +786,37 @@ class AddAssetDropdown(QtWidgets.QMenu):
         elif event_type == _qt_event_type("MouseButtonRelease"):
             if self._finish_outside_dismiss(event):
                 return True
+        return False
+
+    def eventFilter(self, watched, event):
+        if self._observe_outside_click(watched, event):
+            return True
         return QtCore.QObject.eventFilter(self, watched, event)
+
+
+def _restore_focus_safely(focus_window, focus_target):
+    app = QtWidgets.QApplication.instance()
+    if app is None:
+        return False
+    try:
+        if app.activeModalWidget() is not None or app.activePopupWidget() is not None:
+            return False
+    except Exception:
+        pass
+    if _is_valid_qobject(focus_window):
+        try:
+            if focus_window.isVisible():
+                focus_window.activateWindow()
+        except Exception:
+            pass
+    if _is_valid_qobject(focus_target):
+        try:
+            if focus_target.isVisible() and focus_target.isEnabled():
+                focus_target.setFocus(_qt_focus_reason("PopupFocusReason"))
+                return focus_target.hasFocus()
+        except Exception:
+            pass
+    return False
 
 
 def _show_dropdown_now(global_position):

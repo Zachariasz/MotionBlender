@@ -4453,8 +4453,6 @@ class CharacterControlsWalkInPlaceController(QtCore.QObject):
             _qt_event_value("ShowToParent"),
             _qt_event_value("Hide"),
             _qt_event_value("Resize"),
-            _qt_event_value("ChildAdded"),
-            _qt_event_value("ChildRemoved"),
             _qt_event_value("LayoutRequest"),
         )
         if value is not None
