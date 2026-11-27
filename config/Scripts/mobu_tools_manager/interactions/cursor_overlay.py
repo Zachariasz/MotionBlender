@@ -17,6 +17,7 @@ CURSOR_STYLE_BY_OPERATION = {
     "scale": "scale",
     "flatten": "slider",
     "contact_lock": "slider",
+    "knee_pop": "slider",
 }
 SCALE_CURSOR_ROTATION_OFFSET = 90.0
 SCALE_CURSOR_SIZE_DIVISOR = 1.5

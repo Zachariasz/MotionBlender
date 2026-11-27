@@ -12,9 +12,9 @@ detailed lifecycle rules and migration contracts, see the
 
 ## Current scope
 
-The catalog currently contains 75 managed features:
+The catalog currently contains 76 managed features:
 
-- 52 use manager-native modules under `mobu_tools_manager`.
+- 53 use manager-native modules under `mobu_tools_manager`.
 - The remaining 23 entries use the compile-once legacy adapter for scripts that
   have not yet been migrated.
 - Features are grouped under Transform, FCurves, Objects/Scene,
@@ -213,6 +213,7 @@ These catalog entries currently point directly at modules in `features/`:
 | `fcurves.flatten_keys` | command (resident hotkey) | `features/fcurve_flatten.py` |
 | `fcurves.warp_curve` | tool (resident hotkey) | `features/fcurve_warp_curve.py` |
 | `fcurves.contact_lock` | command | `features/fcurve_contact_lock.py` |
+| `fcurves.knee_pop_soften` | command | `features/fcurve_knee_pop.py` |
 | `objects.find_in_hierarchy` | command | `features/find_in_hierarchy.py` |
 | `objects.parent_child_constraint` | command | `features/parent_child_constraint.py` |
 | `objects.parent_child_manage` | command | `features/parent_child_manage.py` |
@@ -413,6 +414,8 @@ and numeric entry accepts exact signed percentages.
 `Shift+W` toggles **FCurve Virtual Warp Curve** (`fcurves.warp_curve`, also available in the FCurves Quick Favorites context menu and the `...` FCurves toolbar menu) exclusively while the pointer is over the FCurves editor. It projects a lightweight 2D control spline directly over visible FCurves—auto-seeding salient extrema with `0.0` initial error and zero key reducing—allowing artists to add (`Ctrl+LMB` / double-click), remove (`Del`/`X`), pin (`P`), and drag handles in both Value (Y) and Time (X) with overshoot-free Fritsch–Carlson PCHIP interpolation and analytical chain-rule derivative preservation. `Enter` commits directly in one balanced undo transaction, `Shift+Enter` commits to a non-destructive native `Additive` animation layer (leaving the base curve untouched), and `Esc` restores the exact starting snapshot.
 
 **Stabilize Contacts (Foot Lock)** (`fcurves.contact_lock`, available in both Viewer and FCurves Quick Favorites (`Q`) and in the FCurves `...` settings toolbar) interactively detects low-velocity contact plateaus in world space on selected models' `Lcl Translation` (and optional `Lcl Rotation` via `R`) curves with airborne swing-apex rejection and smooth anti-pop edge blending. Drag left/right to scale flatten strength (`0%–100%`, with `Shift` `0.1x` precision, `Ctrl` `10%` snap, and numeric `%` input), scroll **Mouse Wheel** to adjust detection aggressiveness (`cm/frame`), press `X`/`Y`/`Z` for 2-state single-axis isolation or `Shift+X`/`Shift+Y`/`Shift+Z` for plane exclusion (e.g. `Shift+Y` locks `XZ` sliding without altering vertical `Y`), press `F` to cycle `Y` target (`Global Floor Y=0` default—automatically calibrated in world space and compensated for HumanIK foot/toe/Aux sole heights via `FootBottomToAnkle`/`GetTOffset` so one floor height works for both feet and toes—`Zone Min Y`, `Zone Median`, `First Key`), and press `D` to cycle detection scope (`Auto`, `3D`, `Per-Axis`). `LMB`/`Enter` commits in a single undo transaction and leaves strictly the flattened zone keys selected (excluding edge-feathered neighbors); `RMB`/`Esc` restores all curves, tangents, and selection losslessly.
+
+**Soften Knee Pops** (`fcurves.knee_pop_soften`, available in both Viewer and FCurves Quick Favorites (`Q`) and in the FCurves `...` settings toolbar) detects HumanIK leg hyperextension (`d / (L1 + L2)`) and rapid extension-flexion angular snaps across the selected key range (or active take span) and softens them in real time via a `0%–100%` left/right drag HUD slider (`Shift` `0.1x` precision, `Ctrl` `10%` snap, numeric `%` entry). Scroll **Mouse Wheel** (or `Up`/`Down`) to tune the Soft-IK margin (`0.2%–8.0%`, default `1.5%`), press `M` to cycle correction target (`AUTO` grounded→Hips / airborne→Foot IK, `HIPS`, `FOOT`, `50/50`), press `L` to cycle leg filter (`BOTH`, `LEFT`, `RIGHT`), and press `[` / `]` (or `Left`/`Right`) to jump the playhead between detected pop peaks. Works on both dense (baked) and sparse (hand-keyed) curves, commits in one undo transaction (`LMB`/`Enter`), and restores all keys and tangents losslessly on `RMB`/`Esc`.
 
 **Feather FCurve Neighbors** (`fcurves.feather_neighbors`, available in FCurves Quick Favorites (`Q`) and in the `...` FCurves settings toolbar) supports three modes cycled via `M` or chosen in `...`: **Bridge Ease** and **Taubin Relax** lock selected key islands (`±window_frames`, dynamically resized via **Mouse Wheel** `±1f` / `Ctrl+Wheel` `±5f`) and blend neighboring unselected keys smoothly into them; **Match Edge (L/R)** locks one boundary of a selected island (`>= 3` keys) and bidirectionally eases interior selected keys (`0%` -> `+100%` right toward the last selected key keeping the first anchored, `-100%` <- `0%` left toward the first selected key keeping the last anchored) using monotone-clamped boundary tangents, directional progression near the anchor, proportional partial-tangent preservation (`T`), and **Mouse Wheel** curve-tension control (`0%–100%`, `±5%` / `Ctrl: ±15%`).
 

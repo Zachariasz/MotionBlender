@@ -16,6 +16,7 @@ SUPPORTED_CONTACT_Y_TARGETS = (
 )
 SUPPORTED_CONTACT_XZ_TARGETS = ("zone_median", "zone_mean", "first_key")
 SUPPORTED_CONTACT_DETECTION_MODES = ("auto", "3d", "per_axis")
+SUPPORTED_KNEE_POP_TARGET_MODES = ("auto", "hips", "foot", "both")
 
 DEFAULTS = {
     "feather_window_frames": 6,
@@ -39,6 +40,10 @@ DEFAULTS = {
     "contact_min_frames": 3,
     "contact_edge_feather_frames": 2,
     "contact_include_rotation": False,
+    "knee_pop_soft_margin": 0.015,
+    "knee_pop_snap_threshold": 4.5,
+    "knee_pop_target_mode": "auto",
+    "knee_pop_feather_frames": 4,
 }
 
 
@@ -258,6 +263,60 @@ def validate_fcurves_settings(values=None):
         DEFAULTS["contact_include_rotation"],
     )
 
+    try:
+        knee_pop_soft_margin = float(
+            incoming.get(
+                "knee_pop_soft_margin",
+                DEFAULTS["knee_pop_soft_margin"],
+            )
+        )
+    except (TypeError, ValueError):
+        raise ValueError("Knee pop soft margin must be a number.")
+    if knee_pop_soft_margin < 0.002 or knee_pop_soft_margin > 0.08:
+        raise ValueError(
+            "Knee pop soft margin must be between 0.002 and 0.08."
+        )
+
+    try:
+        knee_pop_snap_threshold = float(
+            incoming.get(
+                "knee_pop_snap_threshold",
+                DEFAULTS["knee_pop_snap_threshold"],
+            )
+        )
+    except (TypeError, ValueError):
+        raise ValueError("Knee pop snap threshold must be a number.")
+    if knee_pop_snap_threshold < 1.0 or knee_pop_snap_threshold > 25.0:
+        raise ValueError(
+            "Knee pop snap threshold must be between 1.0 and 25.0."
+        )
+
+    knee_pop_target_mode = str(
+        incoming.get(
+            "knee_pop_target_mode",
+            DEFAULTS["knee_pop_target_mode"],
+        )
+        or ""
+    ).strip().lower()
+    if knee_pop_target_mode not in SUPPORTED_KNEE_POP_TARGET_MODES:
+        raise ValueError(
+            "Knee pop target mode must be 'auto', 'hips', 'foot', or 'both'."
+        )
+
+    try:
+        knee_pop_feather_frames = int(
+            incoming.get(
+                "knee_pop_feather_frames",
+                DEFAULTS["knee_pop_feather_frames"],
+            )
+        )
+    except (TypeError, ValueError):
+        raise ValueError("Knee pop feather frames must be a whole number.")
+    if knee_pop_feather_frames < 0 or knee_pop_feather_frames > 20:
+        raise ValueError(
+            "Knee pop feather frames must be between 0 and 20."
+        )
+
     return {
         "feather_window_frames": window_frames,
         "feather_mode": feather_mode,
@@ -280,4 +339,8 @@ def validate_fcurves_settings(values=None):
         "contact_min_frames": contact_min_frames,
         "contact_edge_feather_frames": contact_edge_feather_frames,
         "contact_include_rotation": contact_include_rotation,
+        "knee_pop_soft_margin": round(knee_pop_soft_margin, 4),
+        "knee_pop_snap_threshold": round(knee_pop_snap_threshold, 4),
+        "knee_pop_target_mode": knee_pop_target_mode,
+        "knee_pop_feather_frames": knee_pop_feather_frames,
     }

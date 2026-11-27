@@ -19,6 +19,7 @@ FEATHER_FEATURE_ID = "fcurves.feather_neighbors"
 BRUSH_FEATURE_ID = "fcurves.smooth_brush"
 WARP_FEATURE_ID = "fcurves.warp_curve"
 CONTACT_LOCK_FEATURE_ID = "fcurves.contact_lock"
+KNEE_POP_FEATURE_ID = "fcurves.knee_pop_soften"
 
 HOST_ACCESSIBLE_NAME = "FCurvePropertyView"
 ROW_ACCESSIBLE_NAME = "TopPanel"
@@ -173,6 +174,10 @@ class FCurvesToolbarController(QtCore.QObject):
         self.contact_min_frames_input = None
         self.contact_feather_input = None
         self.contact_rot_check = None
+        self.knee_pop_mode_combo = None
+        self.knee_pop_margin_input = None
+        self.knee_pop_snap_input = None
+        self.knee_pop_feather_input = None
 
         self.retry_timer = QtCore.QTimer(self)
         self.retry_timer.setSingleShot(True)
@@ -302,6 +307,10 @@ class FCurvesToolbarController(QtCore.QObject):
         self.contact_min_frames_input = None
         self.contact_feather_input = None
         self.contact_rot_check = None
+        self.knee_pop_mode_combo = None
+        self.knee_pop_margin_input = None
+        self.knee_pop_snap_input = None
+        self.knee_pop_feather_input = None
         if not _valid(container):
             return
         try:
@@ -563,6 +572,53 @@ class FCurvesToolbarController(QtCore.QObject):
 
         root_layout.addWidget(contact_group)
 
+        # --- Soften Knee Pops Section ---
+        knee_group = QtWidgets.QGroupBox("Soften Knee Pops", panel)
+        knee_form = QtWidgets.QFormLayout(knee_group)
+        knee_form.setContentsMargins(8, 10, 8, 8)
+        knee_form.setSpacing(5)
+
+        knee_mode_combo = QtWidgets.QComboBox(knee_group)
+        knee_mode_combo.addItem("Auto (Hips on Floor / Foot in Air)", "auto")
+        knee_mode_combo.addItem("Hips Only", "hips")
+        knee_mode_combo.addItem("Foot IK Only", "foot")
+        knee_mode_combo.addItem("Split 50/50", "both")
+        knee_mode_combo.currentIndexChanged.connect(self._commit_settings)
+        knee_form.addRow("Target:", knee_mode_combo)
+
+        knee_margin_spin = QtWidgets.QDoubleSpinBox(knee_group)
+        knee_margin_spin.setRange(0.2, 8.0)
+        knee_margin_spin.setSingleStep(0.2)
+        knee_margin_spin.setDecimals(1)
+        knee_margin_spin.setSuffix(" %")
+        knee_margin_spin.valueChanged.connect(self._commit_settings)
+        knee_form.addRow("Soft Margin:", knee_margin_spin)
+
+        knee_snap_spin = QtWidgets.QDoubleSpinBox(knee_group)
+        knee_snap_spin.setRange(1.0, 25.0)
+        knee_snap_spin.setSingleStep(0.5)
+        knee_snap_spin.setDecimals(1)
+        knee_snap_spin.setSuffix(" deg/f\u00b2")
+        knee_snap_spin.valueChanged.connect(self._commit_settings)
+        knee_form.addRow("Snap Accel:", knee_snap_spin)
+
+        knee_feather_spin = QtWidgets.QSpinBox(knee_group)
+        knee_feather_spin.setRange(0, 20)
+        knee_feather_spin.setSingleStep(1)
+        knee_feather_spin.setSuffix(" f")
+        knee_feather_spin.valueChanged.connect(self._commit_settings)
+        knee_form.addRow("Edge Blend:", knee_feather_spin)
+
+        run_knee_btn = QtWidgets.QPushButton(
+            "Run Soften Knee Pops",
+            knee_group,
+        )
+        run_knee_btn.setFocusPolicy(_qt_value("NoFocus", "FocusPolicy"))
+        run_knee_btn.clicked.connect(self._run_knee_pop)
+        knee_form.addRow(run_knee_btn)
+
+        root_layout.addWidget(knee_group)
+
         widget_action = QtWidgets.QWidgetAction(menu)
         widget_action.setDefaultWidget(panel)
         menu.addAction(widget_action)
@@ -586,6 +642,10 @@ class FCurvesToolbarController(QtCore.QObject):
         self.contact_min_frames_input = contact_min_spin
         self.contact_feather_input = contact_feather_spin
         self.contact_rot_check = contact_rot_check
+        self.knee_pop_mode_combo = knee_mode_combo
+        self.knee_pop_margin_input = knee_margin_spin
+        self.knee_pop_snap_input = knee_snap_spin
+        self.knee_pop_feather_input = knee_feather_spin
         return menu
 
     def _current_settings(self):
@@ -691,6 +751,24 @@ class FCurvesToolbarController(QtCore.QObject):
                 self.contact_rot_check.setChecked(
                     bool(values["contact_include_rotation"])
                 )
+            if _valid(self.knee_pop_mode_combo):
+                idx = self.knee_pop_mode_combo.findData(
+                    str(values["knee_pop_target_mode"])
+                )
+                if idx >= 0:
+                    self.knee_pop_mode_combo.setCurrentIndex(idx)
+            if _valid(self.knee_pop_margin_input):
+                self.knee_pop_margin_input.setValue(
+                    float(values["knee_pop_soft_margin"]) * 100.0
+                )
+            if _valid(self.knee_pop_snap_input):
+                self.knee_pop_snap_input.setValue(
+                    float(values["knee_pop_snap_threshold"])
+                )
+            if _valid(self.knee_pop_feather_input):
+                self.knee_pop_feather_input.setValue(
+                    int(values["knee_pop_feather_frames"])
+                )
         finally:
             self._syncing_ui = False
 
@@ -764,6 +842,24 @@ class FCurvesToolbarController(QtCore.QObject):
             payload["contact_include_rotation"] = bool(
                 self.contact_rot_check.isChecked()
             )
+        if _valid(self.knee_pop_mode_combo):
+            payload["knee_pop_target_mode"] = str(
+                self.knee_pop_mode_combo.currentData() or "auto"
+            )
+        if _valid(self.knee_pop_margin_input):
+            payload["knee_pop_soft_margin"] = round(
+                float(self.knee_pop_margin_input.value()) * 0.01,
+                4,
+            )
+        if _valid(self.knee_pop_snap_input):
+            payload["knee_pop_snap_threshold"] = round(
+                float(self.knee_pop_snap_input.value()),
+                4,
+            )
+        if _valid(self.knee_pop_feather_input):
+            payload["knee_pop_feather_frames"] = int(
+                self.knee_pop_feather_input.value()
+            )
         updater = getattr(self.manager, "update_fcurves_settings", None)
         if callable(updater):
             try:
@@ -790,6 +886,11 @@ class FCurvesToolbarController(QtCore.QObject):
         if _valid(self.settings_menu):
             self.settings_menu.hide()
         self.manager.dispatch(CONTACT_LOCK_FEATURE_ID)
+
+    def _run_knee_pop(self):
+        if _valid(self.settings_menu):
+            self.settings_menu.hide()
+        self.manager.dispatch(KNEE_POP_FEATURE_ID)
 
     def _position_controls(self, snapshot):
         container = self.container
