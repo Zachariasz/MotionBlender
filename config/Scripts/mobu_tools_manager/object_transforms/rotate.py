@@ -12,7 +12,6 @@ from .targets import (
     apply_constrained_rotation,
     camera_axes,
     capture_targets,
-    commit_constrained_offset_keys,
     cross,
     current_camera,
     dot,
@@ -515,9 +514,6 @@ class ObjectRotateStrategy(object):
         return False if evaluated else None
 
     def commit(self, session):
-        commit_constrained_offset_keys(
-            self.context, self.snapshots, key_rotation=True
-        )
         return None
 
     def restart_from_original(self, session):

@@ -160,11 +160,6 @@ def _child_needs_keyed_attach(context, parent_model, child_model):
         scene, parent_model, child_model
     ) is not None:
         return True
-    for model in (child_model, parent_model):
-        for prop_name in ("Lcl Translation", "Lcl Rotation"):
-            prop = ops.find_property(model, prop_name)
-            if prop is not None and getattr(prop, "IsAnimated", lambda: False)():
-                return True
     try:
         system = sdk.FBSystem()
         take = system.CurrentTake

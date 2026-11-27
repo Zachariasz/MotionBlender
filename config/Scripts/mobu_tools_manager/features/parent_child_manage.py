@@ -143,6 +143,7 @@ def key_selected_constraint_offsets(context):
             )
 
     ops.evaluate_scene(context, sdk)
+    ops._notify_timeline_keys_overlay()
     if len(bindings) == 1:
         msg = "Keyed Parent/Child Offset T/R on '%s'." % ops.component_name(
             bindings[0].child_model

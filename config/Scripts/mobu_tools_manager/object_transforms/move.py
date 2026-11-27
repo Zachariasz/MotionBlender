@@ -11,7 +11,6 @@ from .targets import (
     camera_axes,
     capture_targets,
     closest_axis_param,
-    commit_constrained_offset_keys,
     current_camera,
     dot,
     intersect_ray_plane,
@@ -319,9 +318,6 @@ class ObjectMoveStrategy(object):
         return False if evaluated else None
 
     def commit(self, session):
-        commit_constrained_offset_keys(
-            self.context, self.snapshots, key_translation=True
-        )
         return None
 
     def restart_from_original(self, session):

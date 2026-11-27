@@ -603,6 +603,58 @@ def _apply_constant_normal_mode(sdk, key):
             pass
 
 
+def _property_has_any_keys(prop):
+    if prop is None:
+        return False
+    is_animated = getattr(prop, "IsAnimated", None)
+    if callable(is_animated) and not is_animated():
+        return False
+    get_node = getattr(prop, "GetAnimationNode", None)
+    if not callable(get_node):
+        return False
+    try:
+        node = get_node()
+    except Exception:
+        return False
+    if node is None:
+        return False
+    sub_nodes = tuple(getattr(node, "Nodes", ()) or ())
+    nodes = sub_nodes if sub_nodes else (node,)
+    for sub in nodes:
+        fcurve = getattr(sub, "FCurve", None)
+        if fcurve is None:
+            continue
+        try:
+            if len(getattr(fcurve, "Keys", ()) or ()) > 0:
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def _weight_had_active_segment_before(weight_prop, now_time):
+    if weight_prop is None or not _property_has_any_keys(weight_prop):
+        return False
+    try:
+        node = weight_prop.GetAnimationNode()
+        fcurve = getattr(node, "FCurve", None) if node is not None else None
+        if fcurve is None:
+            return False
+        now_ticks = _time_ticks(now_time)
+        for key in getattr(fcurve, "Keys", ()) or ():
+            if _time_ticks(key.Time) < now_ticks and float(key.Value) > 0.0:
+                return True
+    except Exception:
+        return False
+    return False
+
+
+def _vectors_differ(left, right, tol=1e-4):
+    if left is None or right is None:
+        return True
+    return any(abs(float(left[index]) - float(right[index])) > tol for index in range(3))
+
+
 def _latest_key_before(prop, target_time):
     if prop is None:
         return None
@@ -972,28 +1024,52 @@ def create_or_attach_constraint(context, parent_model, child_model, keyed=False)
                     seed_values=_vec3(child_model.Rotation),
                     sdk=sdk,
                 )
+                had_prior_active = (
+                    not created_new
+                ) and _weight_had_active_segment_before(weight_prop, now)
+                prev_offset_t = (
+                    read_vector3_prop(offset_t_prop)
+                    if offset_t_prop is not None
+                    else None
+                )
+                prev_offset_r = (
+                    read_vector3_prop(offset_r_prop)
+                    if offset_r_prop is not None
+                    else None
+                )
                 if weight_prop is not None:
                     _ensure_previous_stepped_value(
                         sdk, weight_prop, now, prev, 0.0
                     )
                     set_stepped_scalar_key(sdk, weight_prop, now, 100.0)
                     weight_prop.Data = 100.0
-                if offset_t_prop is not None:
-                    _preserve_vector3_before_time(
-                        offset_t_prop, prev, now, sdk=sdk
+                for offset_prop, prev_val, new_val in (
+                    (offset_t_prop, prev_offset_t, offset_t),
+                    (offset_r_prop, prev_offset_r, offset_r),
+                ):
+                    if offset_prop is None:
+                        continue
+                    needs_offset_key = _property_has_any_keys(offset_prop) or (
+                        had_prior_active and _vectors_differ(prev_val, new_val)
                     )
-                    write_vector3_prop(sdk, offset_t_prop, offset_t)
-                    set_vector3_key(
-                        offset_t_prop, now, offset_t, sdk=sdk, flat_tangents=True
-                    )
-                if offset_r_prop is not None:
-                    _preserve_vector3_before_time(
-                        offset_r_prop, prev, now, sdk=sdk
-                    )
-                    write_vector3_prop(sdk, offset_r_prop, offset_r)
-                    set_vector3_key(
-                        offset_r_prop, now, offset_r, sdk=sdk, flat_tangents=True
-                    )
+                    if needs_offset_key:
+                        _preserve_vector3_before_time(
+                            offset_prop,
+                            prev,
+                            now,
+                            seed_values=prev_val,
+                            sdk=sdk,
+                        )
+                        write_vector3_prop(sdk, offset_prop, new_val)
+                        set_vector3_key(
+                            offset_prop,
+                            now,
+                            new_val,
+                            sdk=sdk,
+                            flat_tangents=True,
+                        )
+                    else:
+                        write_vector3_prop(sdk, offset_prop, new_val)
                 if not getattr(constraint, "Active", False):
                     constraint.Active = True
             else:
@@ -1075,37 +1151,14 @@ def unparent_at_current_frame(context, child_model, constraint=None):
     )
 
     weight_prop = find_property(constraint, "Weight")
-    parents = constraint_parents(constraint)
-    offset_t_prop, offset_r_prop = (
-        offset_properties(constraint, parents[0]) if parents else (None, None)
-    )
     now = _current_time(sdk)
     prev = _stepped_frame_time(sdk, now, -1)
 
     with undo_scope(context, "Unparent at Current Frame") as scope:
         if scope is not None:
             scope.add_model_trs(child_model)
-            for prop in (weight_prop, offset_t_prop, offset_r_prop):
-                if prop is not None:
-                    scope.add_property(prop)
-        if offset_t_prop is not None:
-            _preserve_vector3_before_time(
-                offset_t_prop,
-                prev,
-                now,
-                seed_values=read_vector3_prop(offset_t_prop),
-                sdk=sdk,
-                only_if_unkeyed=True,
-            )
-        if offset_r_prop is not None:
-            _preserve_vector3_before_time(
-                offset_r_prop,
-                prev,
-                now,
-                seed_values=read_vector3_prop(offset_r_prop),
-                sdk=sdk,
-                only_if_unkeyed=True,
-            )
+            if weight_prop is not None:
+                scope.add_property(weight_prop)
         if weight_prop is not None:
             _ensure_previous_stepped_value(
                 sdk, weight_prop, now, prev, 100.0

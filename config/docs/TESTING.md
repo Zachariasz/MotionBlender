@@ -48,7 +48,7 @@ MotionBuilder's Python (`mobupy.exe -m unittest discover -s tests`).
 | `test_catalog.py` | 69 feature records, 56 audited paths, native metadata, entrypoints, slots, wrappers, and compatibility launchers. |
 | `test_find_in_hierarchy.py` | Scene Browser hierarchy expansion, selected-row centering, namespace matching, and no-selection behavior. |
 | `test_parent_child_constraint.py` | `Ctrl+P` Parent/Child constraint selection check, cursor dropdown menu, `Snap()` + activation, undo, and deferred popup cleanup. |
-| `test_dynamic_parenting.py` | Dynamic stepped `Weight` keying (`0 <-> 100`), zero-pop unparenting, `Alt+P` management menu, bake/delete, and `G`/`R` `Offset T/R` editing. |
+| `test_dynamic_parenting.py` | Dynamic stepped `Weight` keying (`0 <-> 100`), zero-pop unparenting, `Alt+P` management menu, bake/delete, and `G`/`R` `Offset T/R` editing without auto-keying (explicit `I`/`Tab` or menu keying only). |
 | `test_manager_shutdown.py` | Early file-exit registration, keyboard-profile refresh after startup, cleanup ordering, DeferredDelete-only flush, and explicit feature-stop state cleanup. |
 | `test_manager_ui.py` | Feature-row double-click shortcut editing and right-click actions: Run/Stop, Enable/Disable, Reload, and shortcut reset. |
 | `test_runtime_services.py` | Evaluation coalescing, UI observer, geometry snapshots, selected/displayed FCurve queries, caches, undo behavior. |

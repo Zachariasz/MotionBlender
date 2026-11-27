@@ -287,51 +287,6 @@ def restore_constrained_offset(snapshot, translation=False, rotation=False):
     return True
 
 
-def commit_constrained_offset_keys(
-    context,
-    snapshots,
-    key_translation=False,
-    key_rotation=False,
-):
-    """Update keyframes on already-animated constraint offset channels."""
-    sdk = _sdk()
-    from ..constraints.parent_child_ops import (
-        read_vector3_prop,
-        set_vector3_key,
-    )
-
-    try:
-        now = sdk.FBSystem().LocalTime
-    except Exception:
-        now = None
-    if now is None:
-        return 0
-    keyed = 0
-    for snapshot in snapshots:
-        binding = getattr(snapshot, "constraint_binding", None)
-        if binding is None:
-            continue
-        if key_translation and getattr(
-            binding.offset_t_prop, "IsAnimated", lambda: False
-        )():
-            if set_vector3_key(
-                binding.offset_t_prop,
-                now,
-                read_vector3_prop(binding.offset_t_prop),
-            ):
-                keyed += 1
-        if key_rotation and getattr(
-            binding.offset_r_prop, "IsAnimated", lambda: False
-        )():
-            if set_vector3_key(
-                binding.offset_r_prop,
-                now,
-                read_vector3_prop(binding.offset_r_prop),
-            ):
-                keyed += 1
-    return keyed
-
-
 class ObjectScaleSnapshot(ObjectSnapshot):
     def __init__(self, model):
         ObjectSnapshot.__init__(self, model)
