@@ -18,6 +18,7 @@ SETTINGS_MENU_OBJECT_NAME = "mobu_tools_manager_fcurves_settings_menu"
 FEATHER_FEATURE_ID = "fcurves.feather_neighbors"
 BRUSH_FEATURE_ID = "fcurves.smooth_brush"
 WARP_FEATURE_ID = "fcurves.warp_curve"
+CONTACT_LOCK_FEATURE_ID = "fcurves.contact_lock"
 
 HOST_ACCESSIBLE_NAME = "FCurvePropertyView"
 ROW_ACCESSIBLE_NAME = "TopPanel"
@@ -165,6 +166,13 @@ class FCurvesToolbarController(QtCore.QObject):
         self.warp_seed_combo = None
         self.warp_max_nodes_input = None
         self.warp_ghost_check = None
+        self.contact_y_target_combo = None
+        self.contact_floor_y_input = None
+        self.contact_xz_target_combo = None
+        self.contact_detection_combo = None
+        self.contact_min_frames_input = None
+        self.contact_feather_input = None
+        self.contact_rot_check = None
 
         self.retry_timer = QtCore.QTimer(self)
         self.retry_timer.setSingleShot(True)
@@ -287,6 +295,13 @@ class FCurvesToolbarController(QtCore.QObject):
         self.warp_seed_combo = None
         self.warp_max_nodes_input = None
         self.warp_ghost_check = None
+        self.contact_y_target_combo = None
+        self.contact_floor_y_input = None
+        self.contact_xz_target_combo = None
+        self.contact_detection_combo = None
+        self.contact_min_frames_input = None
+        self.contact_feather_input = None
+        self.contact_rot_check = None
         if not _valid(container):
             return
         try:
@@ -369,6 +384,7 @@ class FCurvesToolbarController(QtCore.QObject):
         mode_combo = QtWidgets.QComboBox(feather_group)
         mode_combo.addItem("Bridge Ease", "bridge")
         mode_combo.addItem("Taubin Relax", "relax")
+        mode_combo.addItem("Match Edge (L/R)", "match_edge")
         mode_combo.currentIndexChanged.connect(self._commit_settings)
         feather_form.addRow("Mode:", mode_combo)
 
@@ -477,6 +493,72 @@ class FCurvesToolbarController(QtCore.QObject):
 
         root_layout.addWidget(warp_group)
 
+        # --- Stabilize Contacts (Foot Lock) Section ---
+        contact_group = QtWidgets.QGroupBox("Stabilize Contacts (Foot Lock)", panel)
+        contact_form = QtWidgets.QFormLayout(contact_group)
+        contact_form.setContentsMargins(8, 10, 8, 8)
+        contact_form.setSpacing(5)
+
+        contact_y_combo = QtWidgets.QComboBox(contact_group)
+        contact_y_combo.addItem("Floor Grid (Y = Floor)", "floor_zero")
+        contact_y_combo.addItem("Zone Min Y", "zone_min")
+        contact_y_combo.addItem("Zone Median", "zone_median")
+        contact_y_combo.addItem("Contact Entry (First)", "first_key")
+        contact_y_combo.currentIndexChanged.connect(self._commit_settings)
+        contact_form.addRow("Y Target:", contact_y_combo)
+
+        contact_floor_spin = QtWidgets.QDoubleSpinBox(contact_group)
+        contact_floor_spin.setRange(-10000.0, 10000.0)
+        contact_floor_spin.setSingleStep(1.0)
+        contact_floor_spin.setDecimals(2)
+        contact_floor_spin.valueChanged.connect(self._commit_settings)
+        contact_form.addRow("Floor Y:", contact_floor_spin)
+
+        contact_xz_combo = QtWidgets.QComboBox(contact_group)
+        contact_xz_combo.addItem("Zone Median", "zone_median")
+        contact_xz_combo.addItem("Zone Mean", "zone_mean")
+        contact_xz_combo.addItem("Contact Entry (First)", "first_key")
+        contact_xz_combo.currentIndexChanged.connect(self._commit_settings)
+        contact_form.addRow("X/Z Target:", contact_xz_combo)
+
+        contact_detect_combo = QtWidgets.QComboBox(contact_group)
+        contact_detect_combo.addItem("Auto (Active Axes)", "auto")
+        contact_detect_combo.addItem("3D Contact Always", "3d")
+        contact_detect_combo.addItem("Per-Axis Independent", "per_axis")
+        contact_detect_combo.currentIndexChanged.connect(self._commit_settings)
+        contact_form.addRow("Detection:", contact_detect_combo)
+
+        contact_min_spin = QtWidgets.QSpinBox(contact_group)
+        contact_min_spin.setRange(2, 60)
+        contact_min_spin.setSingleStep(1)
+        contact_min_spin.setSuffix(" f")
+        contact_min_spin.valueChanged.connect(self._commit_settings)
+        contact_form.addRow("Min Frames:", contact_min_spin)
+
+        contact_feather_spin = QtWidgets.QSpinBox(contact_group)
+        contact_feather_spin.setRange(0, 20)
+        contact_feather_spin.setSingleStep(1)
+        contact_feather_spin.setSuffix(" f")
+        contact_feather_spin.valueChanged.connect(self._commit_settings)
+        contact_form.addRow("Edge Blend:", contact_feather_spin)
+
+        contact_rot_check = QtWidgets.QCheckBox(
+            "Include Rotation (R toggle)",
+            contact_group,
+        )
+        contact_rot_check.toggled.connect(self._commit_settings)
+        contact_form.addRow(contact_rot_check)
+
+        run_contact_btn = QtWidgets.QPushButton(
+            "Run Stabilize Contacts",
+            contact_group,
+        )
+        run_contact_btn.setFocusPolicy(_qt_value("NoFocus", "FocusPolicy"))
+        run_contact_btn.clicked.connect(self._run_contact_lock)
+        contact_form.addRow(run_contact_btn)
+
+        root_layout.addWidget(contact_group)
+
         widget_action = QtWidgets.QWidgetAction(menu)
         widget_action.setDefaultWidget(panel)
         menu.addAction(widget_action)
@@ -493,6 +575,13 @@ class FCurvesToolbarController(QtCore.QObject):
         self.warp_seed_combo = warp_seed_combo
         self.warp_max_nodes_input = warp_max_nodes_spin
         self.warp_ghost_check = warp_ghost_check
+        self.contact_y_target_combo = contact_y_combo
+        self.contact_floor_y_input = contact_floor_spin
+        self.contact_xz_target_combo = contact_xz_combo
+        self.contact_detection_combo = contact_detect_combo
+        self.contact_min_frames_input = contact_min_spin
+        self.contact_feather_input = contact_feather_spin
+        self.contact_rot_check = contact_rot_check
         return menu
 
     def _current_settings(self):
@@ -555,6 +644,49 @@ class FCurvesToolbarController(QtCore.QObject):
                 self.warp_ghost_check.setChecked(
                     bool(values["warp_show_ghost"])
                 )
+            if _valid(self.contact_y_target_combo):
+                idx = self.contact_y_target_combo.findData(
+                    str(values["contact_y_target"])
+                )
+                if idx >= 0:
+                    self.contact_y_target_combo.setCurrentIndex(idx)
+            if _valid(self.contact_floor_y_input):
+                self.contact_floor_y_input.setValue(
+                    float(values["contact_floor_y"])
+                )
+                set_enabled = getattr(
+                    self.contact_floor_y_input,
+                    "setEnabled",
+                    None,
+                )
+                if callable(set_enabled):
+                    set_enabled(
+                        str(values["contact_y_target"]) == "floor_zero"
+                    )
+            if _valid(self.contact_xz_target_combo):
+                idx = self.contact_xz_target_combo.findData(
+                    str(values["contact_xz_target"])
+                )
+                if idx >= 0:
+                    self.contact_xz_target_combo.setCurrentIndex(idx)
+            if _valid(self.contact_detection_combo):
+                idx = self.contact_detection_combo.findData(
+                    str(values["contact_detection_mode"])
+                )
+                if idx >= 0:
+                    self.contact_detection_combo.setCurrentIndex(idx)
+            if _valid(self.contact_min_frames_input):
+                self.contact_min_frames_input.setValue(
+                    int(values["contact_min_frames"])
+                )
+            if _valid(self.contact_feather_input):
+                self.contact_feather_input.setValue(
+                    int(values["contact_edge_feather_frames"])
+                )
+            if _valid(self.contact_rot_check):
+                self.contact_rot_check.setChecked(
+                    bool(values["contact_include_rotation"])
+                )
         finally:
             self._syncing_ui = False
 
@@ -591,6 +723,43 @@ class FCurvesToolbarController(QtCore.QObject):
             payload["warp_show_ghost"] = bool(
                 self.warp_ghost_check.isChecked()
             )
+        if _valid(self.contact_y_target_combo):
+            y_target = str(
+                self.contact_y_target_combo.currentData() or "floor_zero"
+            )
+            payload["contact_y_target"] = y_target
+            if _valid(self.contact_floor_y_input):
+                set_enabled = getattr(
+                    self.contact_floor_y_input,
+                    "setEnabled",
+                    None,
+                )
+                if callable(set_enabled):
+                    set_enabled(y_target == "floor_zero")
+        if _valid(self.contact_floor_y_input):
+            payload["contact_floor_y"] = float(
+                self.contact_floor_y_input.value()
+            )
+        if _valid(self.contact_xz_target_combo):
+            payload["contact_xz_target"] = str(
+                self.contact_xz_target_combo.currentData() or "zone_median"
+            )
+        if _valid(self.contact_detection_combo):
+            payload["contact_detection_mode"] = str(
+                self.contact_detection_combo.currentData() or "auto"
+            )
+        if _valid(self.contact_min_frames_input):
+            payload["contact_min_frames"] = int(
+                self.contact_min_frames_input.value()
+            )
+        if _valid(self.contact_feather_input):
+            payload["contact_edge_feather_frames"] = int(
+                self.contact_feather_input.value()
+            )
+        if _valid(self.contact_rot_check):
+            payload["contact_include_rotation"] = bool(
+                self.contact_rot_check.isChecked()
+            )
         updater = getattr(self.manager, "update_fcurves_settings", None)
         if callable(updater):
             try:
@@ -612,6 +781,11 @@ class FCurvesToolbarController(QtCore.QObject):
         if _valid(self.settings_menu):
             self.settings_menu.hide()
         self.manager.dispatch(WARP_FEATURE_ID)
+
+    def _run_contact_lock(self):
+        if _valid(self.settings_menu):
+            self.settings_menu.hide()
+        self.manager.dispatch(CONTACT_LOCK_FEATURE_ID)
 
     def _position_controls(self, snapshot):
         container = self.container

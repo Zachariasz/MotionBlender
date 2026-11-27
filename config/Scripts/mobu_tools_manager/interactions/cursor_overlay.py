@@ -16,6 +16,7 @@ CURSOR_STYLE_BY_OPERATION = {
     "rotate": "rotate",
     "scale": "scale",
     "flatten": "slider",
+    "contact_lock": "slider",
 }
 SCALE_CURSOR_ROTATION_OFFSET = 90.0
 SCALE_CURSOR_SIZE_DIVISOR = 1.5
@@ -300,11 +301,24 @@ class InteractionOverlay(object):
 
         feather_zones = self.status.get("feather_zones") or ()
         if feather_zones:
-            zone_fill = self.QtGui.QColor(75, 165, 255, 34)
-            zone_border = self.QtGui.QPen(
-                self.QtGui.QColor(110, 190, 255, 110),
-                1.0,
-            )
+            zone_rgba = self.status.get("zone_color")
+            if zone_rgba and len(zone_rgba) >= 3:
+                zr, zg, zb = (
+                    int(zone_rgba[0]),
+                    int(zone_rgba[1]),
+                    int(zone_rgba[2]),
+                )
+                zone_fill = self.QtGui.QColor(zr, zg, zb, 36)
+                zone_border = self.QtGui.QPen(
+                    self.QtGui.QColor(zr, zg, zb, 130),
+                    1.0,
+                )
+            else:
+                zone_fill = self.QtGui.QColor(75, 165, 255, 34)
+                zone_border = self.QtGui.QPen(
+                    self.QtGui.QColor(110, 190, 255, 110),
+                    1.0,
+                )
             painter.setPen(zone_border)
             painter.setBrush(zone_fill)
             for zx, zy, zw, zh in feather_zones:
@@ -517,11 +531,17 @@ class InteractionOverlay(object):
         painter.end()
 
     def _paint_slider(self, painter, widget, slider):
-        """Render a Blender Breakdown-style bipolar slider at the bottom of the surface."""
+        """Render a Blender Breakdown-style bipolar or unipolar slider HUD."""
+        mode = str(slider.get("mode") or "bipolar").strip().lower()
+        is_unipolar = mode == "unipolar"
+        subtitle = str(slider.get("subtitle") or "")
+        custom_badges = slider.get("custom_badges") or ()
+
         widget_w = max(1, int(widget.width()))
         widget_h = max(1, int(widget.height()))
-        panel_w = max(240, min(468, widget_w - 24))
-        panel_h = 74
+        max_panel_w = 580 if (is_unipolar or custom_badges) else 468
+        panel_w = max(240, min(max_panel_w, widget_w - 24))
+        panel_h = 88 if subtitle else 74
         panel_x = max(8, int((widget_w - panel_w) * 0.5))
         panel_y = max(8, int(widget_h - panel_h - 16))
 
@@ -532,6 +552,30 @@ class InteractionOverlay(object):
             self.QtCore.Qt, "AlignmentFlag", "AlignVCenter"
         )
         align_center = _enum(self.QtCore.Qt, "AlignmentFlag", "AlignCenter")
+
+        accent_rgba = slider.get("accent_color")
+        if accent_rgba and len(accent_rgba) >= 3:
+            ar, ag, ab = (
+                int(accent_rgba[0]),
+                int(accent_rgba[1]),
+                int(accent_rgba[2]),
+            )
+            accent_fill = self.QtGui.QColor(ar, ag, ab, 210)
+            accent_border = self.QtGui.QColor(
+                min(255, ar + 30),
+                min(255, ag + 30),
+                min(255, ab + 30),
+                245,
+            )
+            accent_text = self.QtGui.QColor(
+                min(255, ar + 45),
+                min(255, ag + 45),
+                min(255, ab + 45),
+            )
+        else:
+            accent_fill = self.QtGui.QColor(71, 114, 179, 235)
+            accent_border = self.QtGui.QColor(102, 152, 224, 240)
+            accent_text = self.QtGui.QColor(139, 184, 255)
 
         # Backdrop capsule
         backdrop_rect = self.QtCore.QRectF(
@@ -550,7 +594,10 @@ class InteractionOverlay(object):
 
         # Right percentage readout
         percent_text = str(slider.get("percent_text") or "0%")
-        factor = max(-1.0, min(1.0, float(slider.get("factor") or 0.0)))
+        if is_unipolar:
+            factor = max(0.0, min(1.0, float(slider.get("factor") or 0.0)))
+        else:
+            factor = max(-1.0, min(1.0, float(slider.get("factor") or 0.0)))
         percent_font = painter.font()
         percent_font.setPointSize(9)
         percent_font.setBold(True)
@@ -559,7 +606,7 @@ class InteractionOverlay(object):
         percent_w = max(44, percent_metrics.horizontalAdvance(percent_text) + 6)
         percent_x = panel_x + panel_w - pad_x - percent_w
         painter.setPen(
-            self.QtGui.QColor(139, 184, 255)
+            accent_text
             if abs(factor) > 0.0001
             else self.QtGui.QColor(238, 238, 238)
         )
@@ -569,7 +616,7 @@ class InteractionOverlay(object):
             percent_text,
         )
 
-        # Optional modifier/numeric badges placed left of percentage readout
+        # Optional modifier/numeric/custom badges placed left of percentage readout
         badges = []
         if slider.get("numeric_text"):
             badges.append(
@@ -582,6 +629,18 @@ class InteractionOverlay(object):
             badges.append(("SNAP", self.QtGui.QColor(94, 148, 224, 225)))
         if slider.get("precision"):
             badges.append(("PRECISION", self.QtGui.QColor(224, 168, 75, 225)))
+        for badge_item in custom_badges:
+            if not badge_item or len(badge_item) < 2:
+                continue
+            label_text, rgba = badge_item[0], badge_item[1]
+            if not label_text:
+                continue
+            color = (
+                self.QtGui.QColor(*rgba)
+                if isinstance(rgba, (tuple, list)) and len(rgba) >= 3
+                else self.QtGui.QColor(140, 190, 240, 225)
+            )
+            badges.append((str(label_text), color))
 
         badge_font = painter.font()
         badge_font.setPointSize(7)
@@ -592,7 +651,7 @@ class InteractionOverlay(object):
         for badge_text, badge_color in badges:
             bw = badge_metrics.horizontalAdvance(badge_text) + 10
             bx = cursor_right - bw
-            if bx < panel_x + pad_x + 110:
+            if bx < panel_x + pad_x + 115:
                 break
             brect = self.QtCore.QRectF(
                 float(bx),
@@ -632,10 +691,38 @@ class InteractionOverlay(object):
             title,
         )
 
+        # Optional telemetry subtitle line (sensitivity, zone count, key count)
+        if subtitle:
+            sub_font = painter.font()
+            sub_font.setPointSize(8)
+            sub_font.setBold(False)
+            painter.setFont(sub_font)
+            painter.setPen(self.QtGui.QColor(186, 196, 210, 230))
+            painter.drawText(
+                self.QtCore.QRect(
+                    panel_x + pad_x,
+                    panel_y + 25,
+                    panel_w - (pad_x * 2),
+                    15,
+                ),
+                align_left,
+                subtitle,
+            )
+
         # Endpoint labels and track layout
         compact = panel_w < 360
-        left_label = "-100%" if compact else str(slider.get("left_label") or "-100%")
-        right_label = "+100%" if compact else str(slider.get("right_label") or "+100%")
+        default_left = "0%" if is_unipolar else "-100%"
+        default_right = "100%" if is_unipolar else "+100%"
+        left_label = (
+            default_left
+            if compact
+            else str(slider.get("left_label") or default_left)
+        )
+        right_label = (
+            default_right
+            if compact
+            else str(slider.get("right_label") or default_right)
+        )
         end_font = painter.font()
         end_font.setPointSize(8)
         end_font.setBold(False)
@@ -644,7 +731,7 @@ class InteractionOverlay(object):
         left_w = end_metrics.horizontalAdvance(left_label) + 4
         right_w = end_metrics.horizontalAdvance(right_label) + 4
 
-        track_y = panel_y + 34
+        track_y = panel_y + (46 if subtitle else 34)
         track_h = 10
         track_x = panel_x + pad_x + left_w + 8
         track_right = panel_x + panel_w - pad_x - right_w - 8
@@ -652,7 +739,7 @@ class InteractionOverlay(object):
 
         painter.setPen(
             self.QtGui.QColor(190, 210, 240)
-            if factor < -0.0001
+            if (not is_unipolar and factor < -0.0001)
             else self.QtGui.QColor(156, 156, 156)
         )
         painter.drawText(
@@ -692,53 +779,87 @@ class InteractionOverlay(object):
         painter.setBrush(self.QtGui.QColor(18, 18, 18, 242))
         painter.drawRoundedRect(track_rect, 3.0, 3.0)
 
-        # Blender-style tick marks across -100%..0%..+100% (every 10%)
-        for step in range(-10, 11):
-            frac = float(step + 10) / 20.0
-            tx = float(track_x) + frac * float(track_w)
-            if step == 0:
-                tick_pen = self.QtGui.QPen(
-                    self.QtGui.QColor(196, 196, 196, 235),
-                    1.5,
+        # Tick marks and active fill bar
+        if is_unipolar:
+            for step in range(0, 11):
+                frac = float(step) / 10.0
+                tx = float(track_x) + frac * float(track_w)
+                if step in (0, 5, 10):
+                    tick_pen = self.QtGui.QPen(
+                        self.QtGui.QColor(145, 145, 145, 215),
+                        1.2 if step == 5 else 1.0,
+                    )
+                    y0 = float(track_y) - 2.5
+                    y1 = float(track_y + track_h) + 2.5
+                else:
+                    tick_pen = self.QtGui.QPen(
+                        self.QtGui.QColor(92, 92, 92, 165),
+                        1.0,
+                    )
+                    y0 = float(track_y) + 1.0
+                    y1 = float(track_y + track_h) - 1.0
+                painter.setPen(tick_pen)
+                painter.drawLine(
+                    self.QtCore.QPointF(tx, y0),
+                    self.QtCore.QPointF(tx, y1),
                 )
-                y0 = float(track_y) - 4.0
-                y1 = float(track_y + track_h) + 4.0
-            elif step in (-10, -5, 5, 10):
-                tick_pen = self.QtGui.QPen(
-                    self.QtGui.QColor(135, 135, 135, 205),
-                    1.0,
-                )
-                y0 = float(track_y) - 2.5
-                y1 = float(track_y + track_h) + 2.5
-            else:
-                tick_pen = self.QtGui.QPen(
-                    self.QtGui.QColor(92, 92, 92, 165),
-                    1.0,
-                )
-                y0 = float(track_y) + 1.0
-                y1 = float(track_y + track_h) - 1.0
-            painter.setPen(tick_pen)
-            painter.drawLine(
-                self.QtCore.QPointF(tx, y0),
-                self.QtCore.QPointF(tx, y1),
-            )
 
-        # Active blue fill radiating from center (0%) to current handle
-        center_x = float(track_x) + (float(track_w) * 0.5)
-        handle_x = float(track_x) + (((factor + 1.0) * 0.5) * float(track_w))
-        fill_span = abs(handle_x - center_x)
-        if fill_span >= 0.75:
-            fill_rect = self.QtCore.QRectF(
-                min(center_x, handle_x),
-                float(track_y) + 1.0,
-                fill_span,
-                float(track_h) - 2.0,
-            )
-            painter.setPen(
-                self.QtGui.QPen(self.QtGui.QColor(102, 152, 224, 240), 1.0)
-            )
-            painter.setBrush(self.QtGui.QColor(71, 114, 179, 235))
-            painter.drawRoundedRect(fill_rect, 2.0, 2.0)
+            handle_x = float(track_x) + (factor * float(track_w))
+            fill_span = handle_x - float(track_x)
+            if fill_span >= 0.75:
+                fill_rect = self.QtCore.QRectF(
+                    float(track_x),
+                    float(track_y) + 1.0,
+                    fill_span,
+                    float(track_h) - 2.0,
+                )
+                painter.setPen(self.QtGui.QPen(accent_border, 1.0))
+                painter.setBrush(accent_fill)
+                painter.drawRoundedRect(fill_rect, 2.0, 2.0)
+        else:
+            for step in range(-10, 11):
+                frac = float(step + 10) / 20.0
+                tx = float(track_x) + frac * float(track_w)
+                if step == 0:
+                    tick_pen = self.QtGui.QPen(
+                        self.QtGui.QColor(196, 196, 196, 235),
+                        1.5,
+                    )
+                    y0 = float(track_y) - 4.0
+                    y1 = float(track_y + track_h) + 4.0
+                elif step in (-10, -5, 5, 10):
+                    tick_pen = self.QtGui.QPen(
+                        self.QtGui.QColor(135, 135, 135, 205),
+                        1.0,
+                    )
+                    y0 = float(track_y) - 2.5
+                    y1 = float(track_y + track_h) + 2.5
+                else:
+                    tick_pen = self.QtGui.QPen(
+                        self.QtGui.QColor(92, 92, 92, 165),
+                        1.0,
+                    )
+                    y0 = float(track_y) + 1.0
+                    y1 = float(track_y + track_h) - 1.0
+                painter.setPen(tick_pen)
+                painter.drawLine(
+                    self.QtCore.QPointF(tx, y0),
+                    self.QtCore.QPointF(tx, y1),
+                )
+
+            center_x = float(track_x) + (float(track_w) * 0.5)
+            handle_x = float(track_x) + (((factor + 1.0) * 0.5) * float(track_w))
+            fill_span = abs(handle_x - center_x)
+            if fill_span >= 0.75:
+                fill_rect = self.QtCore.QRectF(
+                    min(center_x, handle_x),
+                    float(track_y) + 1.0,
+                    fill_span,
+                    float(track_h) - 2.0,
+                )
+                painter.setPen(self.QtGui.QPen(accent_border, 1.0))
+                painter.setBrush(accent_fill)
+                painter.drawRoundedRect(fill_rect, 2.0, 2.0)
 
         # Crisp white handle indicator pill
         handle_rect = self.QtCore.QRectF(
@@ -747,9 +868,7 @@ class InteractionOverlay(object):
             6.0,
             float(track_h) + 6.0,
         )
-        painter.setPen(
-            self.QtGui.QPen(self.QtGui.QColor(71, 114, 179, 255), 1.2)
-        )
+        painter.setPen(self.QtGui.QPen(accent_fill, 1.2))
         painter.setBrush(self.QtGui.QColor(246, 246, 246, 250))
         painter.drawRoundedRect(handle_rect, 2.5, 2.5)
 
@@ -772,7 +891,12 @@ class InteractionOverlay(object):
             except Exception:
                 pass
             painter.drawText(
-                self.QtCore.QRect(panel_x + pad_x, panel_y + 54, hint_w, 14),
+                self.QtCore.QRect(
+                    panel_x + pad_x,
+                    panel_y + (67 if subtitle else 54),
+                    hint_w,
+                    14,
+                ),
                 align_center,
                 hint,
             )

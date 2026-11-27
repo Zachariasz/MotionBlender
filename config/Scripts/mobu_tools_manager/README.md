@@ -12,9 +12,9 @@ detailed lifecycle rules and migration contracts, see the
 
 ## Current scope
 
-The catalog currently contains 74 managed features:
+The catalog currently contains 75 managed features:
 
-- 51 use manager-native modules under `mobu_tools_manager`.
+- 52 use manager-native modules under `mobu_tools_manager`.
 - The remaining 23 entries use the compile-once legacy adapter for scripts that
   have not yet been migrated.
 - Features are grouped under Transform, FCurves, Objects/Scene,
@@ -212,6 +212,7 @@ These catalog entries currently point directly at modules in `features/`:
 | `fcurves.smooth_brush` | tool | `features/fcurve_smooth_brush.py` |
 | `fcurves.flatten_keys` | command (resident hotkey) | `features/fcurve_flatten.py` |
 | `fcurves.warp_curve` | tool (resident hotkey) | `features/fcurve_warp_curve.py` |
+| `fcurves.contact_lock` | command | `features/fcurve_contact_lock.py` |
 | `objects.find_in_hierarchy` | command | `features/find_in_hierarchy.py` |
 | `objects.parent_child_constraint` | command | `features/parent_child_constraint.py` |
 | `objects.parent_child_manage` | command | `features/parent_child_manage.py` |
@@ -410,6 +411,8 @@ precision, `Ctrl` snaps in `10%` increments, `Tab` mirrors the active percent,
 and numeric entry accepts exact signed percentages.
 
 `Shift+W` toggles **FCurve Virtual Warp Curve** (`fcurves.warp_curve`, also available in the FCurves Quick Favorites context menu and the `...` FCurves toolbar menu) exclusively while the pointer is over the FCurves editor. It projects a lightweight 2D control spline directly over visible FCurves—auto-seeding salient extrema with `0.0` initial error and zero key reducing—allowing artists to add (`Ctrl+LMB` / double-click), remove (`Del`/`X`), pin (`P`), and drag handles in both Value (Y) and Time (X) with overshoot-free Fritsch–Carlson PCHIP interpolation and analytical chain-rule derivative preservation. `Enter` commits directly in one balanced undo transaction, `Shift+Enter` commits to a non-destructive native `Additive` animation layer (leaving the base curve untouched), and `Esc` restores the exact starting snapshot.
+
+**Stabilize Contacts (Foot Lock)** (`fcurves.contact_lock`, available in both Viewer and FCurves Quick Favorites (`Q`) and in the FCurves `...` settings toolbar) interactively detects low-velocity contact plateaus on selected models' `Lcl Translation` (and optional `Lcl Rotation` via `R`) curves with airborne swing-apex rejection and smooth anti-pop edge blending. Drag left/right to scale flatten strength (`0%–100%`, with `Shift` `0.1x` precision, `Ctrl` `10%` snap, and numeric `%` input), scroll **Mouse Wheel** to adjust detection aggressiveness (`cm/frame`), press `X`/`Y`/`Z` for 2-state single-axis isolation or `Shift+X`/`Shift+Y`/`Shift+Z` for plane exclusion (e.g. `Shift+Y` locks `XZ` sliding without altering vertical `Y`), press `F` to cycle `Y` target (`Floor Grid Y=0` default, `Zone Min Y`, `Zone Median`, `First Key`), and press `D` to cycle detection scope (`Auto`, `3D`, `Per-Axis`). `LMB`/`Enter` commits in a single undo transaction and `RMB`/`Esc` restores all curves and tangents losslessly.
 
 ### Timeline navigation bindings
 

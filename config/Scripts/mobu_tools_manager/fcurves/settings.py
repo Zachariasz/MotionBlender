@@ -8,6 +8,14 @@ SUPPORTED_BRUSH_MODES = ("2d", "1d_time")
 SUPPORTED_WARP_INTERPOLATIONS = ("pchip", "catmull_rom", "linear")
 SUPPORTED_WARP_COMMIT_MODES = ("direct", "additive_layer")
 SUPPORTED_WARP_SEED_MODES = ("extrema", "uniform")
+SUPPORTED_CONTACT_Y_TARGETS = (
+    "floor_zero",
+    "zone_min",
+    "zone_median",
+    "first_key",
+)
+SUPPORTED_CONTACT_XZ_TARGETS = ("zone_median", "zone_mean", "first_key")
+SUPPORTED_CONTACT_DETECTION_MODES = ("auto", "3d", "per_axis")
 
 DEFAULTS = {
     "feather_window_frames": 6,
@@ -22,6 +30,14 @@ DEFAULTS = {
     "warp_seed_mode": "extrema",
     "warp_max_nodes": 9,
     "warp_show_ghost": True,
+    "contact_sensitivity": 0.6,
+    "contact_y_target": "floor_zero",
+    "contact_floor_y": 0.0,
+    "contact_xz_target": "zone_median",
+    "contact_detection_mode": "auto",
+    "contact_min_frames": 3,
+    "contact_edge_feather_frames": 2,
+    "contact_include_rotation": False,
 }
 
 
@@ -145,6 +161,90 @@ def validate_fcurves_settings(values=None):
         DEFAULTS["warp_show_ghost"],
     )
 
+    try:
+        contact_sensitivity = float(
+            incoming.get(
+                "contact_sensitivity",
+                DEFAULTS["contact_sensitivity"],
+            )
+        )
+    except (TypeError, ValueError):
+        raise ValueError("Contact sensitivity must be a number.")
+    if contact_sensitivity < 0.05 or contact_sensitivity > 20.0:
+        raise ValueError(
+            "Contact sensitivity must be between 0.05 and 20.0 cm/frame."
+        )
+
+    contact_y_target = str(
+        incoming.get("contact_y_target", DEFAULTS["contact_y_target"]) or ""
+    ).strip().lower()
+    if contact_y_target not in SUPPORTED_CONTACT_Y_TARGETS:
+        raise ValueError(
+            "Contact Y target must be 'floor_zero', 'zone_min', 'zone_median', or 'first_key'."
+        )
+
+    try:
+        contact_floor_y = float(
+            incoming.get("contact_floor_y", DEFAULTS["contact_floor_y"])
+        )
+    except (TypeError, ValueError):
+        raise ValueError("Contact floor Y must be a number.")
+    if contact_floor_y < -10000.0 or contact_floor_y > 10000.0:
+        raise ValueError(
+            "Contact floor Y must be between -10000.0 and 10000.0."
+        )
+
+    contact_xz_target = str(
+        incoming.get("contact_xz_target", DEFAULTS["contact_xz_target"]) or ""
+    ).strip().lower()
+    if contact_xz_target not in SUPPORTED_CONTACT_XZ_TARGETS:
+        raise ValueError(
+            "Contact X/Z target must be 'zone_median', 'zone_mean', or 'first_key'."
+        )
+
+    contact_detection_mode = str(
+        incoming.get(
+            "contact_detection_mode",
+            DEFAULTS["contact_detection_mode"],
+        )
+        or ""
+    ).strip().lower()
+    if contact_detection_mode not in SUPPORTED_CONTACT_DETECTION_MODES:
+        raise ValueError(
+            "Contact detection mode must be 'auto', '3d', or 'per_axis'."
+        )
+
+    try:
+        contact_min_frames = int(
+            incoming.get("contact_min_frames", DEFAULTS["contact_min_frames"])
+        )
+    except (TypeError, ValueError):
+        raise ValueError("Contact min frames must be a whole number.")
+    if contact_min_frames < 2 or contact_min_frames > 60:
+        raise ValueError("Contact min frames must be between 2 and 60.")
+
+    try:
+        contact_edge_feather_frames = int(
+            incoming.get(
+                "contact_edge_feather_frames",
+                DEFAULTS["contact_edge_feather_frames"],
+            )
+        )
+    except (TypeError, ValueError):
+        raise ValueError("Contact edge feather frames must be a whole number.")
+    if contact_edge_feather_frames < 0 or contact_edge_feather_frames > 20:
+        raise ValueError(
+            "Contact edge feather frames must be between 0 and 20."
+        )
+
+    contact_include_rotation = _coerce_bool(
+        incoming.get(
+            "contact_include_rotation",
+            DEFAULTS["contact_include_rotation"],
+        ),
+        DEFAULTS["contact_include_rotation"],
+    )
+
     return {
         "feather_window_frames": window_frames,
         "feather_mode": feather_mode,
@@ -158,4 +258,12 @@ def validate_fcurves_settings(values=None):
         "warp_seed_mode": warp_seed_mode,
         "warp_max_nodes": warp_max_nodes,
         "warp_show_ghost": warp_show_ghost,
+        "contact_sensitivity": round(contact_sensitivity, 4),
+        "contact_y_target": contact_y_target,
+        "contact_floor_y": round(contact_floor_y, 4),
+        "contact_xz_target": contact_xz_target,
+        "contact_detection_mode": contact_detection_mode,
+        "contact_min_frames": contact_min_frames,
+        "contact_edge_feather_frames": contact_edge_feather_frames,
+        "contact_include_rotation": contact_include_rotation,
     }

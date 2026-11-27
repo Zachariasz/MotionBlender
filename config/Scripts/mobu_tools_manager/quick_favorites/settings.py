@@ -22,11 +22,12 @@ FCURVE_SYNC_LOOP_FEATURE_ID = "fcurves.sync_loop_tangents"
 FCURVE_FEATHER_FEATURE_ID = "fcurves.feather_neighbors"
 FCURVE_BRUSH_FEATURE_ID = "fcurves.smooth_brush"
 FCURVE_WARP_FEATURE_ID = "fcurves.warp_curve"
+FCURVE_CONTACT_LOCK_FEATURE_ID = "fcurves.contact_lock"
 TIMELINE_MARKER_LABELS_FEATURE_ID = "animation.timeline_marker_labels"
 TIMELINE_ALT_RANGE_FEATURE_ID = "animation.timeline_toggle_alt_range"
 FIND_IN_HIERARCHY_FEATURE_ID = "objects.find_in_hierarchy"
 LEGACY_FCURVE_ADD_KEY_ACTION = "action.fcurve.insert_key"
-SETTINGS_VERSION = 5
+SETTINGS_VERSION = 6
 
 
 DEFAULT_CONTEXTS = {
@@ -46,6 +47,12 @@ DEFAULT_CONTEXTS = {
             "kind": "feature",
             "label": "Camera Follow Selected",
             "target": "objects.lock_camera",
+        },
+        {"kind": "separator"},
+        {
+            "kind": "feature",
+            "label": "Stabilize Contacts",
+            "target": FCURVE_CONTACT_LOCK_FEATURE_ID,
         },
     ],
     CONTEXT_FCURVES: [
@@ -90,6 +97,11 @@ DEFAULT_CONTEXTS = {
             "kind": "feature",
             "label": "Virtual Warp Curve",
             "target": FCURVE_WARP_FEATURE_ID,
+        },
+        {
+            "kind": "feature",
+            "label": "Stabilize Contacts",
+            "target": FCURVE_CONTACT_LOCK_FEATURE_ID,
         },
     ],
     CONTEXT_TIMELINE: [
@@ -221,23 +233,39 @@ def _normalize_entries(entries):
     return normalized
 
 
-def _migrate_viewer_entries(entries):
-    if any(
+def _migrate_viewer_entries(entries, incoming_version=0):
+    if incoming_version < 3 and not any(
         entry.get("kind") == "feature"
         and entry.get("target") == FIND_IN_HIERARCHY_FEATURE_ID
         for entry in entries
     ):
-        return entries
-    inserted = {
-        "kind": "feature",
-        "label": "Find Selected in Hierarchy",
-        "target": FIND_IN_HIERARCHY_FEATURE_ID,
-    }
-    for index, entry in enumerate(entries):
-        if entry.get("kind") == "native_action":
-            entries.insert(index + 1, inserted)
-            return entries
-    entries.insert(0, inserted)
+        inserted = {
+            "kind": "feature",
+            "label": "Find Selected in Hierarchy",
+            "target": FIND_IN_HIERARCHY_FEATURE_ID,
+        }
+        placed = False
+        for index, entry in enumerate(entries):
+            if entry.get("kind") == "native_action":
+                entries.insert(index + 1, inserted)
+                placed = True
+                break
+        if not placed:
+            entries.insert(0, inserted)
+    if incoming_version < 6 and not any(
+        entry.get("kind") == "feature"
+        and entry.get("target") == FCURVE_CONTACT_LOCK_FEATURE_ID
+        for entry in entries
+    ):
+        if entries and entries[-1].get("kind") != "separator":
+            entries.append({"kind": "separator"})
+        entries.append(
+            {
+                "kind": "feature",
+                "label": "Stabilize Contacts",
+                "target": FCURVE_CONTACT_LOCK_FEATURE_ID,
+            }
+        )
     return entries
 
 
@@ -291,6 +319,15 @@ def _migrate_fcurves_entries(entries, incoming_version=0):
                     "target": FCURVE_WARP_FEATURE_ID,
                 }
             )
+    if incoming_version < 6:
+        if FCURVE_CONTACT_LOCK_FEATURE_ID not in existing_targets:
+            additions.append(
+                {
+                    "kind": "feature",
+                    "label": "Stabilize Contacts",
+                    "target": FCURVE_CONTACT_LOCK_FEATURE_ID,
+                }
+            )
     if additions:
         if entries and entries[-1].get("kind") != "separator":
             entries.append({"kind": "separator"})
@@ -320,13 +357,14 @@ def validate_quick_favorites_settings(values=None):
         )
         contexts[context] = _normalize_entries(entries)
     if incoming_version < 3:
-        contexts[CONTEXT_VIEWER] = _migrate_viewer_entries(
-            contexts[CONTEXT_VIEWER]
-        )
         contexts[CONTEXT_TIMELINE] = _migrate_timeline_entries(
             contexts[CONTEXT_TIMELINE]
         )
     if incoming_version < SETTINGS_VERSION:
+        contexts[CONTEXT_VIEWER] = _migrate_viewer_entries(
+            contexts[CONTEXT_VIEWER],
+            incoming_version=incoming_version,
+        )
         contexts[CONTEXT_FCURVES] = _migrate_fcurves_entries(
             contexts[CONTEXT_FCURVES],
             incoming_version=incoming_version,
