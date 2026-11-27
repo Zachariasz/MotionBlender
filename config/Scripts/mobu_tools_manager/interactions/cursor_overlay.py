@@ -478,6 +478,12 @@ class InteractionOverlay(object):
             )
             painter.restore()
 
+        warp_curve = self.status.get("warp_curve")
+        if isinstance(warp_curve, dict):
+            self._paint_warp_curve(painter, widget, warp_curve)
+            painter.end()
+            return
+
         slider = self.status.get("slider")
         if isinstance(slider, dict):
             self._paint_slider(painter, widget, slider)
@@ -767,6 +773,221 @@ class InteractionOverlay(object):
                 pass
             painter.drawText(
                 self.QtCore.QRect(panel_x + pad_x, panel_y + 54, hint_w, 14),
+                align_center,
+                hint,
+            )
+
+    def _paint_warp_curve(self, painter, widget, warp_curve):
+        """Render the 2D Virtual Warp Curve splines, control nodes, and HUD."""
+        curves = warp_curve.get("curves") or ()
+        dash_style = _enum(self.QtCore.Qt, "PenStyle", "DashLine")
+        dot_style = _enum(self.QtCore.Qt, "PenStyle", "DotLine")
+        solid_style = _enum(self.QtCore.Qt, "PenStyle", "SolidLine")
+        no_brush = _enum(self.QtCore.Qt, "BrushStyle", "NoBrush")
+
+        # Draw inactive channels first so the active virtual curve stays on top
+        ordered_curves = sorted(
+            curves,
+            key=lambda item: 1 if item.get("active") else 0,
+        )
+        for curve_data in ordered_curves:
+            is_active = bool(curve_data.get("active"))
+            rgb = curve_data.get("color") or (88, 224, 245)
+            r, g, b = int(rgb[0]), int(rgb[1]), int(rgb[2])
+
+            ghost_pts = curve_data.get("ghost") or ()
+            if len(ghost_pts) >= 2:
+                ghost_path = self.QtGui.QPainterPath()
+                ghost_path.moveTo(float(ghost_pts[0][0]), float(ghost_pts[0][1]))
+                for gx, gy in ghost_pts[1:]:
+                    ghost_path.lineTo(float(gx), float(gy))
+                ghost_pen = self.QtGui.QPen(
+                    self.QtGui.QColor(r, g, b, 95 if is_active else 45),
+                    1.2,
+                    dash_style,
+                )
+                painter.setPen(ghost_pen)
+                painter.setBrush(no_brush)
+                painter.drawPath(ghost_path)
+
+            warped_pts = curve_data.get("warped") or ()
+            if len(warped_pts) >= 2:
+                warp_path = self.QtGui.QPainterPath()
+                warp_path.moveTo(float(warped_pts[0][0]), float(warped_pts[0][1]))
+                for wx, wy in warped_pts[1:]:
+                    warp_path.lineTo(float(wx), float(wy))
+                if is_active:
+                    shadow_pen = self.QtGui.QPen(
+                        self.QtGui.QColor(15, 18, 22, 165),
+                        4.2,
+                        solid_style,
+                    )
+                    painter.setPen(shadow_pen)
+                    painter.setBrush(no_brush)
+                    painter.drawPath(warp_path)
+                main_pen = self.QtGui.QPen(
+                    self.QtGui.QColor(r, g, b, 240 if is_active else 120),
+                    2.2 if is_active else 1.4,
+                    solid_style,
+                )
+                painter.setPen(main_pen)
+                painter.setBrush(no_brush)
+                painter.drawPath(warp_path)
+
+            nodes = curve_data.get("nodes") or ()
+            for node in nodes:
+                nx = float(node.get("x", 0.0))
+                ny = float(node.get("y", 0.0))
+                ox = float(node.get("orig_x", nx))
+                oy = float(node.get("orig_y", ny))
+                pinned = bool(node.get("pinned"))
+                hovered = bool(node.get("hovered"))
+                selected = bool(node.get("selected"))
+                dragging = bool(node.get("dragging"))
+
+                if ((nx - ox) ** 2 + (ny - oy) ** 2) > 2.25:
+                    delta_pen = self.QtGui.QPen(
+                        self.QtGui.QColor(255, 224, 120, 175 if is_active else 85),
+                        1.1,
+                        dot_style,
+                    )
+                    painter.setPen(delta_pen)
+                    painter.drawLine(
+                        self.QtCore.QPointF(ox, oy),
+                        self.QtCore.QPointF(nx, ny),
+                    )
+                    painter.setBrush(
+                        self.QtGui.QColor(r, g, b, 130 if is_active else 60)
+                    )
+                    painter.setPen(
+                        self.QtGui.QPen(self.QtGui.QColor(20, 20, 20, 150), 1.0)
+                    )
+                    painter.drawEllipse(self.QtCore.QPointF(ox, oy), 2.5, 2.5)
+
+                radius = 5.0 if is_active else 3.8
+                if hovered or selected:
+                    radius = 6.5
+                if dragging:
+                    radius = 7.2
+
+                if dragging:
+                    fill = self.QtGui.QColor(255, 214, 72, 250)
+                    border = self.QtGui.QColor(255, 255, 255, 255)
+                elif hovered:
+                    fill = self.QtGui.QColor(255, 240, 150, 245)
+                    border = self.QtGui.QColor(255, 255, 255, 255)
+                elif pinned:
+                    fill = self.QtGui.QColor(170, 178, 190, 220 if is_active else 130)
+                    border = self.QtGui.QColor(35, 38, 42, 240)
+                elif selected:
+                    fill = self.QtGui.QColor(255, 205, 85, 240)
+                    border = self.QtGui.QColor(255, 255, 255, 245)
+                else:
+                    fill = self.QtGui.QColor(r, g, b, 235 if is_active else 145)
+                    border = self.QtGui.QColor(20, 22, 26, 240)
+
+                painter.setPen(
+                    self.QtGui.QPen(
+                        border,
+                        1.8 if (hovered or dragging or selected) else 1.3,
+                    )
+                )
+                painter.setBrush(fill)
+                if pinned:
+                    side = radius * 1.65
+                    painter.drawRect(
+                        self.QtCore.QRectF(
+                            nx - (side * 0.5),
+                            ny - (side * 0.5),
+                            side,
+                            side,
+                        )
+                    )
+                else:
+                    painter.drawEllipse(
+                        self.QtCore.QPointF(nx, ny),
+                        radius,
+                        radius,
+                    )
+
+        # Bottom HUD banner
+        widget_w = max(1, int(widget.width()))
+        widget_h = max(1, int(widget.height()))
+        panel_w = max(320, min(640, widget_w - 24))
+        panel_h = 52
+        panel_x = max(8, int((widget_w - panel_w) * 0.5))
+        panel_y = max(8, int(widget_h - panel_h - 14))
+
+        align_left = _enum(self.QtCore.Qt, "AlignmentFlag", "AlignLeft") | _enum(
+            self.QtCore.Qt, "AlignmentFlag", "AlignVCenter"
+        )
+        align_right = _enum(self.QtCore.Qt, "AlignmentFlag", "AlignRight") | _enum(
+            self.QtCore.Qt, "AlignmentFlag", "AlignVCenter"
+        )
+        align_center = _enum(self.QtCore.Qt, "AlignmentFlag", "AlignCenter")
+
+        painter.setPen(self.QtGui.QPen(self.QtGui.QColor(88, 96, 110, 225), 1.0))
+        painter.setBrush(self.QtGui.QColor(24, 26, 30, 234))
+        painter.drawRoundedRect(
+            self.QtCore.QRectF(
+                float(panel_x),
+                float(panel_y),
+                float(panel_w),
+                float(panel_h),
+            ),
+            7.0,
+            7.0,
+        )
+
+        pad_x = 12
+        title_font = painter.font()
+        title_font.setPointSize(8)
+        title_font.setBold(True)
+        painter.setFont(title_font)
+        painter.setPen(self.QtGui.QColor(240, 244, 248, 250))
+        title = str(warp_curve.get("title") or "Virtual Warp Curve")
+        painter.drawText(
+            self.QtCore.QRect(panel_x + pad_x, panel_y + 6, int(panel_w * 0.52), 18),
+            align_left,
+            title,
+        )
+
+        info_font = painter.font()
+        info_font.setPointSize(8)
+        info_font.setBold(False)
+        painter.setFont(info_font)
+        painter.setPen(self.QtGui.QColor(145, 200, 255, 245))
+        info_text = str(warp_curve.get("info") or "")
+        painter.drawText(
+            self.QtCore.QRect(
+                panel_x + int(panel_w * 0.48),
+                panel_y + 6,
+                int(panel_w * 0.52) - pad_x,
+                18,
+            ),
+            align_right,
+            info_text,
+        )
+
+        hint = str(warp_curve.get("hint") or "")
+        if hint:
+            hint_font = painter.font()
+            hint_font.setPointSize(7)
+            hint_font.setBold(False)
+            painter.setFont(hint_font)
+            painter.setPen(self.QtGui.QColor(156, 162, 172, 225))
+            hint_w = panel_w - (pad_x * 2)
+            try:
+                elide_mode = _enum(self.QtCore.Qt, "TextElideMode", "ElideRight")
+                hint = self.QtGui.QFontMetrics(hint_font).elidedText(
+                    hint,
+                    elide_mode,
+                    hint_w,
+                )
+            except Exception:
+                pass
+            painter.drawText(
+                self.QtCore.QRect(panel_x + pad_x, panel_y + 29, hint_w, 16),
                 align_center,
                 hint,
             )

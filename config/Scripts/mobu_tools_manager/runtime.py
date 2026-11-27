@@ -1429,6 +1429,7 @@ class InputRouter(object):
         self.parent_child_manage_launcher = None
         self.parent_child_key_offset_launcher = None
         self.fcurve_flatten_launcher = None
+        self.fcurve_warp_launcher = None
         self.surface = None
         self._queue = []
         self._drain_scheduled = False
@@ -1733,6 +1734,14 @@ class InputRouter(object):
         current = getattr(self, "fcurve_flatten_launcher", None)
         if callback is None or current is callback:
             self.fcurve_flatten_launcher = None
+
+    def configure_fcurve_warp_launcher(self, callback):
+        self.fcurve_warp_launcher = callback
+
+    def clear_fcurve_warp_launcher(self, callback=None):
+        current = getattr(self, "fcurve_warp_launcher", None)
+        if callback is None or current is callback:
+            self.fcurve_warp_launcher = None
 
     def _update_owner_wheel_mode(self):
         lock = getattr(self, "_native_wheel_lock", None)
@@ -2353,6 +2362,31 @@ class InputRouter(object):
             return False
         return result is not None and result is not False
 
+    def _try_fcurve_warp_launcher(self, event):
+        callback = getattr(self, "fcurve_warp_launcher", None)
+        if not callable(callback):
+            return False
+        payload = self._payload("key_press", event)
+        launch_cursor = getattr(self, "_last_mouse_cursor", None)
+        if launch_cursor is not None:
+            payload["cursor"] = launch_cursor
+        if (
+            payload.get("auto_repeat")
+            or not payload.get("shift")
+            or payload.get("control")
+            or payload.get("alt")
+            or payload.get("meta")
+            or payload.get("keypad")
+            or str(payload.get("key") or "").upper() != "W"
+            or self._shortcut_focus_is_blocked()
+        ):
+            return False
+        try:
+            result = callback(payload)
+        except Exception:
+            return False
+        return result is not None and result is not False
+
     def _try_transform_launcher(self, event):
         callback = getattr(self, "transform_launcher", None)
         if not callable(callback):
@@ -2462,6 +2496,11 @@ class InputRouter(object):
             if (
                 event_type == "key_press"
                 and self._try_fcurve_flatten_launcher(event)
+            ):
+                return True
+            if (
+                event_type == "key_press"
+                and self._try_fcurve_warp_launcher(event)
             ):
                 return True
             if (
@@ -2619,6 +2658,7 @@ class InputRouter(object):
         self.parent_child_manage_launcher = None
         self.parent_child_key_offset_launcher = None
         self.fcurve_flatten_launcher = None
+        self.fcurve_warp_launcher = None
 
 
 class OverlayCoordinator(object):

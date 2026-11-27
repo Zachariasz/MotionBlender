@@ -12,9 +12,9 @@ detailed lifecycle rules and migration contracts, see the
 
 ## Current scope
 
-The catalog currently contains 73 managed features:
+The catalog currently contains 74 managed features:
 
-- 50 use manager-native modules under `mobu_tools_manager`.
+- 51 use manager-native modules under `mobu_tools_manager`.
 - The remaining 23 entries use the compile-once legacy adapter for scripts that
   have not yet been migrated.
 - Features are grouped under Transform, FCurves, Objects/Scene,
@@ -211,6 +211,7 @@ These catalog entries currently point directly at modules in `features/`:
 | `fcurves.feather_neighbors` | command | `features/fcurve_feather_neighbors.py` |
 | `fcurves.smooth_brush` | tool | `features/fcurve_smooth_brush.py` |
 | `fcurves.flatten_keys` | command (resident hotkey) | `features/fcurve_flatten.py` |
+| `fcurves.warp_curve` | tool (resident hotkey) | `features/fcurve_warp_curve.py` |
 | `objects.find_in_hierarchy` | command | `features/find_in_hierarchy.py` |
 | `objects.parent_child_constraint` | command | `features/parent_child_constraint.py` |
 | `objects.parent_child_manage` | command | `features/parent_child_manage.py` |
@@ -407,6 +408,8 @@ smoothly flatten to `0°` while preserving outer boundary handles. Returning to
 modes, and selection; `Shift` (after releasing the launch chord) enables `0.1x`
 precision, `Ctrl` snaps in `10%` increments, `Tab` mirrors the active percent,
 and numeric entry accepts exact signed percentages.
+
+`Shift+W` toggles **FCurve Virtual Warp Curve** (`fcurves.warp_curve`, also available in the FCurves Quick Favorites context menu and the `...` FCurves toolbar menu) exclusively while the pointer is over the FCurves editor. It projects a lightweight 2D control spline directly over visible FCurves—auto-seeding salient extrema with `0.0` initial error and zero key reducing—allowing artists to add (`Ctrl+LMB` / double-click), remove (`Del`/`X`), pin (`P`), and drag handles in both Value (Y) and Time (X) with overshoot-free Fritsch–Carlson PCHIP interpolation and analytical chain-rule derivative preservation. `Enter` commits directly in one balanced undo transaction, `Shift+Enter` commits to a non-destructive native `Additive` animation layer (leaving the base curve untouched), and `Esc` restores the exact starting snapshot.
 
 ### Timeline navigation bindings
 

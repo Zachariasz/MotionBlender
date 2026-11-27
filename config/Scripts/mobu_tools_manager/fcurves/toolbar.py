@@ -17,6 +17,7 @@ SETTINGS_BUTTON_OBJECT_NAME = "mobu_tools_manager_fcurves_settings"
 SETTINGS_MENU_OBJECT_NAME = "mobu_tools_manager_fcurves_settings_menu"
 FEATHER_FEATURE_ID = "fcurves.feather_neighbors"
 BRUSH_FEATURE_ID = "fcurves.smooth_brush"
+WARP_FEATURE_ID = "fcurves.warp_curve"
 
 HOST_ACCESSIBLE_NAME = "FCurvePropertyView"
 ROW_ACCESSIBLE_NAME = "TopPanel"
@@ -159,6 +160,11 @@ class FCurvesToolbarController(QtCore.QObject):
         self.brush_radius_input = None
         self.brush_strength_input = None
         self.brush_mode_combo = None
+        self.warp_interp_combo = None
+        self.warp_commit_combo = None
+        self.warp_seed_combo = None
+        self.warp_max_nodes_input = None
+        self.warp_ghost_check = None
 
         self.retry_timer = QtCore.QTimer(self)
         self.retry_timer.setSingleShot(True)
@@ -276,6 +282,11 @@ class FCurvesToolbarController(QtCore.QObject):
         self.brush_radius_input = None
         self.brush_strength_input = None
         self.brush_mode_combo = None
+        self.warp_interp_combo = None
+        self.warp_commit_combo = None
+        self.warp_seed_combo = None
+        self.warp_max_nodes_input = None
+        self.warp_ghost_check = None
         if not _valid(container):
             return
         try:
@@ -418,6 +429,54 @@ class FCurvesToolbarController(QtCore.QObject):
 
         root_layout.addWidget(brush_group)
 
+        # --- Virtual Warp Curve Section ---
+        warp_group = QtWidgets.QGroupBox("Virtual Warp Curve (Shift+W)", panel)
+        warp_form = QtWidgets.QFormLayout(warp_group)
+        warp_form.setContentsMargins(8, 10, 8, 8)
+        warp_form.setSpacing(6)
+
+        warp_interp_combo = QtWidgets.QComboBox(warp_group)
+        warp_interp_combo.addItem("PCHIP (No Overshoot)", "pchip")
+        warp_interp_combo.addItem("Catmull-Rom (Arc)", "catmull_rom")
+        warp_interp_combo.addItem("Linear", "linear")
+        warp_interp_combo.currentIndexChanged.connect(self._commit_settings)
+        warp_form.addRow("Spline:", warp_interp_combo)
+
+        warp_seed_combo = QtWidgets.QComboBox(warp_group)
+        warp_seed_combo.addItem("Auto Extrema", "extrema")
+        warp_seed_combo.addItem("Uniform", "uniform")
+        warp_seed_combo.currentIndexChanged.connect(self._commit_settings)
+        warp_form.addRow("Initial Pts:", warp_seed_combo)
+
+        warp_max_nodes_spin = QtWidgets.QSpinBox(warp_group)
+        warp_max_nodes_spin.setRange(2, 25)
+        warp_max_nodes_spin.setSingleStep(1)
+        warp_max_nodes_spin.valueChanged.connect(self._commit_settings)
+        warp_form.addRow("Max Points:", warp_max_nodes_spin)
+
+        warp_commit_combo = QtWidgets.QComboBox(warp_group)
+        warp_commit_combo.addItem("Direct (Single Undo)", "direct")
+        warp_commit_combo.addItem("Additive Layer", "additive_layer")
+        warp_commit_combo.currentIndexChanged.connect(self._commit_settings)
+        warp_form.addRow("Commit:", warp_commit_combo)
+
+        warp_ghost_check = QtWidgets.QCheckBox(
+            "Show Original Ghost Curve",
+            warp_group,
+        )
+        warp_ghost_check.toggled.connect(self._commit_settings)
+        warp_form.addRow(warp_ghost_check)
+
+        run_warp_btn = QtWidgets.QPushButton(
+            "Toggle Virtual Warp Curve",
+            warp_group,
+        )
+        run_warp_btn.setFocusPolicy(_qt_value("NoFocus", "FocusPolicy"))
+        run_warp_btn.clicked.connect(self._run_warp)
+        warp_form.addRow(run_warp_btn)
+
+        root_layout.addWidget(warp_group)
+
         widget_action = QtWidgets.QWidgetAction(menu)
         widget_action.setDefaultWidget(panel)
         menu.addAction(widget_action)
@@ -429,6 +488,11 @@ class FCurvesToolbarController(QtCore.QObject):
         self.brush_radius_input = radius_spin
         self.brush_strength_input = strength_spin
         self.brush_mode_combo = brush_mode_combo
+        self.warp_interp_combo = warp_interp_combo
+        self.warp_commit_combo = warp_commit_combo
+        self.warp_seed_combo = warp_seed_combo
+        self.warp_max_nodes_input = warp_max_nodes_spin
+        self.warp_ghost_check = warp_ghost_check
         return menu
 
     def _current_settings(self):
@@ -465,6 +529,32 @@ class FCurvesToolbarController(QtCore.QObject):
             )
             if brush_mode_index >= 0:
                 self.brush_mode_combo.setCurrentIndex(brush_mode_index)
+            if _valid(self.warp_interp_combo):
+                idx = self.warp_interp_combo.findData(
+                    str(values["warp_interpolation"])
+                )
+                if idx >= 0:
+                    self.warp_interp_combo.setCurrentIndex(idx)
+            if _valid(self.warp_seed_combo):
+                idx = self.warp_seed_combo.findData(
+                    str(values["warp_seed_mode"])
+                )
+                if idx >= 0:
+                    self.warp_seed_combo.setCurrentIndex(idx)
+            if _valid(self.warp_max_nodes_input):
+                self.warp_max_nodes_input.setValue(
+                    int(values["warp_max_nodes"])
+                )
+            if _valid(self.warp_commit_combo):
+                idx = self.warp_commit_combo.findData(
+                    str(values["warp_commit_mode"])
+                )
+                if idx >= 0:
+                    self.warp_commit_combo.setCurrentIndex(idx)
+            if _valid(self.warp_ghost_check):
+                self.warp_ghost_check.setChecked(
+                    bool(values["warp_show_ghost"])
+                )
         finally:
             self._syncing_ui = False
 
@@ -483,6 +573,24 @@ class FCurvesToolbarController(QtCore.QObject):
             "brush_strength": float(self.brush_strength_input.value()),
             "brush_mode": str(self.brush_mode_combo.currentData() or "2d"),
         }
+        if _valid(self.warp_interp_combo):
+            payload["warp_interpolation"] = str(
+                self.warp_interp_combo.currentData() or "pchip"
+            )
+        if _valid(self.warp_seed_combo):
+            payload["warp_seed_mode"] = str(
+                self.warp_seed_combo.currentData() or "extrema"
+            )
+        if _valid(self.warp_max_nodes_input):
+            payload["warp_max_nodes"] = int(self.warp_max_nodes_input.value())
+        if _valid(self.warp_commit_combo):
+            payload["warp_commit_mode"] = str(
+                self.warp_commit_combo.currentData() or "direct"
+            )
+        if _valid(self.warp_ghost_check):
+            payload["warp_show_ghost"] = bool(
+                self.warp_ghost_check.isChecked()
+            )
         updater = getattr(self.manager, "update_fcurves_settings", None)
         if callable(updater):
             try:
@@ -499,6 +607,11 @@ class FCurvesToolbarController(QtCore.QObject):
         if _valid(self.settings_menu):
             self.settings_menu.hide()
         self.manager.dispatch(BRUSH_FEATURE_ID)
+
+    def _run_warp(self):
+        if _valid(self.settings_menu):
+            self.settings_menu.hide()
+        self.manager.dispatch(WARP_FEATURE_ID)
 
     def _position_controls(self, snapshot):
         container = self.container

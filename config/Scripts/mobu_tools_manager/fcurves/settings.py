@@ -5,6 +5,9 @@ from __future__ import absolute_import
 
 SUPPORTED_FEATHER_MODES = ("bridge", "relax")
 SUPPORTED_BRUSH_MODES = ("2d", "1d_time")
+SUPPORTED_WARP_INTERPOLATIONS = ("pchip", "catmull_rom", "linear")
+SUPPORTED_WARP_COMMIT_MODES = ("direct", "additive_layer")
+SUPPORTED_WARP_SEED_MODES = ("extrema", "uniform")
 
 DEFAULTS = {
     "feather_window_frames": 6,
@@ -14,6 +17,11 @@ DEFAULTS = {
     "brush_strength": 0.35,
     "brush_lock_selected": True,
     "brush_mode": "2d",
+    "warp_interpolation": "pchip",
+    "warp_commit_mode": "direct",
+    "warp_seed_mode": "extrema",
+    "warp_max_nodes": 9,
+    "warp_show_ghost": True,
 }
 
 
@@ -101,6 +109,42 @@ def validate_fcurves_settings(values=None):
     if brush_mode not in SUPPORTED_BRUSH_MODES:
         raise ValueError("Brush mode must be '2d' or '1d_time'.")
 
+    warp_interpolation = str(
+        incoming.get("warp_interpolation", DEFAULTS["warp_interpolation"]) or ""
+    ).strip().lower()
+    if warp_interpolation not in SUPPORTED_WARP_INTERPOLATIONS:
+        raise ValueError(
+            "Warp interpolation must be 'pchip', 'catmull_rom', or 'linear'."
+        )
+
+    warp_commit_mode = str(
+        incoming.get("warp_commit_mode", DEFAULTS["warp_commit_mode"]) or ""
+    ).strip().lower()
+    if warp_commit_mode not in SUPPORTED_WARP_COMMIT_MODES:
+        raise ValueError(
+            "Warp commit mode must be 'direct' or 'additive_layer'."
+        )
+
+    warp_seed_mode = str(
+        incoming.get("warp_seed_mode", DEFAULTS["warp_seed_mode"]) or ""
+    ).strip().lower()
+    if warp_seed_mode not in SUPPORTED_WARP_SEED_MODES:
+        raise ValueError("Warp seed mode must be 'extrema' or 'uniform'.")
+
+    try:
+        warp_max_nodes = int(
+            incoming.get("warp_max_nodes", DEFAULTS["warp_max_nodes"])
+        )
+    except (TypeError, ValueError):
+        raise ValueError("Warp max nodes must be a whole number.")
+    if warp_max_nodes < 2 or warp_max_nodes > 25:
+        raise ValueError("Warp max nodes must be between 2 and 25.")
+
+    warp_show_ghost = _coerce_bool(
+        incoming.get("warp_show_ghost", DEFAULTS["warp_show_ghost"]),
+        DEFAULTS["warp_show_ghost"],
+    )
+
     return {
         "feather_window_frames": window_frames,
         "feather_mode": feather_mode,
@@ -109,4 +153,9 @@ def validate_fcurves_settings(values=None):
         "brush_strength": round(brush_strength, 4),
         "brush_lock_selected": brush_lock_selected,
         "brush_mode": brush_mode,
+        "warp_interpolation": warp_interpolation,
+        "warp_commit_mode": warp_commit_mode,
+        "warp_seed_mode": warp_seed_mode,
+        "warp_max_nodes": warp_max_nodes,
+        "warp_show_ghost": warp_show_ghost,
     }
