@@ -290,16 +290,63 @@ class FCurveMutationService(object):
             return False
         self._validate_collisions(targets)
         for curve, states in self.by_curve.items():
+            changed_states = [
+                state
+                for state in states
+                if int(targets[state][0]) != int(state.current_time)
+                or abs(float(targets[state][1]) - float(state.current_value))
+                > 0.0000001
+            ]
+            if not changed_states:
+                continue
+            time_changed_states = [
+                state
+                for state in changed_states
+                if int(targets[state][0]) != int(state.current_time)
+            ]
+            # Check if any key time edit crosses another key on this curve;
+            # if so, resolve indices per time edit so re-sorting never shifts
+            # subsequent keys out from under cached indices.
+            all_current_times = [int(state.current_time) for state in states]
+            all_current_times.extend(self.unselected_times.get(curve, ()))
+            crossed = False
+            if time_changed_states:
+                min_t = min(
+                    min(int(state.current_time), int(targets[state][0]))
+                    for state in time_changed_states
+                )
+                max_t = max(
+                    max(int(state.current_time), int(targets[state][0]))
+                    for state in time_changed_states
+                )
+                if len(time_changed_states) > 1:
+                    by_cur = sorted(
+                        time_changed_states,
+                        key=lambda s: int(s.current_time),
+                    )
+                    for idx in range(len(by_cur) - 1):
+                        if targets[by_cur[idx]][0] > targets[by_cur[idx + 1]][0]:
+                            crossed = True
+                            break
+                if not crossed:
+                    moving_set = set(int(s.current_time) for s in time_changed_states)
+                    for t_val in all_current_times:
+                        if t_val in moving_set:
+                            continue
+                        if min_t <= t_val <= max_t:
+                            crossed = True
+                            break
+
             moving_right = sum(
                 targets[state][0] - state.current_time
-                for state in states
+                for state in time_changed_states
             ) > 0
-            ordered = sorted(
-                states,
+            ordered_time = sorted(
+                time_changed_states,
                 key=lambda state: state.current_time,
                 reverse=moving_right,
             )
-            indices = self._resolve_indices(curve, states)
+            indices = self._resolve_indices(curve, changed_states)
             began = False
             try:
                 try:
@@ -311,26 +358,35 @@ class FCurveMutationService(object):
                         began = True
                     except Exception:
                         pass
-                # Set the value before retiming while the batched index is
-                # known.  Directional ordering keeps every not-yet-edited
-                # selected index stable when KeySetTime re-sorts the curve.
-                for snapshot in ordered:
+                # Set values first while batched indices are valid.
+                for snapshot in changed_states:
+                    target_val = targets[snapshot][1]
+                    if (
+                        abs(float(target_val) - float(snapshot.current_value))
+                        <= 0.0000001
+                    ):
+                        continue
                     index = indices[snapshot]
                     try:
-                        curve.KeySetValue(index, targets[snapshot][1])
+                        curve.KeySetValue(index, target_val)
                     except Exception:
-                        curve.Keys[index].Value = targets[snapshot][1]
+                        curve.Keys[index].Value = target_val
+                    snapshot.current_value = target_val
+                for snapshot in ordered_time:
+                    index = (
+                        self.resolve_index(snapshot)
+                        if crossed
+                        else indices[snapshot]
+                    )
+                    target_time = targets[snapshot][0]
                     try:
                         curve.KeySetTime(
                             index,
-                            FBTime(targets[snapshot][0]),
+                            FBTime(target_time),
                         )
                     except Exception:
-                        curve.Keys[index].Time = FBTime(
-                            targets[snapshot][0]
-                        )
-                    snapshot.current_time = targets[snapshot][0]
-                    snapshot.current_value = targets[snapshot][1]
+                        curve.Keys[index].Time = FBTime(target_time)
+                    snapshot.current_time = target_time
             finally:
                 if began:
                     try:
@@ -342,7 +398,10 @@ class FCurveMutationService(object):
                             pass
                 # MotionBuilder may invalidate key wrappers and clear their
                 # selected state while finalizing a retime operation.
-                self._restore_selection(curve, states)
+                self._restore_selection(
+                    curve,
+                    states if time_changed_states else changed_states,
+                )
         return True
 
     def restore(self):

@@ -153,6 +153,7 @@ class TangentMutationService(object):
         self.original_weight_modes = {}
         self.original_curve_tcb = {}
         self.weight_prepared_curves = set()
+        self.weight_prepared_keys = set()
         self.weight_mode_dirty_curves = set()
         self.prepared = False
         for snapshot in self.snapshots:
@@ -194,7 +195,9 @@ class TangentMutationService(object):
         """Avoid entering native tangent edit mode for an identity preview."""
         side = str(side).lower()
         for snapshot in self.snapshots:
-            target = targets[snapshot]
+            target = targets.get(snapshot)
+            if target is None:
+                continue
             if side in ("both", "left") and (
                 self._changed(
                     target["left_weight"],
@@ -247,10 +250,14 @@ class TangentMutationService(object):
 
         key_count = len(curve.Keys)
         for snapshot in states:
+            if snapshot in self.weight_prepared_keys:
+                continue
+            target = targets.get(snapshot)
+            if target is None:
+                continue
             index = self.key_mutation.resolve_index(
                 snapshot.key_snapshot
             )
-            target = targets[snapshot]
             right_changed = side in ("both", "right") and self._changed(
                 target["right_weight"],
                 snapshot.current_right_weight,
@@ -261,8 +268,10 @@ class TangentMutationService(object):
             )
             if right_changed and index < key_count - 1:
                 update(index)[0] = True
+                self.weight_prepared_keys.add(snapshot)
             if left_changed and index > 0:
                 update(index - 1)[1] = True
+                self.weight_prepared_keys.add(snapshot)
         for index, sides in updates.items():
             curve.KeySetTangentWeightMode(
                 index,
@@ -329,6 +338,66 @@ class TangentMutationService(object):
         )
         snapshot.manual_prepared = True
 
+    def _matches_original(self, snapshot, target):
+        return (
+            not self._changed(
+                target["left_derivative"],
+                snapshot.original_left_derivative,
+            )
+            and not self._changed(
+                target["right_derivative"],
+                snapshot.original_right_derivative,
+            )
+            and not self._changed(
+                target["left_weight"],
+                snapshot.original_left_weight,
+            )
+            and not self._changed(
+                target["right_weight"],
+                snapshot.original_right_weight,
+            )
+        )
+
+    def _restore_snapshot_in_curve(self, curve, snapshot, index, tangent_mode_enum):
+        curve.KeySetTangentMode(
+            index,
+            tangent_mode_enum.kFBTangentModeBreak,
+        )
+        curve.KeySetTangentBreak(index, True)
+        curve.KeySetLeftDerivative(
+            index,
+            snapshot.original_left_derivative,
+        )
+        curve.KeySetRightDerivative(
+            index,
+            snapshot.original_right_derivative,
+        )
+        if snapshot in self.weight_prepared_keys or curve in self.weight_prepared_curves:
+            curve.KeySetLeftTangentWeight(
+                index,
+                snapshot.original_left_weight,
+            )
+            curve.KeySetRightTangentWeight(
+                index,
+                snapshot.original_right_weight,
+            )
+            modes = self.original_weight_modes.get(curve, ())
+            if 0 <= index < len(modes) and modes[index] is not None:
+                curve.KeySetTangentWeightMode(index, modes[index])
+        for setter_name, value in snapshot.optional_attributes.values():
+            try:
+                getattr(curve, setter_name)(index, value)
+            except Exception:
+                pass
+        curve.KeySetTangentBreak(index, snapshot.original_tangent_break)
+        curve.KeySetTangentMode(index, snapshot.original_tangent_mode)
+        snapshot.current_left_derivative = snapshot.original_left_derivative
+        snapshot.current_right_derivative = snapshot.original_right_derivative
+        snapshot.current_left_weight = snapshot.original_left_weight
+        snapshot.current_right_weight = snapshot.original_right_weight
+        snapshot.independent_edit = False
+        snapshot.manual_prepared = False
+
     def apply(self, targets, side):
         side = str(side).lower()
         if not self._targets_changed(targets, side):
@@ -347,7 +416,7 @@ class TangentMutationService(object):
                         began = True
                     except Exception:
                         pass
-                if curve not in self.weight_prepared_curves:
+                if any(s not in self.weight_prepared_keys for s in states):
                     if self._prepare_curve(
                         curve,
                         states,
@@ -357,10 +426,9 @@ class TangentMutationService(object):
                     ):
                         self.weight_prepared_curves.add(curve)
                 for snapshot in states:
-                    index = self.key_mutation.resolve_index(
-                        snapshot.key_snapshot
-                    )
-                    target = targets[snapshot]
+                    target = targets.get(snapshot)
+                    if target is None:
+                        continue
                     left_weight_changed = (
                         side in ("both", "left")
                         and self._changed(
@@ -397,6 +465,22 @@ class TangentMutationService(object):
                         right_weight_changed
                         or right_derivative_changed
                     )
+                    if not (left_changed or right_changed):
+                        continue
+                    index = self.key_mutation.resolve_index(
+                        snapshot.key_snapshot
+                    )
+                    if (
+                        (snapshot.manual_prepared or snapshot.independent_edit)
+                        and self._matches_original(snapshot, target)
+                    ):
+                        self._restore_snapshot_in_curve(
+                            curve,
+                            snapshot,
+                            index,
+                            FBTangentMode,
+                        )
+                        continue
                     if (
                         side != "both"
                         and (left_changed or right_changed)
@@ -464,9 +548,42 @@ class TangentMutationService(object):
         return True
 
     def restore(self):
+        if not self.prepared:
+            return
         from pyfbsdk import FBTangentMode, FBTangentWeightMode
 
         for curve, states in self.by_curve.items():
+            dirty_states = [
+                snapshot
+                for snapshot in states
+                if (
+                    snapshot.manual_prepared
+                    or snapshot.independent_edit
+                    or snapshot in self.weight_prepared_keys
+                    or self._changed(
+                        snapshot.current_left_derivative,
+                        snapshot.original_left_derivative,
+                    )
+                    or self._changed(
+                        snapshot.current_right_derivative,
+                        snapshot.original_right_derivative,
+                    )
+                    or self._changed(
+                        snapshot.current_left_weight,
+                        snapshot.original_left_weight,
+                    )
+                    or self._changed(
+                        snapshot.current_right_weight,
+                        snapshot.original_right_weight,
+                    )
+                )
+            ]
+            if (
+                not dirty_states
+                and curve not in self.weight_prepared_curves
+                and curve not in self.weight_mode_dirty_curves
+            ):
+                continue
             began = False
             try:
                 try:
@@ -485,7 +602,7 @@ class TangentMutationService(object):
                             snapshot.key_snapshot
                         ),
                     )
-                    for snapshot in states
+                    for snapshot in dirty_states
                 ]
                 # Make every selected key independent before writing either
                 # handle. This prevents a linked write from overwriting the
@@ -584,4 +701,5 @@ class TangentMutationService(object):
                             pass
         self.prepared = False
         self.weight_prepared_curves = set()
+        self.weight_prepared_keys = set()
         self.weight_mode_dirty_curves = set()

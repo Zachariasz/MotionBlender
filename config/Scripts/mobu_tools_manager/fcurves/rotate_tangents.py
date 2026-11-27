@@ -5,8 +5,15 @@ from __future__ import absolute_import
 import math
 
 from .discovery import displayed_curve_records
+from .falloff import (
+    adjust_falloff_radius,
+    build_falloff_overlay_zones,
+    capture_falloff_keys,
+    persist_falloff_radius,
+    resolve_initial_falloff_radius,
+    sync_native_falloff_radius,
+)
 from .mutation import FCurveMutationService
-from .snapshots import capture_selected_keys
 from .tangents import (
     TangentMutationService,
     capture_tangents,
@@ -28,6 +35,16 @@ def _widget_global_rect(widget):
         int(rect.width()),
         int(rect.height()),
     )
+
+
+def _frame_ticks(context):
+    try:
+        mode = context.player_control.GetTransportFps()
+        from pyfbsdk import FBTime
+
+        return max(1, abs(int(FBTime(0, 0, 0, 1, 0, mode).Get())))
+    except Exception:
+        return 1
 
 
 def _median(values):
@@ -77,7 +94,13 @@ class FCurveTangentRotateStrategy(object):
         self.constraint = TangentConstraint()
         self.records = ()
         self.key_snapshots = ()
+        self.selected_key_snapshots = ()
         self.snapshots = ()
+        self.selected_snapshots = ()
+        self.falloff = None
+        self.initial_falloff_radius = 0.0
+        self.falloff_radius = 0.0
+        self._wheel_remainder = 0.0
         self.key_mutation = None
         self.mutation = None
         self.transform = None
@@ -94,21 +117,41 @@ class FCurveTangentRotateStrategy(object):
         from pyfbsdk import FBInterpolation, FBTime
 
         self.records = displayed_curve_records(self.context)
-        selected = capture_selected_keys(self.records)
+        frame_ticks = _frame_ticks(self.context)
+        self.falloff = capture_falloff_keys(self.records, frame_ticks)
         self.key_snapshots = tuple(
             snapshot
-            for snapshot in selected
+            for snapshot in self.falloff.all_snapshots
             if snapshot.curve.KeyGetInterpolation(
                 snapshot.original_index
             )
             == FBInterpolation.kFBInterpolationCubic
         )
-        if not self.key_snapshots or any(
+        selected_set = set(self.falloff.selected_snapshots)
+        self.selected_key_snapshots = tuple(
+            snapshot
+            for snapshot in self.key_snapshots
+            if snapshot in selected_set
+        )
+        if not self.selected_key_snapshots or any(
             snapshot.property is None for snapshot in self.key_snapshots
         ):
             return False
+        self.initial_falloff_radius = resolve_initial_falloff_radius(
+            self.context,
+            surface=self.widget,
+        )
+        self.falloff_radius = self.initial_falloff_radius
         self.snapshots = capture_tangents(self.key_snapshots)
         if not self.snapshots:
+            return False
+        selected_key_set = set(self.selected_key_snapshots)
+        self.selected_snapshots = tuple(
+            snapshot
+            for snapshot in self.snapshots
+            if snapshot.key_snapshot in selected_key_set
+        )
+        if not self.selected_snapshots:
             return False
         self.key_mutation = FCurveMutationService(self.key_snapshots)
         self.mutation = TangentMutationService(
@@ -119,7 +162,7 @@ class FCurveTangentRotateStrategy(object):
             self.context,
             self.widget,
             self.records,
-            self.key_snapshots,
+            self.selected_key_snapshots,
         )
         self._overlay_geometry = _widget_global_rect(self.widget)
         rect = self._overlay_geometry
@@ -128,7 +171,7 @@ class FCurveTangentRotateStrategy(object):
                 snapshot.original_time,
                 snapshot.original_value,
             )
-            for snapshot in self.key_snapshots
+            for snapshot in self.selected_key_snapshots
         ]
         self.center = (
             rect[0] + _median(point[0] for point in points),
@@ -186,6 +229,20 @@ class FCurveTangentRotateStrategy(object):
         self.segment_angle = 0.0
         self.last_pointer_angle = None
 
+    def handle_wheel(self, session, payload):
+        del session
+        updated, remainder, changed = adjust_falloff_radius(
+            self.falloff_radius,
+            payload.get("wheel_delta"),
+            self._wheel_remainder,
+            control=bool(payload.get("control")),
+            shift=bool(payload.get("shift")),
+        )
+        self._wheel_remainder = remainder
+        if changed:
+            self.falloff_radius = updated
+        return changed
+
     def input_signature(self, session, payload):
         cursor = payload.get(
             "cursor",
@@ -198,6 +255,7 @@ class FCurveTangentRotateStrategy(object):
             session.snap_active,
             session.numeric.text,
             self.side,
+            round(float(getattr(self, "falloff_radius", 0.0)), 3),
         )
 
     def handles_key(self, session, payload):
@@ -239,18 +297,32 @@ class FCurveTangentRotateStrategy(object):
 
     def _targets(self, angle):
         targets = {}
+        falloff = getattr(self, "falloff", None)
+        radius = float(getattr(self, "falloff_radius", 0.0))
         for snapshot in self.snapshots:
-            targets[snapshot] = {
-                "left_derivative": rotate_tangent_angle(
+            weight = (
+                1.0
+                if falloff is None
+                else falloff.weight_for(snapshot.key_snapshot, radius)
+            )
+            eff_angle = float(angle) * weight
+            if abs(eff_angle) <= 1e-9:
+                left_deriv = snapshot.original_left_derivative
+                right_deriv = snapshot.original_right_derivative
+            else:
+                left_deriv = rotate_tangent_angle(
                     snapshot.original_left_derivative,
-                    angle,
+                    eff_angle,
                     self.derivative_scale,
-                ),
-                "right_derivative": rotate_tangent_angle(
+                )
+                right_deriv = rotate_tangent_angle(
                     snapshot.original_right_derivative,
-                    angle,
+                    eff_angle,
                     self.derivative_scale,
-                ),
+                )
+            targets[snapshot] = {
+                "left_derivative": left_deriv,
+                "right_derivative": right_deriv,
                 "left_weight": snapshot.original_left_weight,
                 "right_weight": snapshot.original_right_weight,
             }
@@ -271,11 +343,21 @@ class FCurveTangentRotateStrategy(object):
             pass
 
     def commit(self, session):
+        del session
+        persist_falloff_radius(self.falloff_radius)
+        sync_native_falloff_radius(
+            self.falloff_radius,
+            surface=self.widget,
+        )
         return None
 
     def cancel(self, session):
+        del session
         if self.mutation is not None:
             self.mutation.restore()
+        self.falloff_radius = float(
+            getattr(self, "initial_falloff_radius", 0.0)
+        )
         self.context.evaluation.request()
         try:
             self.widget.update()
@@ -289,30 +371,43 @@ class FCurveTangentRotateStrategy(object):
         rect_x, rect_y, _width, _height = self.overlay_rect()
         cursor = session.context.input.cursor_position()
         cursor_angle = _pointer_angle(self.center, cursor)
+        pool = getattr(self, "selected_snapshots", ()) or self.snapshots
         left = sum(
             tangent_angle_degrees(
                 snapshot.current_left_derivative,
                 self.derivative_scale,
             )
-            for snapshot in self.snapshots
-        ) / float(len(self.snapshots))
+            for snapshot in pool
+        ) / float(len(pool))
         right = sum(
             tangent_angle_degrees(
                 snapshot.current_right_derivative,
                 self.derivative_scale,
             )
-            for snapshot in self.snapshots
-        ) / float(len(self.snapshots))
+            for snapshot in pool
+        ) / float(len(pool))
+        text = "Rotate tangents %+.3f deg | %s | L %+.3f  R %+.3f" % (
+            self.current_angle,
+            self.side.title(),
+            left,
+            right,
+        )
+        radius = float(getattr(self, "falloff_radius", 0.0))
+        if radius > 0.0:
+            text += " | Falloff %.2ff" % radius
+        else:
+            text += " | Falloff OFF"
+        falloff_zones = ()
+        falloff = getattr(self, "falloff", None)
+        if falloff is not None and radius > 0.0 and self.transform is not None:
+            falloff_zones = build_falloff_overlay_zones(
+                self.transform,
+                falloff.selected_times,
+                radius,
+                self.transform.frame_ticks,
+            )
         return {
-            "text": (
-                "Rotate tangents %+.3f deg | %s | L %+.3f  R %+.3f"
-                % (
-                    self.current_angle,
-                    self.side.title(),
-                    left,
-                    right,
-                )
-            ),
+            "text": text,
             "radial_line": (
                 (self.center[0] - rect_x, self.center[1] - rect_y),
                 (cursor[0] - rect_x, cursor[1] - rect_y),
@@ -325,5 +420,6 @@ class FCurveTangentRotateStrategy(object):
                 0.0 if cursor_angle is None else cursor_angle
             ),
             "cursor_variant": "orbit",
+            "falloff_zones": falloff_zones,
             "_overlay_rect": self._overlay_geometry,
         }

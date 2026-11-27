@@ -300,6 +300,31 @@ class InteractionOverlay(object):
             True,
         )
 
+        falloff_zones = self.status.get("falloff_zones") or ()
+        if falloff_zones:
+            falloff_fill = self.QtGui.QColor(255, 185, 70, 24)
+            falloff_border = self.QtGui.QPen(
+                self.QtGui.QColor(255, 195, 95, 130),
+                1.0,
+            )
+            try:
+                falloff_border.setStyle(
+                    _enum(self.QtCore.Qt, "PenStyle", "DashLine")
+                )
+            except Exception:
+                pass
+            painter.setPen(falloff_border)
+            painter.setBrush(falloff_fill)
+            for zx, zy, zw, zh in falloff_zones:
+                painter.drawRect(
+                    self.QtCore.QRectF(
+                        float(zx),
+                        float(zy),
+                        float(zw),
+                        float(zh),
+                    )
+                )
+
         feather_zones = self.status.get("feather_zones") or ()
         if feather_zones:
             zone_rgba = self.status.get("zone_color")

@@ -60,6 +60,9 @@ class InteractionSession(object):
 
     @property
     def handles_wheel(self):
+        strategy_handles = getattr(self.strategy, "handles_wheel", None)
+        if isinstance(strategy_handles, bool):
+            return strategy_handles
         return callable(getattr(self.strategy, "handle_wheel", None))
 
     @property

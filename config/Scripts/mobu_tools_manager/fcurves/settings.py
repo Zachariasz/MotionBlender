@@ -44,6 +44,7 @@ DEFAULTS = {
     "knee_pop_snap_threshold": 4.5,
     "knee_pop_target_mode": "auto",
     "knee_pop_feather_frames": 4,
+    "falloff_radius": 0.0,
 }
 
 
@@ -317,6 +318,15 @@ def validate_fcurves_settings(values=None):
             "Knee pop feather frames must be between 0 and 20."
         )
 
+    try:
+        falloff_radius = float(
+            incoming.get("falloff_radius", DEFAULTS["falloff_radius"])
+        )
+    except (TypeError, ValueError):
+        raise ValueError("Falloff radius must be a number.")
+    if falloff_radius < 0.0 or falloff_radius > 10000.0:
+        raise ValueError("Falloff radius must be between 0.0 and 10000.0.")
+
     return {
         "feather_window_frames": window_frames,
         "feather_mode": feather_mode,
@@ -343,4 +353,5 @@ def validate_fcurves_settings(values=None):
         "knee_pop_snap_threshold": round(knee_pop_snap_threshold, 4),
         "knee_pop_target_mode": knee_pop_target_mode,
         "knee_pop_feather_frames": knee_pop_feather_frames,
+        "falloff_radius": round(falloff_radius, 4),
     }

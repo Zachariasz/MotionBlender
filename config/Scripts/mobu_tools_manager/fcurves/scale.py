@@ -5,8 +5,15 @@ from __future__ import absolute_import
 import math
 
 from .discovery import displayed_curve_records
+from .falloff import (
+    adjust_falloff_radius,
+    build_falloff_overlay_zones,
+    capture_falloff_keys,
+    persist_falloff_radius,
+    resolve_initial_falloff_radius,
+    sync_native_falloff_radius,
+)
 from .mutation import FCurveCollision, FCurveMutationService
-from .snapshots import capture_selected_keys
 from .tangents import (
     MAX_TANGENT_WEIGHT,
     MIN_TANGENT_WEIGHT,
@@ -33,6 +40,16 @@ def _widget_global_rect(widget):
         int(rect.width()),
         int(rect.height()),
     )
+
+
+def _frame_ticks(context):
+    try:
+        mode = context.player_control.GetTransportFps()
+        from pyfbsdk import FBTime
+
+        return max(1, abs(int(FBTime(0, 0, 0, 1, 0, mode).Get())))
+    except Exception:
+        return 1
 
 
 def _radius(center, point):
@@ -71,7 +88,13 @@ class FCurveScaleStrategy(object):
         self.constraint = AxisConstraint(graph=True)
         self.records = ()
         self.snapshots = ()
+        self.selected_snapshots = ()
+        self.falloff = None
+        self.initial_falloff_radius = 0.0
+        self.falloff_radius = 0.0
+        self._wheel_remainder = 0.0
         self.tangent_snapshots = ()
+        self.selected_tangent_snapshots = ()
         self.mutation = None
         self.tangents = None
         self.transform = None
@@ -95,16 +118,29 @@ class FCurveScaleStrategy(object):
 
     def capture(self, session):
         self.records = displayed_curve_records(self.context)
-        self.snapshots = capture_selected_keys(self.records)
+        frame_ticks = _frame_ticks(self.context)
+        self.falloff = capture_falloff_keys(self.records, frame_ticks)
+        self.selected_snapshots = self.falloff.selected_snapshots
+        self.snapshots = self.falloff.all_snapshots
         if (
-            not self.snapshots
+            not self.selected_snapshots
+            or not self.snapshots
             or any(
                 snapshot.property is None
                 for snapshot in self.snapshots
             )
         ):
             return False
+        self.initial_falloff_radius = resolve_initial_falloff_radius(
+            self.context,
+            surface=self.widget,
+        )
+        self.falloff_radius = self.initial_falloff_radius
         self.tangent_snapshots = capture_tangents(self.snapshots)
+        selected_set = set(self.selected_snapshots)
+        self.selected_tangent_snapshots = tuple(
+            ts for ts in self.tangent_snapshots if ts.key_snapshot in selected_set
+        )
         self.mutation = FCurveMutationService(self.snapshots)
         if self.tangent_snapshots:
             self.tangents = TangentMutationService(
@@ -115,11 +151,11 @@ class FCurveScaleStrategy(object):
             self.context,
             self.widget,
             self.records,
-            self.snapshots,
+            self.selected_snapshots,
         )
         self._overlay_geometry = _widget_global_rect(self.widget)
         self.pivot_time, self.pivot_value = _selection_median_point(
-            self.snapshots
+            self.selected_snapshots
         )
         local_pivot = self.transform.key_local_point(
             self.pivot_time,
@@ -174,6 +210,21 @@ class FCurveScaleStrategy(object):
     def rebase(self, session):
         self.begin_segment(session)
 
+    def handle_wheel(self, session, payload):
+        del session
+        updated, remainder, changed = adjust_falloff_radius(
+            self.falloff_radius,
+            payload.get("wheel_delta"),
+            self._wheel_remainder,
+            control=bool(payload.get("control")),
+            shift=bool(payload.get("shift")),
+        )
+        self._wheel_remainder = remainder
+        if changed:
+            self.falloff_radius = updated
+            self.last_target_signature = None
+        return changed
+
     def handles_key(self, session, payload):
         return (
             str(payload.get("key") or "").upper()
@@ -197,6 +248,7 @@ class FCurveScaleStrategy(object):
             self.constraint.axis,
             self.tangent_side,
             session.numeric.text,
+            round(float(getattr(self, "falloff_radius", 0.0)), 3),
         )
 
     def _mouse_factor(self, session, payload):
@@ -266,7 +318,16 @@ class FCurveScaleStrategy(object):
     def _key_targets(self, position):
         target_times = {}
         target_values = {}
+        falloff = getattr(self, "falloff", None)
+        radius = float(getattr(self, "falloff_radius", 0.0))
         for snapshot in self.snapshots:
+            weight = (
+                1.0
+                if falloff is None
+                else falloff.weight_for(snapshot, radius)
+            )
+            eff_x = 1.0 + (weight * (position["x"] - 1.0))
+            eff_y = 1.0 + (weight * (position["y"] - 1.0))
             target_times[snapshot] = int(
                 round(
                     self.pivot_time
@@ -275,7 +336,7 @@ class FCurveScaleStrategy(object):
                             float(snapshot.original_time)
                             - self.pivot_time
                         )
-                        * position["x"]
+                        * eff_x
                     )
                 )
             )
@@ -286,7 +347,7 @@ class FCurveScaleStrategy(object):
                         float(snapshot.original_value)
                         - self.pivot_value
                     )
-                    * position["y"]
+                    * eff_y
                 )
             )
         return target_times, target_values
@@ -295,13 +356,30 @@ class FCurveScaleStrategy(object):
         targets = {}
         clamped = False
         derivative_scale = self.transform.derivative_scale
+        falloff = getattr(self, "falloff", None)
+        radius = float(getattr(self, "falloff_radius", 0.0))
         for snapshot in self.tangent_snapshots:
-            raw_left = (
-                snapshot.original_left_weight * weights["left"]
+            weight = (
+                1.0
+                if falloff is None
+                else falloff.weight_for(snapshot.key_snapshot, radius)
             )
-            raw_right = (
-                snapshot.original_right_weight * weights["right"]
-            )
+            eff_left_w = 1.0 + (weight * (weights["left"] - 1.0))
+            eff_right_w = 1.0 + (weight * (weights["right"] - 1.0))
+            eff_left_a = 1.0 + (weight * (angles["left"] - 1.0))
+            eff_right_a = 1.0 + (weight * (angles["right"] - 1.0))
+
+            if weight <= 0.0:
+                targets[snapshot] = {
+                    "left_weight": snapshot.original_left_weight,
+                    "right_weight": snapshot.original_right_weight,
+                    "left_derivative": snapshot.original_left_derivative,
+                    "right_derivative": snapshot.original_right_derivative,
+                }
+                continue
+
+            raw_left = snapshot.original_left_weight * eff_left_w
+            raw_right = snapshot.original_right_weight * eff_right_w
             left_weight = clamp(
                 raw_left,
                 MIN_TANGENT_WEIGHT,
@@ -320,15 +398,23 @@ class FCurveScaleStrategy(object):
             targets[snapshot] = {
                 "left_weight": left_weight,
                 "right_weight": right_weight,
-                "left_derivative": scale_tangent_angle(
-                    snapshot.original_left_derivative,
-                    angles["left"],
-                    derivative_scale,
+                "left_derivative": (
+                    snapshot.original_left_derivative
+                    if abs(eff_left_a - 1.0) <= 1e-9
+                    else scale_tangent_angle(
+                        snapshot.original_left_derivative,
+                        eff_left_a,
+                        derivative_scale,
+                    )
                 ),
-                "right_derivative": scale_tangent_angle(
-                    snapshot.original_right_derivative,
-                    angles["right"],
-                    derivative_scale,
+                "right_derivative": (
+                    snapshot.original_right_derivative
+                    if abs(eff_right_a - 1.0) <= 1e-9
+                    else scale_tangent_angle(
+                        snapshot.original_right_derivative,
+                        eff_right_a,
+                        derivative_scale,
+                    )
                 ),
             }
         return targets, clamped
@@ -405,6 +491,7 @@ class FCurveScaleStrategy(object):
                 for snapshot in self.tangent_snapshots
             ),
             self.tangent_side,
+            round(float(getattr(self, "falloff_radius", 0.0)), 3),
         )
         if signature == self.last_target_signature:
             return False
@@ -440,12 +527,19 @@ class FCurveScaleStrategy(object):
         return False
 
     def commit(self, session):
+        del session
+        persist_falloff_radius(self.falloff_radius)
+        sync_native_falloff_radius(
+            self.falloff_radius,
+            surface=self.widget,
+        )
         return None
 
     def can_commit(self, session):
         return self.blocked is None
 
     def cancel(self, session):
+        del session
         if self.mutation is not None:
             self.mutation.restore()
         if self.tangents is not None:
@@ -455,6 +549,9 @@ class FCurveScaleStrategy(object):
                 pass
         if self.mutation is not None:
             self.mutation.restore_selection()
+        self.falloff_radius = float(
+            getattr(self, "initial_falloff_radius", 0.0)
+        )
         self._request_evaluation()
         try:
             self.widget.update()
@@ -482,30 +579,34 @@ class FCurveScaleStrategy(object):
         return "%.3f" % float(value)
 
     def _average_tangents(self):
-        if not self.tangent_snapshots:
+        pool = (
+            getattr(self, "selected_tangent_snapshots", ())
+            or self.tangent_snapshots
+        )
+        if not pool:
             return None
-        count = float(len(self.tangent_snapshots))
+        count = float(len(pool))
         left_weight = sum(
             snapshot.current_left_weight
-            for snapshot in self.tangent_snapshots
+            for snapshot in pool
         ) / count
         right_weight = sum(
             snapshot.current_right_weight
-            for snapshot in self.tangent_snapshots
+            for snapshot in pool
         ) / count
         left_angle = sum(
             tangent_angle_degrees(
                 snapshot.current_left_derivative,
                 self.transform.derivative_scale,
             )
-            for snapshot in self.tangent_snapshots
+            for snapshot in pool
         ) / count
         right_angle = sum(
             tangent_angle_degrees(
                 snapshot.current_right_derivative,
                 self.transform.derivative_scale,
             )
-            for snapshot in self.tangent_snapshots
+            for snapshot in pool
         ) / count
         return left_weight, right_weight, left_angle, right_angle
 
@@ -535,6 +636,11 @@ class FCurveScaleStrategy(object):
                     right_angle,
                 )
             )
+        radius = float(getattr(self, "falloff_radius", 0.0))
+        if radius > 0.0:
+            text += " | Falloff %.2ff" % radius
+        else:
+            text += " | Falloff OFF"
         if self.clamped:
             text += "  [CLAMPED]"
         if self.blocked:
@@ -568,6 +674,15 @@ class FCurveScaleStrategy(object):
                 cursor[0] - center[0],
             )
         )
+        falloff_zones = ()
+        falloff = getattr(self, "falloff", None)
+        if falloff is not None and radius > 0.0:
+            falloff_zones = build_falloff_overlay_zones(
+                self.transform,
+                falloff.selected_times,
+                radius,
+                self.transform.frame_ticks,
+            )
         return {
             "text": text,
             "axis": axis,
@@ -575,5 +690,6 @@ class FCurveScaleStrategy(object):
             "radial_line": (center, cursor),
             "cursor_point": cursor,
             "cursor_angle": angle,
+            "falloff_zones": falloff_zones,
             "_overlay_rect": self._overlay_geometry,
         }

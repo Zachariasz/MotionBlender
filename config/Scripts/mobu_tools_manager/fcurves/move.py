@@ -3,6 +3,14 @@
 from __future__ import absolute_import
 
 from .discovery import CurveRecord, displayed_curve_records
+from .falloff import (
+    adjust_falloff_radius,
+    build_falloff_overlay_zones,
+    capture_falloff_keys,
+    persist_falloff_radius,
+    resolve_initial_falloff_radius,
+    sync_native_falloff_radius,
+)
 from .mutation import FCurveCollision, FCurveMutationService
 from .snapshots import capture_selected_keys
 from .view_transform import FCurveViewTransform
@@ -37,16 +45,24 @@ class FCurveMoveStrategy(object):
         self.context = context
         self.widget = widget
         self.timeline = bool(timeline)
+        self.handles_wheel = not self.timeline
         self.constraint = AxisConstraint(
             graph=not self.timeline,
             timeline=self.timeline,
         )
         self.records = ()
         self.snapshots = ()
+        self.selected_snapshots = ()
+        self.falloff = None
+        self.initial_falloff_radius = 0.0
+        self.falloff_radius = 0.0
+        self._wheel_remainder = 0.0
         self.mutation = None
         self.transform = None
         self.segment_times = {}
         self.segment_values = {}
+        self.segment_time_delta = 0
+        self.segment_value_delta = 0.0
         self.last_time_delta = 0
         self.last_value_delta = 0.0
         self.blocked = None
@@ -59,12 +75,29 @@ class FCurveMoveStrategy(object):
                 for prop, node, curve
                 in self.context.fcurves.whole_scene_fcurve_records()
             )
+            snapshots = capture_selected_keys(self.records)
+            if any(snapshot.property is None for snapshot in snapshots):
+                return False
+            self.snapshots = snapshots
+            self.selected_snapshots = snapshots
+            self.falloff = None
+            self.initial_falloff_radius = 0.0
+            self.falloff_radius = 0.0
         else:
             self.records = displayed_curve_records(self.context)
-        snapshots = capture_selected_keys(self.records)
-        if any(snapshot.property is None for snapshot in snapshots):
-            return False
-        self.snapshots = snapshots
+            frame_ticks = _frame_ticks(self.context)
+            self.falloff = capture_falloff_keys(self.records, frame_ticks)
+            self.selected_snapshots = self.falloff.selected_snapshots
+            self.snapshots = self.falloff.all_snapshots
+            if any(snapshot.property is None for snapshot in self.snapshots):
+                return False
+            if not self.selected_snapshots:
+                return False
+            self.initial_falloff_radius = resolve_initial_falloff_radius(
+                self.context,
+                surface=self.widget,
+            )
+            self.falloff_radius = self.initial_falloff_radius
         if not self.snapshots:
             return False
         self.mutation = FCurveMutationService(self.snapshots)
@@ -86,7 +119,7 @@ class FCurveMoveStrategy(object):
                 self.context,
                 self.widget,
                 self.records,
-                self.snapshots,
+                self.selected_snapshots,
             )
         self._overlay_geometry = _widget_global_rect(self.widget)
         self.begin_segment(session)
@@ -123,9 +156,27 @@ class FCurveMoveStrategy(object):
             (snapshot, snapshot.current_value)
             for snapshot in self.snapshots
         )
+        self.segment_time_delta = int(self.last_time_delta)
+        self.segment_value_delta = float(self.last_value_delta)
 
     def rebase(self, session):
         self.begin_segment(session)
+
+    def handle_wheel(self, session, payload):
+        del session
+        if self.timeline:
+            return False
+        updated, remainder, changed = adjust_falloff_radius(
+            self.falloff_radius,
+            payload.get("wheel_delta"),
+            self._wheel_remainder,
+            control=bool(payload.get("control")),
+            shift=bool(payload.get("shift")),
+        )
+        self._wheel_remainder = remainder
+        if changed:
+            self.falloff_radius = updated
+        return changed
 
     def restart_for_axis(self, session, payload):
         """Keep only the newly constrained graph component.
@@ -169,6 +220,13 @@ class FCurveMoveStrategy(object):
             self.blocked = None
         except FCurveCollision as error:
             self.blocked = str(error)
+        if axis == "x":
+            self.last_value_delta = 0.0
+        elif axis == "y":
+            self.last_time_delta = 0
+        else:
+            self.last_time_delta = 0
+            self.last_value_delta = 0.0
 
     def input_signature(self, session, payload):
         cursor = payload.get("cursor", session.context.input.cursor_position())
@@ -179,13 +237,14 @@ class FCurveMoveStrategy(object):
             session.snap_active,
             self.constraint.axis,
             session.numeric.text,
+            round(float(getattr(self, "falloff_radius", 0.0)), 3),
         )
 
     @staticmethod
     def _snap(value, increment):
         return round(float(value) / float(increment)) * float(increment)
 
-    def _mouse_deltas(self, session, payload):
+    def _raw_mouse_deltas(self, session, payload):
         cursor = payload.get("cursor", session.context.input.cursor_position())
         delta_x = float(cursor[0] - session.segment_anchor[0])
         delta_y = float(cursor[1] - session.segment_anchor[1])
@@ -194,6 +253,10 @@ class FCurveMoveStrategy(object):
         value_delta = (
             -delta_y * self.transform.value_per_pixel * multiplier
         )
+        return float(time_delta), float(value_delta)
+
+    def _mouse_deltas(self, session, payload):
+        time_delta, value_delta = self._raw_mouse_deltas(session, payload)
         if self.timeline:
             time_delta = (
                 round(time_delta / self.transform.frame_ticks)
@@ -211,51 +274,68 @@ class FCurveMoveStrategy(object):
         return int(round(time_delta)), float(value_delta)
 
     def _targets(self, session, payload):
-        time_delta, value_delta = self._mouse_deltas(session, payload)
         numeric = session.numeric.value
         numeric_from_original = numeric is not None
         if numeric_from_original:
             if self.constraint.axis == "y" and not self.timeline:
-                time_delta = 0
-                value_delta = float(numeric)
+                total_time_delta = 0
+                total_value_delta = float(numeric)
             else:
-                time_delta = int(
+                total_time_delta = int(
                     round(float(numeric) * self.transform.frame_ticks)
                 )
-                value_delta = 0.0
+                total_value_delta = 0.0
+        else:
+            seg_time_delta, seg_value_delta = self._raw_mouse_deltas(
+                session,
+                payload,
+            )
+            total_time_delta = (
+                float(getattr(self, "segment_time_delta", 0))
+                + seg_time_delta
+            )
+            total_value_delta = (
+                float(getattr(self, "segment_value_delta", 0.0))
+                + seg_value_delta
+            )
+            if self.timeline:
+                total_time_delta = (
+                    round(total_time_delta / self.transform.frame_ticks)
+                    * self.transform.frame_ticks
+                )
+            elif session.snap_active:
+                total_time_delta = self._snap(
+                    total_time_delta,
+                    self.transform.frame_ticks,
+                )
+                total_value_delta = self._snap(
+                    total_value_delta,
+                    session.policy.fcurve_value_snap,
+                )
+            total_time_delta = int(round(total_time_delta))
+            total_value_delta = float(total_value_delta)
 
         if self.constraint.axis == "x" or self.timeline:
-            value_delta = 0.0
+            total_value_delta = 0.0
         elif self.constraint.axis == "y":
-            time_delta = 0
+            total_time_delta = 0
 
-        if numeric_from_original:
-            base_times = dict(
-                (snapshot, snapshot.original_time)
-                for snapshot in self.snapshots
+        falloff = getattr(self, "falloff", None)
+        radius = float(getattr(self, "falloff_radius", 0.0))
+        target_times = {}
+        target_values = {}
+        for snapshot in self.snapshots:
+            weight = (
+                1.0
+                if self.timeline or falloff is None
+                else falloff.weight_for(snapshot, radius)
             )
-            base_values = dict(
-                (snapshot, snapshot.original_value)
-                for snapshot in self.snapshots
+            target_times[snapshot] = int(
+                round(snapshot.original_time + (weight * total_time_delta))
             )
-        else:
-            base_times = self.segment_times
-            base_values = self.segment_values
-
-        target_times = dict(
-            (
-                snapshot,
-                int(base_times[snapshot] + time_delta),
+            target_values[snapshot] = float(
+                snapshot.original_value + (weight * total_value_delta)
             )
-            for snapshot in self.snapshots
-        )
-        target_values = dict(
-            (
-                snapshot,
-                float(base_values[snapshot] + value_delta),
-            )
-            for snapshot in self.snapshots
-        )
         return target_times, target_values
 
     def preview(self, session, payload):
@@ -266,7 +346,8 @@ class FCurveMoveStrategy(object):
         except FCurveCollision as error:
             self.blocked = str(error)
             return
-        first = self.snapshots[0]
+        pool = getattr(self, "selected_snapshots", ()) or self.snapshots
+        first = pool[0]
         self.last_time_delta = first.current_time - first.original_time
         self.last_value_delta = first.current_value - first.original_value
         try:
@@ -275,14 +356,26 @@ class FCurveMoveStrategy(object):
             pass
 
     def commit(self, session):
+        del session
+        if not self.timeline:
+            persist_falloff_radius(self.falloff_radius)
+            sync_native_falloff_radius(
+                self.falloff_radius,
+                surface=self.widget,
+            )
         return None
 
     def can_commit(self, session):
         return self.blocked is None
 
     def cancel(self, session):
+        del session
         if self.mutation is not None:
             self.mutation.restore()
+        if not self.timeline:
+            self.falloff_radius = float(
+                getattr(self, "initial_falloff_radius", 0.0)
+            )
         self.context.evaluation.request()
         try:
             self.widget.update()
@@ -311,6 +404,12 @@ class FCurveMoveStrategy(object):
                 frame_delta,
                 self.last_value_delta,
             )
+        if not self.timeline:
+            radius = float(getattr(self, "falloff_radius", 0.0))
+            if radius > 0.0:
+                text += " | Falloff %.2ff" % radius
+            else:
+                text += " | Falloff OFF"
         if self.blocked:
             text += "  [BLOCKED: %s]" % self.blocked
 
@@ -323,9 +422,23 @@ class FCurveMoveStrategy(object):
         elif axis == "y":
             local_x = session.segment_anchor[0] - rect_x
             axis_line = ((local_x, 0.0), (local_x, float(rect_height)))
+        falloff_zones = ()
+        falloff = getattr(self, "falloff", None)
+        if (
+            not self.timeline
+            and falloff is not None
+            and float(getattr(self, "falloff_radius", 0.0)) > 0.0
+        ):
+            falloff_zones = build_falloff_overlay_zones(
+                self.transform,
+                falloff.selected_times,
+                self.falloff_radius,
+                self.transform.frame_ticks,
+            )
         return {
             "text": text,
             "axis": axis,
             "axis_line": axis_line,
+            "falloff_zones": falloff_zones,
             "_overlay_rect": self._overlay_geometry,
         }

@@ -186,6 +186,15 @@ time or value component and restore the other; unlocking restores both.
 FCurve tangent/scale constraints and Shift/Ctrl modifier changes keep their
 continuous-rebase behavior.
 
+FCurve `G` (Move), `R` (Rotate Tangents), and `S` (Scale) also support
+time-based **Falloff Radius** (`falloff_radius`, in frames): on capture they
+read MotionBuilder's visible `TopPanel/FallOffRadius` field (falling back to
+the `...` FCurves Tools Settings value) and apply smooth cosine falloff to
+unselected keys (and cubic tangents) within the radius. Scrolling the **Mouse
+Wheel** during FCurve `G`, `R`, or `S` adjusts the Falloff Radius live (`±1f`,
+`Ctrl`: `±5f`, `Shift`: `±0.25f`) with translucent falloff-zone guides on the
+canvas, persisting on commit and restoring the initial radius on cancel.
+
 All `pyfbsdk` calls must run on MotionBuilder's main UI thread. Native hook or
 worker callbacks may enqueue primitive data, but they must not access SDK
 objects directly.

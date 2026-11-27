@@ -68,6 +68,7 @@ MotionBuilder's Python (`mobupy.exe -m unittest discover -s tests`).
 | `test_transform_scale.py` | Object/FCurve scale, tangent-side behavior, and restoration. |
 | `test_hik_manipulation.py` | Keying modes, body parts, pins, Reach, FK routing, cleanup. |
 | `test_fcurve_mutation.py` | Key identity and explicit collision behavior. |
+| `test_fcurve_falloff.py` | Cosine time-falloff for FCurve G/R/S, Mouse Wheel radius adjustment (`1f` / `Ctrl: 5f` / `Shift: 0.25f`), tangent-mode restoration at `0`, overlay zone clamping, Timeline wheel isolation, and `FallOffRadius` glyph OCR. |
 | `test_fcurve_visibility.py` | Focused visible-channel scope excludes hidden selected siblings. |
 | `test_fcurve_add_key.py` | Selected-curve insertion, existing-key no-op, shared undo/evaluation, rollback. |
 | `test_fcurve_loop_sync.py` | Syncing loop boundary key tangents across selected FCurves. |

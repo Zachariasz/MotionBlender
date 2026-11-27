@@ -178,6 +178,7 @@ class FCurvesToolbarController(QtCore.QObject):
         self.knee_pop_margin_input = None
         self.knee_pop_snap_input = None
         self.knee_pop_feather_input = None
+        self.falloff_radius_input = None
 
         self.retry_timer = QtCore.QTimer(self)
         self.retry_timer.setSingleShot(True)
@@ -311,6 +312,7 @@ class FCurvesToolbarController(QtCore.QObject):
         self.knee_pop_margin_input = None
         self.knee_pop_snap_input = None
         self.knee_pop_feather_input = None
+        self.falloff_radius_input = None
         if not _valid(container):
             return
         try:
@@ -373,6 +375,25 @@ class FCurvesToolbarController(QtCore.QObject):
         header = QtWidgets.QLabel("FCurves Tools Settings", panel)
         header.setStyleSheet("font-weight: bold;")
         root_layout.addWidget(header)
+
+        # --- Transform Falloff (G / R / S) Section ---
+        falloff_group = QtWidgets.QGroupBox("Transform Falloff (G / R / S)", panel)
+        falloff_form = QtWidgets.QFormLayout(falloff_group)
+        falloff_form.setContentsMargins(8, 10, 8, 8)
+        falloff_form.setSpacing(6)
+
+        falloff_spin = QtWidgets.QDoubleSpinBox(falloff_group)
+        falloff_spin.setRange(0.0, 10000.0)
+        falloff_spin.setSingleStep(1.0)
+        falloff_spin.setDecimals(2)
+        falloff_spin.setSuffix(" f")
+        falloff_spin.setToolTip(
+            "Proportional time falloff radius in frames for FCurve G / R / S "
+            "(0 = Off). Scroll Mouse Wheel while transforming to adjust."
+        )
+        falloff_spin.valueChanged.connect(self._commit_settings)
+        falloff_form.addRow("Falloff Radius:", falloff_spin)
+        root_layout.addWidget(falloff_group)
 
         # --- Feather Neighbors Section ---
         feather_group = QtWidgets.QGroupBox("Feather Neighbors", panel)
@@ -646,6 +667,7 @@ class FCurvesToolbarController(QtCore.QObject):
         self.knee_pop_margin_input = knee_margin_spin
         self.knee_pop_snap_input = knee_snap_spin
         self.knee_pop_feather_input = knee_feather_spin
+        self.falloff_radius_input = falloff_spin
         return menu
 
     def _current_settings(self):
@@ -769,6 +791,10 @@ class FCurvesToolbarController(QtCore.QObject):
                 self.knee_pop_feather_input.setValue(
                     int(values["knee_pop_feather_frames"])
                 )
+            if _valid(self.falloff_radius_input):
+                self.falloff_radius_input.setValue(
+                    float(values.get("falloff_radius", 0.0))
+                )
         finally:
             self._syncing_ui = False
 
@@ -859,6 +885,11 @@ class FCurvesToolbarController(QtCore.QObject):
         if _valid(self.knee_pop_feather_input):
             payload["knee_pop_feather_frames"] = int(
                 self.knee_pop_feather_input.value()
+            )
+        if _valid(self.falloff_radius_input):
+            payload["falloff_radius"] = round(
+                float(self.falloff_radius_input.value()),
+                4,
             )
         updater = getattr(self.manager, "update_fcurves_settings", None)
         if callable(updater):
