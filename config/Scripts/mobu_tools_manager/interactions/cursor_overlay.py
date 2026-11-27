@@ -357,6 +357,30 @@ class InteractionOverlay(object):
                     )
                 )
 
+        brush_anchor_band = self.status.get("brush_anchor_band")
+        if brush_anchor_band:
+            ax0, ay0, ax1, ay1, anchor_rgba = brush_anchor_band
+            anchor_color = self.QtGui.QColor(*anchor_rgba)
+            anchor_pen = self.QtGui.QPen(anchor_color, 1.25)
+            try:
+                anchor_pen.setStyle(
+                    _enum(self.QtCore.Qt, "PenStyle", "DashLine")
+                )
+            except Exception:
+                pass
+            painter.setPen(anchor_pen)
+            painter.setBrush(
+                _enum(self.QtCore.Qt, "BrushStyle", "NoBrush")
+            )
+            painter.drawLine(
+                self.QtCore.QPointF(float(ax0), float(ay0)),
+                self.QtCore.QPointF(float(ax0), float(ay1)),
+            )
+            painter.drawLine(
+                self.QtCore.QPointF(float(ax1), float(ay0)),
+                self.QtCore.QPointF(float(ax1), float(ay1)),
+            )
+
         brush_band = self.status.get("brush_band")
         if brush_band:
             bx0, by0, bx1, by1, band_rgba = brush_band
@@ -390,6 +414,33 @@ class InteractionOverlay(object):
                     3.5,
                     3.5,
                 )
+
+        brush_anchor_circle = self.status.get("brush_anchor_circle")
+        if brush_anchor_circle:
+            acx, acy, aradius, argba = brush_anchor_circle
+            anchor_color = self.QtGui.QColor(*argba)
+            anchor_pen = self.QtGui.QPen(anchor_color, 1.25)
+            try:
+                anchor_pen.setStyle(
+                    _enum(self.QtCore.Qt, "PenStyle", "DashLine")
+                )
+            except Exception:
+                pass
+            painter.setPen(anchor_pen)
+            painter.setBrush(
+                _enum(self.QtCore.Qt, "BrushStyle", "NoBrush")
+            )
+            painter.drawEllipse(
+                self.QtCore.QPointF(float(acx), float(acy)),
+                float(aradius),
+                float(aradius),
+            )
+            painter.setBrush(anchor_color)
+            painter.drawEllipse(
+                self.QtCore.QPointF(float(acx), float(acy)),
+                2.0,
+                2.0,
+            )
 
         brush_circle = self.status.get("brush_circle")
         if brush_circle:

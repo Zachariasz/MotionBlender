@@ -140,7 +140,14 @@ class FCurveSmoothBrushController(object):
     handles_wheel = True
     wheel_requires_shift = True
 
-    def __init__(self, context, surface, manager=None):
+    def __init__(
+        self,
+        context,
+        surface,
+        manager=None,
+        initial_transform=None,
+        initial_cursor=None,
+    ):
         self.context = context
         self.surface = surface
         self.manager = manager
@@ -159,7 +166,8 @@ class FCurveSmoothBrushController(object):
         self.mode = "2d"
         self.auto_tangents = True
         self.records = ()
-        self.transform = None
+        self.transform = initial_transform
+        self._initial_transform = initial_transform
         self._transform_dirty = False
         self._overlay_rect = None
         self._overlay = None
@@ -167,7 +175,12 @@ class FCurveSmoothBrushController(object):
         self._stroke_undo = None
         self._last_paint_cursor = None
         self._last_paint_time = 0.0
-        self._cursor_global = (0.0, 0.0)
+        self._cursor_global = (
+            (float(initial_cursor[0]), float(initial_cursor[1]))
+            if initial_cursor is not None
+            else (0.0, 0.0)
+        )
+        self._has_initial_cursor = initial_cursor is not None
         self._shift_down = False
         self._snapshot_cache = {}
         self._native_drag_active = False
@@ -230,8 +243,14 @@ class FCurveSmoothBrushController(object):
         self._load_settings()
         self.records = displayed_curve_records(self.context)
         self._overlay_rect = _widget_global_rect(self.surface)
-        self._cursor_global = self.context.input.cursor_position()
-        self._ensure_transform(force=True)
+        if not self._has_initial_cursor:
+            self._cursor_global = self.context.input.cursor_position()
+        if self._initial_transform is not None:
+            self.transform = self._initial_transform
+            self._initial_transform = None
+            _, self._last_layer_id = self._current_view_state()
+        else:
+            self._ensure_transform(force=True)
         self._overlay = self.context.overlays.claim(self, self._overlay_rect)
         try:
             self._cursor_claimed = bool(
@@ -659,7 +678,7 @@ class FCurveSmoothBrushController(object):
         status = {
             "text": (
                 "Smooth Brush | R: %dpx | Str: %d%% | Lock Sel: %s | Mode: %s"
-                "  ([/]: Size | L: Lock | X: 1D/2D | Esc/RMB: Exit)"
+                "  ([/]: Size | L: Lock | X: 1D/2D | Tab/G: Grab | Esc/RMB: Exit)"
                 % (
                     int(self.radius_px),
                     int(round(self.strength * (25.0 if self._shift_down else 100.0))),
@@ -699,6 +718,23 @@ class FCurveSmoothBrushController(object):
             self.radius_px = new_radius
             self._save_settings()
 
+    def _switch_to_grab_brush(self):
+        from .grab_brush import toggle_grab_brush
+
+        surface = self.surface
+        transform = self.transform
+        cursor = self._cursor_global
+        context = self.context
+        manager = self.manager
+        self.stop()
+        return toggle_grab_brush(
+            context,
+            surface,
+            manager=manager,
+            initial_transform=transform,
+            initial_cursor=cursor,
+        )
+
     def handle_input(self, payload):
         if not self.active:
             return False
@@ -730,6 +766,9 @@ class FCurveSmoothBrushController(object):
                     self._update_overlay()
                 else:
                     self.stop()
+                return True
+            if key in ("TAB", "G"):
+                self._switch_to_grab_brush()
                 return True
             if key in ("[", "91"):
                 self._adjust_radius(-RADIUS_STEP_PX)
@@ -786,14 +825,32 @@ def active_brush():
     return _ACTIVE_BRUSH
 
 
-def toggle_brush(context, surface, manager=None):
+def toggle_brush(
+    context,
+    surface,
+    manager=None,
+    initial_transform=None,
+    initial_cursor=None,
+):
     global _ACTIVE_BRUSH
     if _ACTIVE_BRUSH is not None:
         previous = _ACTIVE_BRUSH
         previous.stop()
         if previous.surface is surface:
             return None
-    controller = FCurveSmoothBrushController(context, surface, manager=manager)
+    try:
+        from .grab_brush import stop_active_grab_brush
+
+        stop_active_grab_brush()
+    except Exception:
+        pass
+    controller = FCurveSmoothBrushController(
+        context,
+        surface,
+        manager=manager,
+        initial_transform=initial_transform,
+        initial_cursor=initial_cursor,
+    )
     if controller.start():
         _ACTIVE_BRUSH = controller
         return controller

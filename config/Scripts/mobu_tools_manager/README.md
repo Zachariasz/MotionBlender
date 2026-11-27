@@ -12,9 +12,9 @@ detailed lifecycle rules and migration contracts, see the
 
 ## Current scope
 
-The catalog currently contains 76 managed features:
+The catalog currently contains 77 managed features:
 
-- 53 use manager-native modules under `mobu_tools_manager`.
+- 54 use manager-native modules under `mobu_tools_manager`.
 - The remaining 23 entries use the compile-once legacy adapter for scripts that
   have not yet been migrated.
 - Features are grouped under Transform, FCurves, Objects/Scene,
@@ -224,6 +224,7 @@ These catalog entries currently point directly at modules in `features/`:
 | `fcurves.sync_loop_tangents` | command | `features/fcurve_sync_loop_tangents.py` |
 | `fcurves.feather_neighbors` | command | `features/fcurve_feather_neighbors.py` |
 | `fcurves.smooth_brush` | tool | `features/fcurve_smooth_brush.py` |
+| `fcurves.grab_brush` | tool | `features/fcurve_grab_brush.py` |
 | `fcurves.flatten_keys` | command (resident hotkey) | `features/fcurve_flatten.py` |
 | `fcurves.warp_curve` | tool (resident hotkey) | `features/fcurve_warp_curve.py` |
 | `fcurves.contact_lock` | command | `features/fcurve_contact_lock.py` |
@@ -433,7 +434,9 @@ and numeric entry accepts exact signed percentages.
 
 **Feather FCurve Neighbors** (`fcurves.feather_neighbors`, available in FCurves Quick Favorites (`Q`) and in the `...` FCurves settings toolbar) supports three modes cycled via `M` or chosen in `...`: **Bridge Ease** and **Taubin Relax** lock selected key islands (`±window_frames`, dynamically resized via **Mouse Wheel** `±1f` / `Ctrl+Wheel` `±5f`) and blend neighboring unselected keys smoothly into them; **Match Edge (L/R)** locks one boundary of a selected island (`>= 3` keys) and bidirectionally eases interior selected keys (`0%` -> `+100%` right toward the last selected key keeping the first anchored, `-100%` <- `0%` left toward the first selected key keeping the last anchored) using monotone-clamped boundary tangents, directional progression near the anchor, proportional partial-tangent preservation (`T`), and **Mouse Wheel** curve-tension control (`0%–100%`, `±5%` / `Ctrl: ±15%`).
 
-**FCurve Smooth Brush** (`fcurves.smooth_brush`, available in FCurves Quick Favorites (`Q`) and `...`) enters a multi-stroke curve relax brush over the active FCurve canvas (including multi-layer additive/base views with pre-grab metric capture, bottom time-ruler X calibration, direct glyph OCR, blue zero-axis pairing, and surface reacquisition). Paint strokes with `LMB` (1 undo transaction per stroke, `Shift` precision `0.25x`), resize radius with `[`/`]` or `Shift+Wheel`, toggle `Lock Selected Keys` (`L`) and `2D Circle` / `1D Time Band` (`X`), pass through `MMB`, `F`/`A` framing keys, non-Shift `Wheel`, `Ctrl`/`Alt` gestures, and edge zoom/scrollbar interactions cleanly with automatic view-transform resynchronization on zoom/pan changes, and exit via `Esc`/`RMB`/`Enter`.
+**FCurve Smooth Brush** (`fcurves.smooth_brush`, available in FCurves Quick Favorites (`Q`) and `...`) enters a multi-stroke curve relax brush over the active FCurve canvas (including multi-layer additive/base views with pre-grab metric capture, bottom time-ruler X calibration, direct glyph OCR, blue zero-axis pairing, and surface reacquisition). Paint strokes with `LMB` (1 undo transaction per stroke, `Shift` precision `0.25x`), resize radius with `[`/`]` or `Shift+Wheel`, toggle `Lock Selected Keys` (`L`) and `2D Circle` / `1D Time Band` (`X`), switch directly to Grab Brush via `Tab`/`G`, pass through `MMB`, `F`/`A` framing keys, non-Shift `Wheel`, `Ctrl`/`Alt` gestures, and edge zoom/scrollbar interactions cleanly with automatic view-transform resynchronization on zoom/pan changes, and exit via `Esc`/`RMB`/`Enter`.
+
+**FCurve Grab Brush** (`fcurves.grab_brush`, available in FCurves Quick Favorites (`Q`) and `...`) enters a Blender Sculpt Mode–style soft grab brush over the active FCurve canvas. At `LMB` press, it captures every eligible key inside the brush reach (including curve endpoints, respecting `Lock Selected Keys` via `L`) with fixed stroke-start falloff weights (`Smooth`, `Sphere`, `Linear`, `Sharp`, cycled via `F`), and smoothly displaces them as you drag in **Free 2D (Time + Value)** with live **`X` (Time)** and **`Y` (Value)** axis locks, jump-free **`Shift` `0.25x` precision**, direction-aware two-pass monotonic time clamping so dense curves never cross or collide, 1 undo transaction per stroke (`Esc`/`RMB` mid-drag cancels and restores losslessly), `[`/`]` or `Shift+Wheel` radius resize (`10–400 px`), `M` to toggle `2D Circle` / `1D Time Band`, `Tab`/`S` to switch straight to Smooth Brush, and `Esc`/`RMB`/`Enter` to exit.
 
 ### Timeline navigation bindings
 

@@ -5,6 +5,7 @@ from __future__ import absolute_import
 
 SUPPORTED_FEATHER_MODES = ("bridge", "relax", "match_edge")
 SUPPORTED_BRUSH_MODES = ("2d", "1d_time")
+SUPPORTED_GRAB_FALLOFFS = ("smooth", "sphere", "linear", "sharp")
 SUPPORTED_WARP_INTERPOLATIONS = ("pchip", "catmull_rom", "linear")
 SUPPORTED_WARP_COMMIT_MODES = ("direct", "additive_layer")
 SUPPORTED_WARP_SEED_MODES = ("extrema", "uniform")
@@ -27,6 +28,12 @@ DEFAULTS = {
     "brush_strength": 0.35,
     "brush_lock_selected": True,
     "brush_mode": "2d",
+    "grab_brush_radius_px": 60,
+    "grab_brush_strength": 1.0,
+    "grab_brush_falloff": "smooth",
+    "grab_brush_lock_selected": True,
+    "grab_brush_mode": "2d",
+    "grab_brush_auto_tangents": False,
     "warp_interpolation": "pchip",
     "warp_commit_mode": "direct",
     "warp_seed_mode": "extrema",
@@ -143,6 +150,60 @@ def validate_fcurves_settings(values=None):
     ).strip().lower()
     if brush_mode not in SUPPORTED_BRUSH_MODES:
         raise ValueError("Brush mode must be '2d' or '1d_time'.")
+
+    try:
+        grab_brush_radius_px = int(
+            incoming.get(
+                "grab_brush_radius_px",
+                DEFAULTS["grab_brush_radius_px"],
+            )
+        )
+    except (TypeError, ValueError):
+        raise ValueError("Grab brush radius must be a whole number of pixels.")
+    if grab_brush_radius_px < 10 or grab_brush_radius_px > 400:
+        raise ValueError("Grab brush radius must be between 10 and 400 px.")
+
+    try:
+        grab_brush_strength = float(
+            incoming.get(
+                "grab_brush_strength",
+                DEFAULTS["grab_brush_strength"],
+            )
+        )
+    except (TypeError, ValueError):
+        raise ValueError("Grab brush strength must be a number.")
+    if grab_brush_strength < 0.05 or grab_brush_strength > 1.0:
+        raise ValueError("Grab brush strength must be between 0.05 and 1.0.")
+
+    grab_brush_falloff = str(
+        incoming.get("grab_brush_falloff", DEFAULTS["grab_brush_falloff"]) or ""
+    ).strip().lower()
+    if grab_brush_falloff not in SUPPORTED_GRAB_FALLOFFS:
+        raise ValueError(
+            "Grab brush falloff must be 'smooth', 'sphere', 'linear', or 'sharp'."
+        )
+
+    grab_brush_lock_selected = _coerce_bool(
+        incoming.get(
+            "grab_brush_lock_selected",
+            DEFAULTS["grab_brush_lock_selected"],
+        ),
+        DEFAULTS["grab_brush_lock_selected"],
+    )
+
+    grab_brush_mode = str(
+        incoming.get("grab_brush_mode", DEFAULTS["grab_brush_mode"]) or ""
+    ).strip().lower()
+    if grab_brush_mode not in SUPPORTED_BRUSH_MODES:
+        raise ValueError("Grab brush mode must be '2d' or '1d_time'.")
+
+    grab_brush_auto_tangents = _coerce_bool(
+        incoming.get(
+            "grab_brush_auto_tangents",
+            DEFAULTS["grab_brush_auto_tangents"],
+        ),
+        DEFAULTS["grab_brush_auto_tangents"],
+    )
 
     warp_interpolation = str(
         incoming.get("warp_interpolation", DEFAULTS["warp_interpolation"]) or ""
@@ -336,6 +397,12 @@ def validate_fcurves_settings(values=None):
         "brush_strength": round(brush_strength, 4),
         "brush_lock_selected": brush_lock_selected,
         "brush_mode": brush_mode,
+        "grab_brush_radius_px": grab_brush_radius_px,
+        "grab_brush_strength": round(grab_brush_strength, 4),
+        "grab_brush_falloff": grab_brush_falloff,
+        "grab_brush_lock_selected": grab_brush_lock_selected,
+        "grab_brush_mode": grab_brush_mode,
+        "grab_brush_auto_tangents": grab_brush_auto_tangents,
         "warp_interpolation": warp_interpolation,
         "warp_commit_mode": warp_commit_mode,
         "warp_seed_mode": warp_seed_mode,

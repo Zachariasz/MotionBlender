@@ -450,14 +450,25 @@ class FCurvesToolbarTests(unittest.TestCase):
             controller.feather_mode_combo.currentIndexChanged.emit(1)
             controller.brush_lock_check.setChecked(False)
             controller.brush_lock_check.toggled.emit(False)
+            controller.grab_brush_radius_input.setValue(120)
+            controller.grab_brush_radius_input.valueChanged.emit(120)
+            controller.grab_brush_falloff_combo.setCurrentIndex(1)
+            controller.grab_brush_falloff_combo.currentIndexChanged.emit(1)
             self.assertEqual("relax", state["feather_mode"])
             self.assertFalse(state["brush_lock_selected"])
+            self.assertEqual(120, state["grab_brush_radius_px"])
+            self.assertEqual("sphere", state["grab_brush_falloff"])
 
             # Quick run buttons dispatch features
             controller._run_feather()
             controller._run_brush()
+            controller._run_grab_brush()
             self.assertEqual(
-                ["fcurves.feather_neighbors", "fcurves.smooth_brush"],
+                [
+                    "fcurves.feather_neighbors",
+                    "fcurves.smooth_brush",
+                    "fcurves.grab_brush",
+                ],
                 dispatched,
             )
 

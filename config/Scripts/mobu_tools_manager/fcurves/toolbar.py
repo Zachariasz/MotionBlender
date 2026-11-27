@@ -17,6 +17,7 @@ SETTINGS_BUTTON_OBJECT_NAME = "mobu_tools_manager_fcurves_settings"
 SETTINGS_MENU_OBJECT_NAME = "mobu_tools_manager_fcurves_settings_menu"
 FEATHER_FEATURE_ID = "fcurves.feather_neighbors"
 BRUSH_FEATURE_ID = "fcurves.smooth_brush"
+GRAB_BRUSH_FEATURE_ID = "fcurves.grab_brush"
 WARP_FEATURE_ID = "fcurves.warp_curve"
 CONTACT_LOCK_FEATURE_ID = "fcurves.contact_lock"
 KNEE_POP_FEATURE_ID = "fcurves.knee_pop_soften"
@@ -162,6 +163,12 @@ class FCurvesToolbarController(QtCore.QObject):
         self.brush_radius_input = None
         self.brush_strength_input = None
         self.brush_mode_combo = None
+        self.grab_brush_lock_check = None
+        self.grab_brush_radius_input = None
+        self.grab_brush_strength_input = None
+        self.grab_brush_falloff_combo = None
+        self.grab_brush_mode_combo = None
+        self.grab_brush_auto_tangents_check = None
         self.warp_interp_combo = None
         self.warp_commit_combo = None
         self.warp_seed_combo = None
@@ -296,6 +303,12 @@ class FCurvesToolbarController(QtCore.QObject):
         self.brush_radius_input = None
         self.brush_strength_input = None
         self.brush_mode_combo = None
+        self.grab_brush_lock_check = None
+        self.grab_brush_radius_input = None
+        self.grab_brush_strength_input = None
+        self.grab_brush_falloff_combo = None
+        self.grab_brush_mode_combo = None
+        self.grab_brush_auto_tangents_check = None
         self.warp_interp_combo = None
         self.warp_commit_combo = None
         self.warp_seed_combo = None
@@ -432,8 +445,13 @@ class FCurvesToolbarController(QtCore.QObject):
 
         root_layout.addWidget(feather_group)
 
-        # --- Smooth Brush Section ---
-        brush_group = QtWidgets.QGroupBox("Smooth Brush", panel)
+        # --- Brushes Row (Smooth Brush + Grab Brush side-by-side) ---
+        brushes_row = QtWidgets.QWidget(panel)
+        brushes_row_layout = QtWidgets.QHBoxLayout(brushes_row)
+        brushes_row_layout.setContentsMargins(0, 0, 0, 0)
+        brushes_row_layout.setSpacing(6)
+
+        brush_group = QtWidgets.QGroupBox("Smooth Brush", brushes_row)
         brush_form = QtWidgets.QFormLayout(brush_group)
         brush_form.setContentsMargins(8, 10, 8, 8)
         brush_form.setSpacing(6)
@@ -473,7 +491,65 @@ class FCurvesToolbarController(QtCore.QObject):
         run_brush_btn.clicked.connect(self._run_brush)
         brush_form.addRow(run_brush_btn)
 
-        root_layout.addWidget(brush_group)
+        brushes_row_layout.addWidget(brush_group)
+
+        grab_group = QtWidgets.QGroupBox("Grab Brush", brushes_row)
+        grab_form = QtWidgets.QFormLayout(grab_group)
+        grab_form.setContentsMargins(8, 10, 8, 8)
+        grab_form.setSpacing(6)
+
+        grab_lock_check = QtWidgets.QCheckBox(
+            "Lock Selected Keys",
+            grab_group,
+        )
+        grab_lock_check.setToolTip(
+            "When enabled, selected keys act as anchors and are never moved by the Grab Brush."
+        )
+        grab_lock_check.toggled.connect(self._commit_settings)
+        grab_form.addRow(grab_lock_check)
+
+        grab_radius_spin = QtWidgets.QSpinBox(grab_group)
+        grab_radius_spin.setRange(10, 400)
+        grab_radius_spin.setSingleStep(5)
+        grab_radius_spin.setSuffix(" px")
+        grab_radius_spin.valueChanged.connect(self._commit_settings)
+        grab_form.addRow("Radius:", grab_radius_spin)
+
+        grab_strength_spin = QtWidgets.QDoubleSpinBox(grab_group)
+        grab_strength_spin.setRange(0.05, 1.0)
+        grab_strength_spin.setSingleStep(0.05)
+        grab_strength_spin.setDecimals(2)
+        grab_strength_spin.valueChanged.connect(self._commit_settings)
+        grab_form.addRow("Strength:", grab_strength_spin)
+
+        grab_falloff_combo = QtWidgets.QComboBox(grab_group)
+        grab_falloff_combo.addItem("Smooth", "smooth")
+        grab_falloff_combo.addItem("Sphere", "sphere")
+        grab_falloff_combo.addItem("Linear", "linear")
+        grab_falloff_combo.addItem("Sharp", "sharp")
+        grab_falloff_combo.currentIndexChanged.connect(self._commit_settings)
+        grab_form.addRow("Falloff:", grab_falloff_combo)
+
+        grab_mode_combo = QtWidgets.QComboBox(grab_group)
+        grab_mode_combo.addItem("2D Circle", "2d")
+        grab_mode_combo.addItem("1D Time Band", "1d_time")
+        grab_mode_combo.currentIndexChanged.connect(self._commit_settings)
+        grab_form.addRow("Reach:", grab_mode_combo)
+
+        grab_auto_tangents_check = QtWidgets.QCheckBox(
+            "Auto-smooth tangents",
+            grab_group,
+        )
+        grab_auto_tangents_check.toggled.connect(self._commit_settings)
+        grab_form.addRow(grab_auto_tangents_check)
+
+        run_grab_btn = QtWidgets.QPushButton("Toggle Grab Brush", grab_group)
+        run_grab_btn.setFocusPolicy(_qt_value("NoFocus", "FocusPolicy"))
+        run_grab_btn.clicked.connect(self._run_grab_brush)
+        grab_form.addRow(run_grab_btn)
+
+        brushes_row_layout.addWidget(grab_group)
+        root_layout.addWidget(brushes_row)
 
         # --- Virtual Warp Curve Section ---
         warp_group = QtWidgets.QGroupBox("Virtual Warp Curve (Shift+W)", panel)
@@ -651,6 +727,12 @@ class FCurvesToolbarController(QtCore.QObject):
         self.brush_radius_input = radius_spin
         self.brush_strength_input = strength_spin
         self.brush_mode_combo = brush_mode_combo
+        self.grab_brush_lock_check = grab_lock_check
+        self.grab_brush_radius_input = grab_radius_spin
+        self.grab_brush_strength_input = grab_strength_spin
+        self.grab_brush_falloff_combo = grab_falloff_combo
+        self.grab_brush_mode_combo = grab_mode_combo
+        self.grab_brush_auto_tangents_check = grab_auto_tangents_check
         self.warp_interp_combo = warp_interp_combo
         self.warp_commit_combo = warp_commit_combo
         self.warp_seed_combo = warp_seed_combo
@@ -704,6 +786,34 @@ class FCurvesToolbarController(QtCore.QObject):
             )
             if brush_mode_index >= 0:
                 self.brush_mode_combo.setCurrentIndex(brush_mode_index)
+            if _valid(self.grab_brush_lock_check):
+                self.grab_brush_lock_check.setChecked(
+                    bool(values["grab_brush_lock_selected"])
+                )
+            if _valid(self.grab_brush_radius_input):
+                self.grab_brush_radius_input.setValue(
+                    int(values["grab_brush_radius_px"])
+                )
+            if _valid(self.grab_brush_strength_input):
+                self.grab_brush_strength_input.setValue(
+                    float(values["grab_brush_strength"])
+                )
+            if _valid(self.grab_brush_falloff_combo):
+                idx = self.grab_brush_falloff_combo.findData(
+                    str(values["grab_brush_falloff"])
+                )
+                if idx >= 0:
+                    self.grab_brush_falloff_combo.setCurrentIndex(idx)
+            if _valid(self.grab_brush_mode_combo):
+                idx = self.grab_brush_mode_combo.findData(
+                    str(values["grab_brush_mode"])
+                )
+                if idx >= 0:
+                    self.grab_brush_mode_combo.setCurrentIndex(idx)
+            if _valid(self.grab_brush_auto_tangents_check):
+                self.grab_brush_auto_tangents_check.setChecked(
+                    bool(values["grab_brush_auto_tangents"])
+                )
             if _valid(self.warp_interp_combo):
                 idx = self.warp_interp_combo.findData(
                     str(values["warp_interpolation"])
@@ -813,6 +923,30 @@ class FCurvesToolbarController(QtCore.QObject):
             "brush_strength": float(self.brush_strength_input.value()),
             "brush_mode": str(self.brush_mode_combo.currentData() or "2d"),
         }
+        if _valid(self.grab_brush_lock_check):
+            payload["grab_brush_lock_selected"] = bool(
+                self.grab_brush_lock_check.isChecked()
+            )
+        if _valid(self.grab_brush_radius_input):
+            payload["grab_brush_radius_px"] = int(
+                self.grab_brush_radius_input.value()
+            )
+        if _valid(self.grab_brush_strength_input):
+            payload["grab_brush_strength"] = float(
+                self.grab_brush_strength_input.value()
+            )
+        if _valid(self.grab_brush_falloff_combo):
+            payload["grab_brush_falloff"] = str(
+                self.grab_brush_falloff_combo.currentData() or "smooth"
+            )
+        if _valid(self.grab_brush_mode_combo):
+            payload["grab_brush_mode"] = str(
+                self.grab_brush_mode_combo.currentData() or "2d"
+            )
+        if _valid(self.grab_brush_auto_tangents_check):
+            payload["grab_brush_auto_tangents"] = bool(
+                self.grab_brush_auto_tangents_check.isChecked()
+            )
         if _valid(self.warp_interp_combo):
             payload["warp_interpolation"] = str(
                 self.warp_interp_combo.currentData() or "pchip"
@@ -907,6 +1041,11 @@ class FCurvesToolbarController(QtCore.QObject):
         if _valid(self.settings_menu):
             self.settings_menu.hide()
         self.manager.dispatch(BRUSH_FEATURE_ID)
+
+    def _run_grab_brush(self):
+        if _valid(self.settings_menu):
+            self.settings_menu.hide()
+        self.manager.dispatch(GRAB_BRUSH_FEATURE_ID)
 
     def _run_warp(self):
         if _valid(self.settings_menu):

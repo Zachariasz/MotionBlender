@@ -21,6 +21,7 @@ FCURVE_ADD_KEY_FEATURE_ID = "fcurves.add_key"
 FCURVE_SYNC_LOOP_FEATURE_ID = "fcurves.sync_loop_tangents"
 FCURVE_FEATHER_FEATURE_ID = "fcurves.feather_neighbors"
 FCURVE_BRUSH_FEATURE_ID = "fcurves.smooth_brush"
+FCURVE_GRAB_BRUSH_FEATURE_ID = "fcurves.grab_brush"
 FCURVE_WARP_FEATURE_ID = "fcurves.warp_curve"
 FCURVE_CONTACT_LOCK_FEATURE_ID = "fcurves.contact_lock"
 FCURVE_KNEE_POP_FEATURE_ID = "fcurves.knee_pop_soften"
@@ -28,7 +29,7 @@ TIMELINE_MARKER_LABELS_FEATURE_ID = "animation.timeline_marker_labels"
 TIMELINE_ALT_RANGE_FEATURE_ID = "animation.timeline_toggle_alt_range"
 FIND_IN_HIERARCHY_FEATURE_ID = "objects.find_in_hierarchy"
 LEGACY_FCURVE_ADD_KEY_ACTION = "action.fcurve.insert_key"
-SETTINGS_VERSION = 7
+SETTINGS_VERSION = 8
 
 
 DEFAULT_CONTEXTS = {
@@ -98,6 +99,11 @@ DEFAULT_CONTEXTS = {
             "kind": "feature",
             "label": "Smooth Brush",
             "target": FCURVE_BRUSH_FEATURE_ID,
+        },
+        {
+            "kind": "feature",
+            "label": "Grab Brush",
+            "target": FCURVE_GRAB_BRUSH_FEATURE_ID,
         },
         {
             "kind": "feature",
@@ -358,6 +364,15 @@ def _migrate_fcurves_entries(entries, incoming_version=0):
                     "kind": "feature",
                     "label": "Soften Knee Pops",
                     "target": FCURVE_KNEE_POP_FEATURE_ID,
+                }
+            )
+    if incoming_version < 8:
+        if FCURVE_GRAB_BRUSH_FEATURE_ID not in existing_targets:
+            additions.append(
+                {
+                    "kind": "feature",
+                    "label": "Grab Brush",
+                    "target": FCURVE_GRAB_BRUSH_FEATURE_ID,
                 }
             )
     if additions:
