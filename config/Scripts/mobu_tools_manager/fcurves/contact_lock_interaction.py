@@ -474,6 +474,8 @@ class ContactLockStrategy(object):
 
     def commit(self, session):
         del session
+        if self.mutation is not None and self.strength > EPSILON:
+            self.mutation.select_flattened_keys()
         try:
             import builtins
 
@@ -561,7 +563,7 @@ class ContactLockStrategy(object):
         )
 
         if self.y_target == "floor_zero":
-            y_badge = "Y: FLOOR %s" % _format_floor_y(self.floor_y)
+            y_badge = "Y: GLOBAL %s" % _format_floor_y(self.floor_y)
         else:
             y_badge = "Y: %s" % Y_TARGET_LABELS.get(self.y_target, "MEDIAN")
 

@@ -500,7 +500,7 @@ class FCurvesToolbarController(QtCore.QObject):
         contact_form.setSpacing(5)
 
         contact_y_combo = QtWidgets.QComboBox(contact_group)
-        contact_y_combo.addItem("Floor Grid (Y = Floor)", "floor_zero")
+        contact_y_combo.addItem("Global Floor (World Y)", "floor_zero")
         contact_y_combo.addItem("Zone Min Y", "zone_min")
         contact_y_combo.addItem("Zone Median", "zone_median")
         contact_y_combo.addItem("Contact Entry (First)", "first_key")
@@ -511,8 +511,12 @@ class FCurvesToolbarController(QtCore.QObject):
         contact_floor_spin.setRange(-10000.0, 10000.0)
         contact_floor_spin.setSingleStep(1.0)
         contact_floor_spin.setDecimals(2)
+        contact_floor_spin.setToolTip(
+            "Global (World-space) Y height used as the floor contact level "
+            "across all bones and effectors (feet, toes, etc.)."
+        )
         contact_floor_spin.valueChanged.connect(self._commit_settings)
-        contact_form.addRow("Floor Y:", contact_floor_spin)
+        contact_form.addRow("Global Floor Y:", contact_floor_spin)
 
         contact_xz_combo = QtWidgets.QComboBox(contact_group)
         contact_xz_combo.addItem("Zone Median", "zone_median")

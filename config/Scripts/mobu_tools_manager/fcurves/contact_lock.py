@@ -36,6 +36,57 @@ XZ_TARGETS = ("zone_median", "zone_mean", "first_key")
 DETECTION_MODES = ("auto", "3d", "per_axis")
 
 APEX_MAX_SPAN_FRAMES = 8.0
+IDENTITY_MAT3 = (
+    (1.0, 0.0, 0.0),
+    (0.0, 1.0, 0.0),
+    (0.0, 0.0, 1.0),
+)
+
+
+def _mat3_mul_vec(m, v):
+    return (
+        m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
+        m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
+        m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2],
+    )
+
+
+def _mat3_inverse(m):
+    a00, a01, a02 = m[0]
+    a10, a11, a12 = m[1]
+    a20, a21, a22 = m[2]
+    c00 = a11 * a22 - a12 * a21
+    c01 = -(a10 * a22 - a12 * a20)
+    c02 = a10 * a21 - a11 * a20
+    det = a00 * c00 + a01 * c01 + a02 * c02
+    if abs(det) < 1e-10:
+        return IDENTITY_MAT3
+    inv_det = 1.0 / det
+    c10 = -(a01 * a22 - a02 * a21)
+    c11 = a00 * a22 - a02 * a20
+    c12 = -(a00 * a21 - a01 * a20)
+    c20 = a01 * a12 - a02 * a11
+    c21 = -(a00 * a12 - a02 * a10)
+    c22 = a00 * a11 - a01 * a10
+    return (
+        (c00 * inv_det, c10 * inv_det, c20 * inv_det),
+        (c01 * inv_det, c11 * inv_det, c21 * inv_det),
+        (c02 * inv_det, c12 * inv_det, c22 * inv_det),
+    )
+
+
+def _fbmatrix_to_mat3_and_pos(matrix):
+    rows = [
+        [float(matrix[col * 4 + row]) for col in range(4)]
+        for row in range(4)
+    ]
+    mat3 = (
+        (rows[0][0], rows[0][1], rows[0][2]),
+        (rows[1][0], rows[1][1], rows[1][2]),
+        (rows[2][0], rows[2][1], rows[2][2]),
+    )
+    pos = (rows[0][3], rows[1][3], rows[2][3])
+    return mat3, pos
 
 
 def _key_time_ticks(curve, index):
@@ -295,12 +346,48 @@ class ContactTargetModel(object):
             ):
                 unified_times.add(captured.times[idx])
         self.grid_times = tuple(sorted(unified_times))
-        self.grid_samples = {
+        self.grid_index_by_time = {
+            t: idx for idx, t in enumerate(self.grid_times)
+        }
+        self.local_grid_samples = {
             axis: tuple(
                 captured.sample_at(t) for t in self.grid_times
             )
             for axis, captured in self.translation_curves.items()
         }
+        # World-space position samples and parent inverse 3x3 matrices (default identity)
+        self.grid_samples = dict(self.local_grid_samples)
+        self.parent_inv_by_index = None
+        self.static_parent_inv = IDENTITY_MAT3
+        # Character sole-to-joint vertical offset (e.g. FootBottomToAnkle / ToeBase stance height)
+        self.floor_y_offset = 0.0
+
+    def set_world_space_data(
+        self,
+        world_samples,
+        parent_inv_by_index=None,
+        static_parent_inv=None,
+    ):
+        self.grid_samples = {
+            axis: tuple(float(v) for v in world_samples[axis])
+            for axis in AXIS_ORDER
+            if axis in world_samples
+        }
+        self.parent_inv_by_index = (
+            tuple(parent_inv_by_index)
+            if parent_inv_by_index is not None
+            else None
+        )
+        self.static_parent_inv = (
+            static_parent_inv if static_parent_inv is not None else IDENTITY_MAT3
+        )
+
+    def parent_inv_at_index(self, grid_idx):
+        if self.parent_inv_by_index is not None and 0 <= grid_idx < len(
+            self.parent_inv_by_index
+        ):
+            return self.parent_inv_by_index[grid_idx]
+        return self.static_parent_inv
 
     def all_captured_curves(self):
         curves = []
@@ -559,6 +646,452 @@ def _discover_target_models(context):
     return tuple(models)
 
 
+def _vec3_from_prop(obj, attr_name):
+    val = getattr(obj, attr_name, None)
+    if val is None:
+        return (0.0, 0.0, 0.0)
+    data = getattr(val, "Data", val)
+    try:
+        return (float(data[0]), float(data[1]), float(data[2]))
+    except Exception:
+        return (0.0, 0.0, 0.0)
+
+
+def _has_non_zero_pivots(model):
+    for attr in (
+        "RotationPivot",
+        "ScalingPivot",
+        "RotationOffset",
+        "ScalingOffset",
+        "GeometricTranslation",
+    ):
+        v = _vec3_from_prop(model, attr)
+        if abs(v[0]) > 1e-4 or abs(v[1]) > 1e-4 or abs(v[2]) > 1e-4:
+            return True
+    return False
+
+
+def _model_parent(model, scene=None):
+    parent = getattr(model, "Parent", None)
+    if parent is None:
+        return None
+    root = getattr(scene, "RootModel", None) if scene is not None else None
+    if root is not None and parent is root:
+        return None
+    return parent
+
+
+def _ancestor_chain(model, scene=None):
+    chain = []
+    seen = set()
+    cur = _model_parent(model, scene)
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        chain.append(cur)
+        cur = _model_parent(cur, scene)
+    return tuple(chain)
+
+
+def _model_has_animated_trs(model):
+    for attr in ("Translation", "Rotation", "Scaling"):
+        prop = getattr(model, attr, None)
+        if prop is None:
+            continue
+        is_anim = getattr(prop, "IsAnimated", None)
+        if callable(is_anim):
+            try:
+                if bool(is_anim()):
+                    return True
+            except Exception:
+                pass
+    return False
+
+
+def _read_world_mat3_and_pos(model):
+    """Read global 3x3 linear matrix and world position from SDK or test mock."""
+    # Optional test-mock fast hook
+    mock_getter = getattr(model, "get_world_mat3_and_pos", None)
+    if callable(mock_getter):
+        try:
+            return mock_getter()
+        except Exception:
+            pass
+
+    if not hasattr(model, "GetMatrix"):
+        return None, None
+    try:
+        from pyfbsdk import FBMatrix, FBModelTransformationType
+
+        mat = FBMatrix()
+        model.GetMatrix(
+            mat,
+            FBModelTransformationType.kModelTransformation,
+            True,
+        )
+        return _fbmatrix_to_mat3_and_pos(mat)
+    except Exception:
+        return None, None
+
+
+def _same_model(candidate, model):
+    if candidate is None or model is None:
+        return False
+    if candidate is model:
+        return True
+    try:
+        if candidate == model:
+            return True
+    except Exception:
+        pass
+    try:
+        c_name = getattr(candidate, "LongName", None)
+        m_name = getattr(model, "LongName", None)
+        if c_name and m_name and c_name == m_name:
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _character_body_node_stance_y(character, sdk, body_node_id):
+    vec = sdk.FBVector4d()
+    character.GetTOffset(body_node_id, vec)
+    return float(vec[1])
+
+
+def _resolve_character_floor_offset_y(context, model, world_y_samples=None):
+    """Return the joint's stance height above the character's floor plane.
+
+    For HumanIK foot/ankle/toe effectors and skeleton/FK bones, this lets a single
+    Global Floor Y (default ``0.0``) place the shoe sole of BOTH the ankle/foot
+    effector (e.g. ~8.29 cm above sole) and the toe effector (e.g. ~3.37 cm above
+    sole) flush on the same global floor height.  Non-character models return ``0.0``.
+    """
+    scene = getattr(context, "scene", None)
+    if scene is None or model is None:
+        return 0.0
+    characters = getattr(scene, "Characters", None)
+    if not characters:
+        return 0.0
+
+    # Support optional mock hook in offline unit tests
+    mock_offset = getattr(model, "character_floor_offset_y", None)
+    if mock_offset is not None:
+        try:
+            return float(mock_offset)
+        except Exception:
+            pass
+
+    try:
+        import pyfbsdk as sdk
+    except Exception:
+        return 0.0
+
+    eff_enum = getattr(sdk, "FBEffectorId", None)
+    node_enum = getattr(sdk, "FBBodyNodeId", None)
+    set_enum = getattr(sdk, "FBEffectorSetID", None)
+    if eff_enum is None or node_enum is None:
+        return 0.0
+
+    # Map HumanIK foot/ankle/toe effectors -> corresponding BodyNodeId
+    eff_to_node = []
+    for eff_name, node_name, is_foot_side in (
+        ("kFBLeftAnkleEffectorId", "kFBLeftAnkleNodeId", "left"),
+        ("kFBRightAnkleEffectorId", "kFBRightAnkleNodeId", "right"),
+        ("kFBLeftFootEffectorId", "kFBLeftFootNodeId", "left"),
+        ("kFBRightFootEffectorId", "kFBRightFootNodeId", "right"),
+        ("kFBLeftFootThumbEffectorId", "kFBLeftFootThumbANodeId", "left"),
+        ("kFBLeftFootIndexEffectorId", "kFBLeftFootIndexANodeId", "left"),
+        ("kFBLeftFootMiddleEffectorId", "kFBLeftFootMiddleANodeId", "left"),
+        ("kFBLeftFootRingEffectorId", "kFBLeftFootRingANodeId", "left"),
+        ("kFBLeftFootPinkyEffectorId", "kFBLeftFootPinkyANodeId", "left"),
+        ("kFBRightFootThumbEffectorId", "kFBRightFootThumbANodeId", "right"),
+        ("kFBRightFootIndexEffectorId", "kFBRightFootIndexANodeId", "right"),
+        ("kFBRightFootMiddleEffectorId", "kFBRightFootMiddleANodeId", "right"),
+        ("kFBRightFootRingEffectorId", "kFBRightFootRingANodeId", "right"),
+        ("kFBRightFootPinkyEffectorId", "kFBRightFootPinkyANodeId", "right"),
+    ):
+        eid = getattr(eff_enum, eff_name, None)
+        nid = getattr(node_enum, node_name, None)
+        if eid is not None and nid is not None:
+            eff_to_node.append((eid, nid, is_foot_side))
+
+    aux_sets = []
+    default_set = None
+    if set_enum is not None:
+        names_map = getattr(set_enum, "names", None)
+        if isinstance(names_map, dict):
+            for name, enum_val in names_map.items():
+                lower = str(name).lower()
+                if "default" in lower:
+                    default_set = enum_val
+                elif "aux" in lower:
+                    aux_sets.append(enum_val)
+        else:
+            default_set = getattr(
+                set_enum,
+                "FBEffectorSetDefault",
+                getattr(set_enum, "kFBEffectorSetDefault", None),
+            )
+            for idx in range(1, 15):
+                sid = getattr(
+                    set_enum,
+                    "FBEffectorSetAux%d" % idx,
+                    getattr(set_enum, "kFBEffectorSetAux%d" % idx, None),
+                )
+                if sid is not None:
+                    aux_sets.append(sid)
+    ref_node_id = getattr(node_enum, "kFBReferenceNodeId", None)
+
+    for character in characters:
+        matched_node_id = None
+        matched_side = None
+        is_aux = False
+
+        for eid, nid, side in eff_to_node:
+            try:
+                eff_model = (
+                    character.GetEffectorModel(eid, default_set)
+                    if default_set is not None
+                    else character.GetEffectorModel(eid)
+                )
+            except Exception:
+                eff_model = None
+            if _same_model(eff_model, model):
+                matched_node_id = nid
+                matched_side = side
+                break
+
+            try:
+                skel_model = character.GetModel(nid)
+            except Exception:
+                skel_model = None
+            if _same_model(skel_model, model):
+                matched_node_id = nid
+                matched_side = side
+                break
+
+            try:
+                ctrl_model = character.GetCtrlRigModel(nid)
+            except Exception:
+                ctrl_model = None
+            if _same_model(ctrl_model, model):
+                matched_node_id = nid
+                matched_side = side
+                break
+
+            for sid in aux_sets:
+                try:
+                    aux_model = character.GetEffectorModel(eid, sid)
+                except Exception:
+                    aux_model = None
+                if _same_model(aux_model, model):
+                    matched_node_id = nid
+                    matched_side = side
+                    is_aux = True
+                    break
+            if matched_node_id is not None:
+                break
+
+        if matched_node_id is None:
+            continue
+
+        try:
+            ref_y = (
+                _character_body_node_stance_y(character, sdk, ref_node_id)
+                if ref_node_id is not None
+                else 0.0
+            )
+            node_y = (
+                _character_body_node_stance_y(character, sdk, matched_node_id)
+                - ref_y
+            )
+            # Calibrate against FootBottomToAnkle if the character's T-pose hovered
+            ankle_id = getattr(
+                node_enum,
+                "kFBLeftAnkleNodeId"
+                if matched_side == "left"
+                else "kFBRightAnkleNodeId",
+                None,
+            )
+            floor_err = 0.0
+            prop_bottom = character.PropertyList.Find("FootBottomToAnkle")
+            if prop_bottom is not None and ankle_id is not None:
+                bottom_to_ankle = float(prop_bottom.Data)
+                if bottom_to_ankle > 1e-4:
+                    ankle_y = (
+                        _character_body_node_stance_y(character, sdk, ankle_id)
+                        - ref_y
+                    )
+                    floor_err = ankle_y - bottom_to_ankle
+            sole_offset = max(0.0, node_y - floor_err)
+
+            if is_aux and world_y_samples:
+                # Aux pivots may be placed either at the ankle/toe joint OR right on
+                # the sole/heel (Y ~ 0).  Only apply joint sole_offset when the Aux
+                # effector's lowest world Y sits near joint height rather than sole 0.
+                min_y = min(world_y_samples)
+                if abs(min_y) < abs(min_y - sole_offset):
+                    return 0.0
+            return sole_offset
+        except Exception:
+            return 0.0
+
+    return 0.0
+
+
+def _populate_world_space_for_targets(context, targets):
+    """Populate world-space position samples & parent inverse matrices for targets.
+
+    - Root models with zero pivots/offsets use the zero-cost identity fast path.
+    - Models under a static parent hierarchy compute exact world positions and
+      parent inverse matrices in O(N) without stepping the timeline.
+    - Models under an animated parent hierarchy (e.g. LeftToeBase under LeftFoot)
+      sample world transforms in one timeline pass and restore LocalTime cleanly.
+    """
+    if not targets:
+        return
+    scene = getattr(context, "scene", None)
+    animated_targets = []
+
+    for target in targets:
+        model = target.model
+        if model is None:
+            continue
+        parent = _model_parent(model, scene)
+        chain = _ancestor_chain(model, scene)
+        has_pivots = _has_non_zero_pivots(model)
+        parent_animated = any(_model_has_animated_trs(p) for p in chain)
+
+        if parent is None and not has_pivots:
+            # Verify whether model world pos already equals local pos (root fast path)
+            _m, w_now = _read_world_mat3_and_pos(model)
+            if w_now is None:
+                continue
+            l_now = _vec3_from_prop(model, "Translation")
+            if (
+                abs(w_now[0] - l_now[0]) <= 1e-4
+                and abs(w_now[1] - l_now[1]) <= 1e-4
+                and abs(w_now[2] - l_now[2]) <= 1e-4
+            ):
+                continue
+
+        if not parent_animated and not has_pivots:
+            # Static parent (e.g. offset/rotated Ctrl:Reference): O(N) with 0 timeline steps
+            if parent is not None:
+                parent_mat3, _parent_pos = _read_world_mat3_and_pos(parent)
+                if parent_mat3 is None:
+                    continue
+            else:
+                parent_mat3 = IDENTITY_MAT3
+            _m, w_now = _read_world_mat3_and_pos(model)
+            if w_now is None:
+                continue
+            l_now = _vec3_from_prop(model, "Translation")
+            mapped_now = _mat3_mul_vec(parent_mat3, l_now)
+            offset = (
+                w_now[0] - mapped_now[0],
+                w_now[1] - mapped_now[1],
+                w_now[2] - mapped_now[2],
+            )
+            parent_inv = _mat3_inverse(parent_mat3)
+            wx, wy, wz = [], [], []
+            lx_arr = target.local_grid_samples.get("x")
+            ly_arr = target.local_grid_samples.get("y")
+            lz_arr = target.local_grid_samples.get("z")
+            for idx in range(len(target.grid_times)):
+                l_vec = (
+                    lx_arr[idx] if lx_arr is not None else l_now[0],
+                    ly_arr[idx] if ly_arr is not None else l_now[1],
+                    lz_arr[idx] if lz_arr is not None else l_now[2],
+                )
+                w_vec = _mat3_mul_vec(parent_mat3, l_vec)
+                wx.append(offset[0] + w_vec[0])
+                wy.append(offset[1] + w_vec[1])
+                wz.append(offset[2] + w_vec[2])
+            target.set_world_space_data(
+                {"x": wx, "y": wy, "z": wz},
+                parent_inv_by_index=None,
+                static_parent_inv=parent_inv,
+            )
+            continue
+
+        # Animated parent or rotating pivots: needs timeline evaluation pass
+        animated_targets.append((target, parent))
+
+    if not animated_targets:
+        return
+
+    player = getattr(context, "player_control", None)
+    system = getattr(context, "system", None)
+    if player is None or scene is None:
+        return
+
+    union_times = set()
+    for target, _parent in animated_targets:
+        union_times.update(target.grid_times)
+    sorted_times = sorted(union_times)
+    if not sorted_times:
+        return
+
+    # Allocate storage per animated target
+    sampled_world = {
+        t: {"x": [0.0] * len(t.grid_times), "y": [0.0] * len(t.grid_times), "z": [0.0] * len(t.grid_times)}
+        for t, _p in animated_targets
+    }
+    sampled_inv = {
+        t: [IDENTITY_MAT3] * len(t.grid_times) for t, _p in animated_targets
+    }
+
+    try:
+        from pyfbsdk import FBTime
+    except Exception:
+        FBTime = None
+
+    saved_time = None
+    try:
+        if system is not None:
+            saved_time = getattr(system, "LocalTime", None)
+        for t_ticks in sorted_times:
+            fb_t = FBTime(int(t_ticks)) if FBTime is not None else int(t_ticks)
+            player.Goto(fb_t)
+            scene.Evaluate()
+            for target, parent in animated_targets:
+                g_idx = target.grid_index_by_time.get(t_ticks)
+                if g_idx is None:
+                    continue
+                _m, w_pos = _read_world_mat3_and_pos(target.model)
+                if w_pos is None:
+                    continue
+                if parent is not None:
+                    p_mat3, _p_pos = _read_world_mat3_and_pos(parent)
+                    p_inv = (
+                        _mat3_inverse(p_mat3)
+                        if p_mat3 is not None
+                        else IDENTITY_MAT3
+                    )
+                else:
+                    p_inv = IDENTITY_MAT3
+                sampled_world[target]["x"][g_idx] = w_pos[0]
+                sampled_world[target]["y"][g_idx] = w_pos[1]
+                sampled_world[target]["z"][g_idx] = w_pos[2]
+                sampled_inv[target][g_idx] = p_inv
+    finally:
+        if saved_time is not None:
+            try:
+                player.Goto(saved_time)
+                scene.Evaluate()
+            except Exception:
+                pass
+
+    for target, _parent in animated_targets:
+        target.set_world_space_data(
+            sampled_world[target],
+            parent_inv_by_index=sampled_inv[target],
+            static_parent_inv=IDENTITY_MAT3,
+        )
+
+
 def capture_contact_targets(context):
     """Capture immutable Translation (+ optional Rotation) targets for selected models."""
     models = _discover_target_models(context)
@@ -605,6 +1138,14 @@ def capture_contact_targets(context):
         )
         if len(target.grid_times) >= 2:
             targets.append(target)
+
+    _populate_world_space_for_targets(context, targets)
+    for target in targets:
+        target.floor_y_offset = _resolve_character_floor_offset_y(
+            context,
+            target.model,
+            target.grid_samples.get("y"),
+        )
     return tuple(targets)
 
 
@@ -820,6 +1361,7 @@ class ContactLockMutationService(object):
         self.targets = tuple(targets)
         self.frame_ticks = max(1, int(frame_ticks))
         self._dirty_indices_by_curve = {}
+        self._zone_indices_by_curve = {}
         self._dirty = False
         self.last_zones_by_target = {}
         self.last_affected_keys = 0
@@ -959,9 +1501,9 @@ class ContactLockMutationService(object):
         xz_target,
         edge_feather_frames,
     ):
-        """Return ``(value_map, inner_tangent_map)`` for one captured curve."""
+        """Return ``(value_map, inner_tangent_map, zone_key_set)`` for one captured curve."""
         if not zones or strength <= EPSILON:
-            return {}, {}
+            return {}, {}, set()
 
         value_map = {}
         inner_tangent_map = {}
@@ -1049,7 +1591,257 @@ class ContactLockMutationService(object):
                     delta = weighted_delta
                 value_map[idx] = captured.values[idx] + delta
 
-        return value_map, inner_tangent_map
+        return value_map, inner_tangent_map, zone_key_set
+
+    def _compute_world_translation_edits(
+        self,
+        target,
+        per_axis_zones,
+        active_axes,
+        strength,
+        y_target,
+        floor_y,
+        xz_target,
+        edge_feather_frames,
+    ):
+        """Compute world-space translation stabilization mapped back into local curves.
+
+        Returns ``(value_maps, tangent_maps, zone_index_sets)`` keyed by local axis
+        ``'x' | 'y' | 'z'``.  When a model has an offset or rotated parent (e.g.
+        ``LeftToeBase`` under ``LeftFoot``), ``Floor Y`` acts on true Global World Y
+        and maps the exact displacement back through ``A_parent(t)^-1``.
+        """
+        value_maps = {axis: {} for axis in target.translation_curves}
+        tangent_maps = {axis: {} for axis in target.translation_curves}
+        zone_index_sets = {axis: set() for axis in target.translation_curves}
+        if strength <= EPSILON or not target.grid_times:
+            return value_maps, tangent_maps, zone_index_sets
+
+        grid_times = target.grid_times
+        grid_count = len(grid_times)
+        feather_frames = max(0, int(edge_feather_frames))
+        feather_ticks = feather_frames * self.frame_ticks
+        feather_denom = float(feather_ticks + self.frame_ticks)
+
+        # World-space displacement per grid index: [dx, dy, dz]
+        world_deltas = {}
+        world_zone_axes = {}  # grid_idx -> set of active world axis names in zone
+
+        for axis in AXIS_ORDER:
+            if axis not in active_axes:
+                continue
+            zones = per_axis_zones.get(axis, ())
+            world_vals = target.grid_samples.get(axis)
+            if not zones or world_vals is None:
+                continue
+            a_idx = AXIS_INDEX[axis]
+            axis_zone_gidxs = set()
+            zone_records = []
+
+            for zone in zones:
+                lo = bisect.bisect_left(grid_times, int(zone.start_ticks))
+                hi = bisect.bisect_right(grid_times, int(zone.end_ticks))
+                g_indices = tuple(range(lo, hi))
+                if not g_indices:
+                    continue
+                orig_vals = [world_vals[g] for g in g_indices]
+                effective_floor_y = (
+                    float(floor_y) + float(getattr(target, "floor_y_offset", 0.0))
+                )
+                target_val = _zone_target_value(
+                    orig_vals,
+                    "translation",
+                    axis,
+                    y_target=y_target,
+                    floor_y=effective_floor_y,
+                    xz_target=xz_target,
+                )
+                axis_zone_gidxs.update(g_indices)
+                for g in g_indices:
+                    delta = strength * (target_val - world_vals[g])
+                    vec = world_deltas.get(g)
+                    if vec is None:
+                        vec = [0.0, 0.0, 0.0]
+                        world_deltas[g] = vec
+                    vec[a_idx] = delta
+                    world_zone_axes.setdefault(g, set()).add(axis)
+                zone_records.append((zone, g_indices, target_val))
+
+            if feather_frames > 0 and zone_records:
+                feather_accum = {}
+                for zone, g_indices, target_val in zone_records:
+                    first_g = g_indices[0]
+                    last_g = g_indices[-1]
+                    left_delta = strength * (target_val - world_vals[first_g])
+                    right_delta = strength * (target_val - world_vals[last_g])
+
+                    if abs(left_delta) > EPSILON:
+                        g = first_g - 1
+                        while g >= 0:
+                            dist = zone.start_ticks - grid_times[g]
+                            if dist > feather_ticks:
+                                break
+                            if g not in axis_zone_gidxs and dist > 0:
+                                w = _cosine_falloff(float(dist) / feather_denom)
+                                num, wsum = feather_accum.get(g, (0.0, 0.0))
+                                feather_accum[g] = (
+                                    num + w * left_delta,
+                                    wsum + w,
+                                )
+                            g -= 1
+
+                    if abs(right_delta) > EPSILON:
+                        g = last_g + 1
+                        while g < grid_count:
+                            dist = grid_times[g] - zone.end_ticks
+                            if dist > feather_ticks:
+                                break
+                            if g not in axis_zone_gidxs and dist > 0:
+                                w = _cosine_falloff(float(dist) / feather_denom)
+                                num, wsum = feather_accum.get(g, (0.0, 0.0))
+                                feather_accum[g] = (
+                                    num + w * right_delta,
+                                    wsum + w,
+                                )
+                            g += 1
+
+                for g, (w_delta, w_sum) in feather_accum.items():
+                    if g in axis_zone_gidxs:
+                        continue
+                    delta = (w_delta / w_sum) if w_sum > 1.0 else w_delta
+                    vec = world_deltas.get(g)
+                    if vec is None:
+                        vec = [0.0, 0.0, 0.0]
+                        world_deltas[g] = vec
+                    vec[a_idx] = delta
+
+        # Build quick tick->key_index lookup for each local translation curve
+        key_index_maps = {
+            axis: {t: idx for idx, t in enumerate(cap.times)}
+            for axis, cap in target.translation_curves.items()
+        }
+
+        all_touched_g = sorted(set(world_deltas.keys()) | set(world_zone_axes.keys()))
+        for g in all_touched_g:
+            t_ticks = grid_times[g]
+            dW = world_deltas.get(g, (0.0, 0.0, 0.0))
+            inv_mat = target.parent_inv_at_index(g)
+            dL = _mat3_mul_vec(inv_mat, dW)
+            z_axes = world_zone_axes.get(g, ())
+
+            for local_axis, cap in target.translation_curves.items():
+                key_idx = key_index_maps[local_axis].get(t_ticks)
+                if key_idx is None:
+                    continue
+                c_idx = AXIS_INDEX[local_axis]
+                in_zone_for_local = any(
+                    abs(inv_mat[c_idx][AXIS_INDEX[wa]]) > 1e-4
+                    for wa in z_axes
+                )
+                if in_zone_for_local:
+                    zone_index_sets[local_axis].add(key_idx)
+                    value_maps[local_axis][key_idx] = (
+                        cap.values[key_idx] + dL[c_idx]
+                    )
+                elif abs(dL[c_idx]) > EPSILON:
+                    value_maps[local_axis][key_idx] = (
+                        cap.values[key_idx] + dL[c_idx]
+                    )
+
+        # Flatten inner cubic tangents on contiguous zone runs whose local result is flat
+        for local_axis, z_set in zone_index_sets.items():
+            if not z_set:
+                continue
+            v_map = value_maps[local_axis]
+            ordered = sorted(z_set)
+            run_start = 0
+            while run_start < len(ordered):
+                run_end = run_start
+                while (
+                    run_end + 1 < len(ordered)
+                    and ordered[run_end + 1] == ordered[run_end] + 1
+                ):
+                    run_end += 1
+                run = ordered[run_start : run_end + 1]
+                run_vals = [v_map[i] for i in run]
+                if len(run) >= 2 and (max(run_vals) - min(run_vals)) <= 1e-3:
+                    run_set = set(run)
+                    for idx in run:
+                        tangent_maps[local_axis][idx] = (
+                            (idx - 1) in run_set,
+                            (idx + 1) in run_set,
+                        )
+                run_start = run_end + 1
+
+        return value_maps, tangent_maps, zone_index_sets
+
+    def _apply_curve_edits(
+        self,
+        captured,
+        new_values,
+        new_tangents,
+        zone_indices,
+        strength,
+        tangent_mode_enum,
+    ):
+        prev_dirty = self._dirty_indices_by_curve.get(captured, set())
+        new_dirty = set(new_values.keys())
+        to_restore = prev_dirty - new_dirty
+        if zone_indices:
+            self._zone_indices_by_curve[captured] = set(zone_indices)
+        else:
+            self._zone_indices_by_curve.pop(captured, None)
+
+        if not new_dirty and not to_restore:
+            return False, 0
+
+        curve = captured.curve
+        token = _begin_curve_edit(curve)
+        changed = False
+        try:
+            for idx in sorted(to_restore):
+                snap = captured.keys[idx]
+                self._set_value(curve, idx, snap.original_value)
+                snap.current_value = snap.original_value
+                if captured.cubic_flags.get(idx, False):
+                    self._restore_key_tangent(
+                        captured,
+                        idx,
+                        tangent_mode_enum,
+                    )
+                changed = True
+
+            for idx, val in sorted(new_values.items()):
+                snap = captured.keys[idx]
+                self._set_value(curve, idx, val)
+                snap.current_value = float(val)
+                if captured.cubic_flags.get(idx, False):
+                    sides = new_tangents.get(idx)
+                    if sides is not None:
+                        self._flatten_key_tangent(
+                            captured,
+                            idx,
+                            sides[0],
+                            sides[1],
+                            strength,
+                            tangent_mode_enum,
+                        )
+                    elif idx in prev_dirty:
+                        self._restore_key_tangent(
+                            captured,
+                            idx,
+                            tangent_mode_enum,
+                        )
+                changed = True
+        finally:
+            _end_curve_edit(curve, token)
+            self._restore_selection(captured, prev_dirty | new_dirty)
+
+        if new_dirty:
+            self._dirty_indices_by_curve[captured] = new_dirty
+        else:
+            self._dirty_indices_by_curve.pop(captured, None)
+        return changed, len(zone_indices)
 
     def detect(
         self,
@@ -1101,6 +1893,7 @@ class ContactLockMutationService(object):
         )
 
         if strength <= EPSILON:
+            self._zone_indices_by_curve.clear()
             self.last_affected_keys = self._count_zone_keys(
                 zones_by_target,
                 include_rotation=include_rotation,
@@ -1115,34 +1908,57 @@ class ContactLockMutationService(object):
 
         for target in self.targets:
             per_axis_zones = zones_by_target.get(target) or {}
-            # Build combined zones for rotation when per_axis mode is active
-            all_target_zones = None
-            if include_rotation and target.rotation_curves:
-                all_target_zones = per_axis_zones
 
-            for captured in target.all_captured_curves():
-                is_rot = captured.channel_kind == "rotation"
-                if is_rot and not include_rotation:
+            # 1. World-space Translation curves mapped into parent-local curves
+            t_values, t_tangents, t_zone_sets = (
+                self._compute_world_translation_edits(
+                    target,
+                    per_axis_zones,
+                    active_axes=active_axes,
+                    strength=strength,
+                    y_target=y_target,
+                    floor_y=floor_y,
+                    xz_target=xz_target,
+                    edge_feather_frames=edge_feather_frames,
+                )
+            )
+            for axis in AXIS_ORDER:
+                captured = target.translation_curves.get(axis)
+                if captured is None:
+                    continue
+                changed, z_count = self._apply_curve_edits(
+                    captured,
+                    t_values.get(axis, {}),
+                    t_tangents.get(axis, {}),
+                    t_zone_sets.get(axis, set()),
+                    strength,
+                    tangent_mode_enum,
+                )
+                any_changed = any_changed or changed
+                affected_keys += z_count
+
+            # 2. Optional Rotation curves inside detected contact zones
+            for axis in AXIS_ORDER:
+                captured = target.rotation_curves.get(axis)
+                if captured is None:
+                    continue
+                if not include_rotation or axis not in active_axes:
                     zones = ()
-                elif captured.axis not in active_axes:
-                    zones = ()
-                elif is_rot:
-                    zones = (all_target_zones or {}).get(captured.axis, ())
-                    if not zones and all_target_zones:
-                        # Fallback to any detected translation zone on this target
+                else:
+                    zones = per_axis_zones.get(axis, ())
+                    if not zones and per_axis_zones:
                         merged = []
                         seen_spans = set()
-                        for z_list in all_target_zones.values():
+                        for z_list in per_axis_zones.values():
                             for z in z_list:
                                 span = (z.start_ticks, z.end_ticks)
                                 if span not in seen_spans:
                                     seen_spans.add(span)
                                     merged.append(z)
-                        zones = tuple(sorted(merged, key=lambda z: z.start_ticks))
-                else:
-                    zones = per_axis_zones.get(captured.axis, ())
-
-                new_values, new_tangents = self._compute_curve_edits(
+                        zones = tuple(
+                            sorted(merged, key=lambda z: z.start_ticks)
+                        )
+                new_values, new_tangents, z_set = self._compute_curve_edits(
                     captured,
                     zones,
                     target.range_start,
@@ -1153,64 +1969,45 @@ class ContactLockMutationService(object):
                     xz_target=xz_target,
                     edge_feather_frames=edge_feather_frames,
                 )
-
-                prev_dirty = self._dirty_indices_by_curve.get(captured, set())
-                new_dirty = set(new_values.keys())
-                to_restore = prev_dirty - new_dirty
-                if not new_dirty and not to_restore:
-                    continue
-
-                curve = captured.curve
-                token = _begin_curve_edit(curve)
-                try:
-                    for idx in sorted(to_restore):
-                        snap = captured.keys[idx]
-                        self._set_value(curve, idx, snap.original_value)
-                        snap.current_value = snap.original_value
-                        if captured.cubic_flags.get(idx, False):
-                            self._restore_key_tangent(
-                                captured,
-                                idx,
-                                tangent_mode_enum,
-                            )
-                        any_changed = True
-
-                    for idx, val in sorted(new_values.items()):
-                        snap = captured.keys[idx]
-                        self._set_value(curve, idx, val)
-                        snap.current_value = float(val)
-                        if captured.cubic_flags.get(idx, False):
-                            sides = new_tangents.get(idx)
-                            if sides is not None:
-                                self._flatten_key_tangent(
-                                    captured,
-                                    idx,
-                                    sides[0],
-                                    sides[1],
-                                    strength,
-                                    tangent_mode_enum,
-                                )
-                            elif idx in prev_dirty:
-                                # Key shifted from zone interior to edge feather
-                                self._restore_key_tangent(
-                                    captured,
-                                    idx,
-                                    tangent_mode_enum,
-                                )
-                        any_changed = True
-                finally:
-                    _end_curve_edit(curve, token)
-                    self._restore_selection(captured, prev_dirty | new_dirty)
-
-                if new_dirty:
-                    self._dirty_indices_by_curve[captured] = new_dirty
-                    affected_keys += len(new_dirty)
-                else:
-                    self._dirty_indices_by_curve.pop(captured, None)
+                changed, z_count = self._apply_curve_edits(
+                    captured,
+                    new_values,
+                    new_tangents,
+                    z_set,
+                    strength,
+                    tangent_mode_enum,
+                )
+                any_changed = any_changed or changed
+                affected_keys += z_count
 
         self.last_affected_keys = affected_keys
         self._dirty = bool(self._dirty_indices_by_curve)
         return any_changed
+
+    def select_flattened_keys(self):
+        """Select strictly the flattened zone keys (excluding edge-feathered neighbors)."""
+        if not self._zone_indices_by_curve:
+            return False
+        for target in self.targets:
+            for captured in target.all_captured_curves():
+                zone_set = self._zone_indices_by_curve.get(captured, set())
+                curve = captured.curve
+                token = _begin_curve_edit(curve)
+                try:
+                    for idx in range(len(captured.keys)):
+                        desired = idx in zone_set
+                        try:
+                            curve.Keys[idx].Selected = desired
+                            continue
+                        except Exception:
+                            pass
+                        try:
+                            curve.KeySetSelected(idx, desired)
+                        except Exception:
+                            pass
+                finally:
+                    _end_curve_edit(curve, token)
+        return True
 
     def _count_zone_keys(self, zones_by_target, include_rotation=False):
         total = 0
@@ -1303,5 +2100,6 @@ class ContactLockMutationService(object):
                 self._restore_selection(captured, dirty_indices)
 
         self._dirty_indices_by_curve.clear()
+        self._zone_indices_by_curve.clear()
         self._dirty = False
         return True
