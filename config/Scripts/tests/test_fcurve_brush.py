@@ -477,6 +477,81 @@ class SmoothBrushTests(unittest.TestCase):
         self.assertEqual([(controller, new_surface)], rebound)
         self.assertIs(stored.get(id(new_surface)), expected_tx)
 
+    def test_pass_through_allows_frame_keys_and_recaptures_on_span_change(self):
+        states = [KeyState(100, 0.0, False), KeyState(200, 10.0, False)]
+        curve = FakeCurve(states)
+        prop = types.SimpleNamespace(
+            Name="Tx",
+            GetAnimationNode=lambda: types.SimpleNamespace(Nodes=(), FCurve=curve),
+            GetSubMemberCount=lambda: 1,
+        )
+        surface = types.SimpleNamespace(
+            rect=lambda: types.SimpleNamespace(
+                topLeft=lambda: types.SimpleNamespace(x=lambda: 0, y=lambda: 0),
+                width=lambda: 400,
+                height=lambda: 300,
+            ),
+            mapToGlobal=lambda pt: pt,
+            width=lambda: 400,
+            height=lambda: 300,
+        )
+        current_span = [0, 500]
+        fake_span = types.SimpleNamespace(
+            GetStart=lambda: types.SimpleNamespace(Get=lambda: current_span[0]),
+            GetStop=lambda: types.SimpleNamespace(Get=lambda: current_span[1]),
+        )
+        captures = []
+        context = types.SimpleNamespace(
+            fcurves_settings={},
+            animation_layer=None,
+            fcurves=types.SimpleNamespace(
+                selected_properties=lambda: (prop,),
+                displayed_time_span=lambda _s=None: fake_span,
+            ),
+            evaluation=types.SimpleNamespace(request_fcurve=lambda: None),
+            undo=types.SimpleNamespace(begin=lambda _l: FakeUndoTx([])),
+            overlays=types.SimpleNamespace(),
+            input=types.SimpleNamespace(mouse_button_down=lambda _b: False),
+            graph_transforms=types.SimpleNamespace(
+                invalidate_surface=lambda _s: None,
+                put=lambda _s, _t: None,
+            ),
+        )
+        controller = FCurveSmoothBrushController(context, surface)
+        controller.active = True
+        controller.records = ()
+        controller.transform = types.SimpleNamespace(
+            plot_rect=(50.0, 4.0, 380.0, 260.0),
+            time_span=(0, 500),
+        )
+
+        # Unmodified F / A pass through so user can frame curve while brush is active
+        self.assertTrue(
+            controller.should_pass_through({"type": "key_press", "key": "F", "shift": False, "control": False, "alt": False})
+        )
+        self.assertTrue(
+            controller.should_pass_through({"type": "key_press", "key": "A", "shift": False, "control": False, "alt": False})
+        )
+
+        # Even if _transform_dirty were cleared, span change triggers recapture
+        controller._transform_dirty = False
+        current_span[0], current_span[1] = 100, 250
+        new_tx = types.SimpleNamespace(
+            plot_rect=(50.0, 4.0, 380.0, 260.0),
+            time_span=(100, 250),
+        )
+        with mock.patch(
+            "mobu_tools_manager.fcurves.brush._valid_widget",
+            return_value=True,
+        ), mock.patch(
+            "mobu_tools_manager.fcurves.brush.FCurveViewTransform.capture",
+            side_effect=lambda *_a: captures.append(True) or new_tx,
+        ):
+            controller._ensure_transform(force=False)
+
+        self.assertEqual([True], captures)
+        self.assertIs(controller.transform, new_tx)
+
 
 if __name__ == "__main__":
     unittest.main()

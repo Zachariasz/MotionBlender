@@ -63,7 +63,7 @@ MotionBuilder's Python (`mobupy.exe -m unittest discover -s tests`).
 | --- | --- |
 | `test_interactions.py` | Shared session states, precision/snap transitions, Viewer axis/orbit restarts, handoff, terminal cleanup. |
 | `test_cursor_coordinator.py` | Cursor/overlay ownership, key-up passthrough, capture release, camera recovery. |
-| `test_transform_runtime.py` | Viewer axis preservation, Scale restart evaluation ordering, frozen guide centering, snapping, target ordering, and FCurve view mapping, including integer-multiple OCR scale rejection. |
+| `test_transform_runtime.py` | Viewer axis preservation, Scale restart evaluation ordering, frozen guide centering, snapping, target ordering, and FCurve view mapping, including integer-multiple OCR scale rejection, bottom time-ruler X calibration, ruler-tick column filtering, quantized cadence tie-breaking, zero-axis injection, and single-row minor-grid scaling. |
 | `test_transform_rotate.py` | Object orbit/trackball behavior and tangent rotation. |
 | `test_transform_scale.py` | Object/FCurve scale, tangent-side behavior, and restoration. |
 | `test_hik_manipulation.py` | Keying modes, body parts, pins, Reach, FK routing, cleanup. |
@@ -73,7 +73,7 @@ MotionBuilder's Python (`mobupy.exe -m unittest discover -s tests`).
 | `test_fcurve_add_key.py` | Selected-curve insertion, existing-key no-op, shared undo/evaluation, rollback. |
 | `test_fcurve_loop_sync.py` | Syncing loop boundary key tangents across selected FCurves. |
 | `test_fcurve_feather.py` | Anchor-locked neighbor feathering (`Bridge Ease` / `Taubin Relax`), bidirectional `Match Edge (L/R)` selection easing, multi-island isolation, tangent restore, `FCurveFeatherStrategy` preview/cancel, dynamic Mouse Wheel range/tension adjustment, and `InteractionSession` wheel routing. |
-| `test_fcurve_brush.py` | FCurve Smooth Brush 2D/1D falloff, `Lock Selected` protection, $\Delta t$ weighting, `MiddleButton`/edge-control zoom pass-through, surface reacquisition on wrapper invalidation, and per-stroke undo. |
+| `test_fcurve_brush.py` | FCurve Smooth Brush 2D/1D falloff, `Lock Selected` protection, $\Delta t$ weighting, `MiddleButton`/`F`/`A` framing/edge-control zoom pass-through, span-change transform recapture, surface reacquisition on wrapper invalidation, and per-stroke undo. |
 | `test_fcurve_toolbar.py` | Manager-owned FCurves `...` toolbar attachment on `FCurvePropertyView`, settings persistence, quick dispatch, and cleanup. |
 | `test_fcurve_flatten.py` | Bipolar `Shift+V` FCurve key flattening (`-100%` First Key to `+100%` Last Key), inner-tangent flattening with outer-handle preservation, lossless `0%`/cancel restore, `InputRouter` context gating, and Blender Breakdown slider overlay rendering. |
 | `test_exact_layer_bake.py` | 4-point cubic Hermite derivative solver, stepped/constant detection, Euler unrolling, multi-layer merge/non-destructive bake, and player-state restoration. |

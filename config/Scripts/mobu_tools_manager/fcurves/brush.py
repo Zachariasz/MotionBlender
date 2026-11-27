@@ -172,6 +172,9 @@ class FCurveSmoothBrushController(object):
         self._snapshot_cache = {}
         self._native_drag_active = False
         self._refresh_timer = None
+        self._capturing_snapshot = False
+        self._observer_attached = False
+        self._last_layer_id = None
 
     def _load_settings(self):
         settings = {}
@@ -246,6 +249,14 @@ class FCurveSmoothBrushController(object):
             self.stop,
             self.surface,
         )
+        ui_ctx = getattr(self.context, "ui_context", None)
+        add_obs = getattr(ui_ctx, "add_event_observer", None)
+        if callable(add_obs) and not self._observer_attached:
+            try:
+                add_obs(self._on_ui_event)
+                self._observer_attached = True
+            except Exception:
+                pass
         self.active = True
         self._refresh_curve_cache()
         self._update_overlay(repaint_immediately=True)
@@ -261,6 +272,15 @@ class FCurveSmoothBrushController(object):
         self.painting = False
         self.pending_right_exit = False
         self._native_drag_active = False
+        if self._observer_attached:
+            ui_ctx = getattr(self.context, "ui_context", None)
+            rem_obs = getattr(ui_ctx, "remove_event_observer", None)
+            if callable(rem_obs):
+                try:
+                    rem_obs(self._on_ui_event)
+                except Exception:
+                    pass
+            self._observer_attached = False
         self._stop_refresh_timer()
         self._end_stroke(commit=True)
         try:
@@ -291,7 +311,7 @@ class FCurveSmoothBrushController(object):
             except Exception:
                 pass
 
-    def _schedule_transform_refresh(self):
+    def _schedule_transform_refresh(self, delay_ms=45):
         self._transform_dirty = True
         if not self.active:
             return
@@ -308,9 +328,38 @@ class FCurveSmoothBrushController(object):
             timer.timeout.connect(self._on_delayed_refresh)
             self._refresh_timer = timer
         try:
-            self._refresh_timer.start(30)
+            self._refresh_timer.start(int(delay_ms))
         except Exception:
             pass
+
+    def _on_ui_event(self, watched, event):
+        if not self.active or self._capturing_snapshot or self.painting:
+            return False
+        try:
+            etype = event.type()
+            ename = str(getattr(etype, "name", etype))
+        except Exception:
+            return False
+        if ename not in ("Wheel", "MouseButtonRelease", "Resize"):
+            return False
+        try:
+            cls_name = ""
+            acc_name = ""
+            if hasattr(watched, "accessibleName"):
+                acc_name = str(watched.accessibleName() or "")
+            if hasattr(watched, "metaObject"):
+                cls_name = str(watched.metaObject().className() or "")
+            if (
+                watched is self.surface
+                or "FCurve" in acc_name
+                or "TopPanel" in acc_name
+                or "FrameAll" in acc_name
+                or "FCurve" in cls_name
+            ):
+                self._schedule_transform_refresh(50)
+        except Exception:
+            pass
+        return False
 
     def _on_delayed_refresh(self):
         if not self.active:
@@ -336,6 +385,16 @@ class FCurveSmoothBrushController(object):
     def should_pass_through(self, payload):
         event_type = payload.get("type")
         button = payload.get("button")
+        if event_type in ("key_press", "key_release"):
+            key = str(payload.get("key") or "").upper()
+            if (
+                key in ("F", "A")
+                and not payload.get("control")
+                and not payload.get("alt")
+                and not payload.get("shift")
+            ):
+                self._schedule_transform_refresh(60)
+                return True
         if event_type in ("mouse_press", "mouse_move", "mouse_release"):
             if button == "middle" or self.context.input.mouse_button_down("middle"):
                 self._schedule_transform_refresh()
@@ -365,10 +424,32 @@ class FCurveSmoothBrushController(object):
                 return True
         return False
 
+    def _current_view_state(self):
+        layer_id = id(getattr(self.context, "animation_layer", None))
+        span_tuple = None
+        try:
+            span = self.context.fcurves.displayed_time_span(self.surface)
+            span_tuple = (int(span.GetStart().Get()), int(span.GetStop().Get()))
+        except Exception:
+            pass
+        return span_tuple, layer_id
+
     def _ensure_transform(self, force=False):
         if self._ensure_surface() is None:
             self.transform = None
             return
+        span_tuple, layer_id = self._current_view_state()
+        if (
+            self.transform is not None
+            and span_tuple is not None
+            and span_tuple != getattr(self.transform, "time_span", None)
+        ):
+            force = True
+            self._transform_dirty = True
+        if self._last_layer_id is not None and layer_id != self._last_layer_id:
+            force = True
+            self._transform_dirty = True
+            self._refresh_curve_cache()
         if self._transform_dirty or self.transform is None or force:
             if self._transform_dirty:
                 try:
@@ -385,6 +466,7 @@ class FCurveSmoothBrushController(object):
             except Exception:
                 pass
             surface_before = self.surface
+            self._capturing_snapshot = True
             try:
                 self.transform = FCurveViewTransform.capture(
                     self.context,
@@ -392,8 +474,11 @@ class FCurveSmoothBrushController(object):
                     self.records,
                     (),
                 )
+                self._last_layer_id = layer_id
             except Exception:
                 self.transform = None
+            finally:
+                self._capturing_snapshot = False
             if not _valid_widget(surface_before):
                 reacquired = self._ensure_surface()
                 if reacquired is not None:

@@ -165,6 +165,11 @@ the graph exposes no matching vertical guide, and their multi-key alignment is
 the strongest calibration signal. When multiple selected keys expose only the
 top and bottom selection bounds, those rows and the captured value extrema
 directly determine both vertical scale and origin before OCR is considered.
+For the time axis, pixel-level bottom ruler tick and frame-label OCR calibrates
+the visible time span directly when MotionBuilder's displayed time span
+diverges under zoom/pan, while blue zero-axis row injection, quantized 1/2/5
+cadence tie-breaking, and single-row minor-grid scaling keep deep decimal zooms
+aligned.
 
 ### Interactive transform transitions
 
@@ -428,7 +433,7 @@ and numeric entry accepts exact signed percentages.
 
 **Feather FCurve Neighbors** (`fcurves.feather_neighbors`, available in FCurves Quick Favorites (`Q`) and in the `...` FCurves settings toolbar) supports three modes cycled via `M` or chosen in `...`: **Bridge Ease** and **Taubin Relax** lock selected key islands (`±window_frames`, dynamically resized via **Mouse Wheel** `±1f` / `Ctrl+Wheel` `±5f`) and blend neighboring unselected keys smoothly into them; **Match Edge (L/R)** locks one boundary of a selected island (`>= 3` keys) and bidirectionally eases interior selected keys (`0%` -> `+100%` right toward the last selected key keeping the first anchored, `-100%` <- `0%` left toward the first selected key keeping the last anchored) using monotone-clamped boundary tangents, directional progression near the anchor, proportional partial-tangent preservation (`T`), and **Mouse Wheel** curve-tension control (`0%–100%`, `±5%` / `Ctrl: ±15%`).
 
-**FCurve Smooth Brush** (`fcurves.smooth_brush`, available in FCurves Quick Favorites (`Q`) and `...`) enters a multi-stroke curve relax brush over the active FCurve canvas (including multi-layer additive/base views with pre-grab metric capture, direct glyph OCR, blue zero-axis pairing, and surface reacquisition). Paint strokes with `LMB` (1 undo transaction per stroke, `Shift` precision `0.25x`), resize radius with `[`/`]` or `Shift+Wheel`, toggle `Lock Selected Keys` (`L`) and `2D Circle` / `1D Time Band` (`X`), pass through `MMB`, non-Shift `Wheel`, `Ctrl`/`Alt` gestures, and edge zoom/scrollbar interactions cleanly, and exit via `Esc`/`RMB`/`Enter`.
+**FCurve Smooth Brush** (`fcurves.smooth_brush`, available in FCurves Quick Favorites (`Q`) and `...`) enters a multi-stroke curve relax brush over the active FCurve canvas (including multi-layer additive/base views with pre-grab metric capture, bottom time-ruler X calibration, direct glyph OCR, blue zero-axis pairing, and surface reacquisition). Paint strokes with `LMB` (1 undo transaction per stroke, `Shift` precision `0.25x`), resize radius with `[`/`]` or `Shift+Wheel`, toggle `Lock Selected Keys` (`L`) and `2D Circle` / `1D Time Band` (`X`), pass through `MMB`, `F`/`A` framing keys, non-Shift `Wheel`, `Ctrl`/`Alt` gestures, and edge zoom/scrollbar interactions cleanly with automatic view-transform resynchronization on zoom/pan changes, and exit via `Esc`/`RMB`/`Enter`.
 
 ### Timeline navigation bindings
 
