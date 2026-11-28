@@ -427,7 +427,6 @@ class FCurvesToolbarController(QtCore.QObject):
         mode_combo = QtWidgets.QComboBox(feather_group)
         mode_combo.addItem("Bridge Ease", "bridge")
         mode_combo.addItem("Taubin Relax", "relax")
-        mode_combo.addItem("Match Edge (L/R)", "match_edge")
         mode_combo.currentIndexChanged.connect(self._commit_settings)
         feather_form.addRow("Mode:", mode_combo)
 

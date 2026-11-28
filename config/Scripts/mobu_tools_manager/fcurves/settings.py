@@ -3,7 +3,7 @@
 from __future__ import absolute_import
 
 
-SUPPORTED_FEATHER_MODES = ("bridge", "relax", "match_edge")
+SUPPORTED_FEATHER_MODES = ("bridge", "relax")
 SUPPORTED_BRUSH_MODES = ("2d", "1d_time")
 SUPPORTED_GRAB_FALLOFFS = ("smooth", "sphere", "linear", "sharp")
 SUPPORTED_WARP_INTERPOLATIONS = ("pchip", "catmull_rom", "linear")
@@ -23,7 +23,7 @@ DEFAULTS = {
     "feather_window_frames": 6,
     "feather_mode": "bridge",
     "feather_auto_tangents": True,
-    "feather_edge_tension": 0.65,
+    "flatten_edge_tension": 0.65,
     "brush_radius_px": 45,
     "brush_strength": 0.35,
     "brush_lock_selected": True,
@@ -88,10 +88,10 @@ def validate_fcurves_settings(values=None):
     feather_mode = str(
         incoming.get("feather_mode", DEFAULTS["feather_mode"]) or ""
     ).strip().lower()
+    if feather_mode == "match_edge":
+        feather_mode = DEFAULTS["feather_mode"]
     if feather_mode not in SUPPORTED_FEATHER_MODES:
-        raise ValueError(
-            "Feather mode must be 'bridge', 'relax', or 'match_edge'."
-        )
+        raise ValueError("Feather mode must be 'bridge' or 'relax'.")
 
     feather_auto_tangents = _coerce_bool(
         incoming.get(
@@ -102,16 +102,17 @@ def validate_fcurves_settings(values=None):
     )
 
     try:
-        feather_edge_tension = float(
-            incoming.get(
+        raw_tension = incoming.get("flatten_edge_tension")
+        if raw_tension is None:
+            raw_tension = incoming.get(
                 "feather_edge_tension",
-                DEFAULTS["feather_edge_tension"],
+                DEFAULTS["flatten_edge_tension"],
             )
-        )
+        flatten_edge_tension = float(raw_tension)
     except (TypeError, ValueError):
-        raise ValueError("Feather edge tension must be a number.")
-    if feather_edge_tension < 0.0 or feather_edge_tension > 1.0:
-        raise ValueError("Feather edge tension must be between 0.0 and 1.0.")
+        raise ValueError("Flatten edge tension must be a number.")
+    if flatten_edge_tension < 0.0 or flatten_edge_tension > 1.0:
+        raise ValueError("Flatten edge tension must be between 0.0 and 1.0.")
 
     try:
         brush_radius_px = int(
@@ -392,7 +393,7 @@ def validate_fcurves_settings(values=None):
         "feather_window_frames": window_frames,
         "feather_mode": feather_mode,
         "feather_auto_tangents": feather_auto_tangents,
-        "feather_edge_tension": round(feather_edge_tension, 4),
+        "flatten_edge_tension": round(flatten_edge_tension, 4),
         "brush_radius_px": brush_radius_px,
         "brush_strength": round(brush_strength, 4),
         "brush_lock_selected": brush_lock_selected,

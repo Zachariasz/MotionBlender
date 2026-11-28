@@ -62,7 +62,6 @@ class FCurveFeatherStrategy(object):
         self.window_frames = 6
         self.mode = "bridge"
         self.auto_tangents = True
-        self.edge_tension = 0.65
         self.strength = 0.0
         self.segment_strength = 0.0
         self._wheel_remainder = 0.0
@@ -78,14 +77,9 @@ class FCurveFeatherStrategy(object):
             ),
         )
         self.mode = str(settings.get("feather_mode", "bridge") or "bridge").lower()
-        if self.mode not in ("bridge", "relax", "match_edge"):
+        if self.mode not in ("bridge", "relax"):
             self.mode = "bridge"
         self.auto_tangents = bool(settings.get("feather_auto_tangents", True))
-        try:
-            tension = float(settings.get("feather_edge_tension", 0.65))
-        except Exception:
-            tension = 0.65
-        self.edge_tension = max(0.0, min(1.0, tension))
 
         self.records = displayed_curve_records(self.context)
         if not self.records:
@@ -174,30 +168,16 @@ class FCurveFeatherStrategy(object):
         del session
         key = str(payload.get("key") or "").upper()
         if key == "M":
-            cycle = ("bridge", "relax", "match_edge")
-            try:
-                next_idx = (cycle.index(self.mode) + 1) % len(cycle)
-            except ValueError:
-                next_idx = 0
-            self.mode = cycle[next_idx]
-            if self.mode != "match_edge":
-                self.strength = abs(float(self.strength))
-                self.segment_strength = abs(float(self.segment_strength))
+            self.mode = "relax" if self.mode == "bridge" else "bridge"
         elif key == "T":
             self.auto_tangents = not self.auto_tangents
         elif key in ("UP", "]", "93"):
-            if self.mode == "match_edge":
-                self.edge_tension = round(min(1.0, self.edge_tension + 0.05), 4)
-            else:
-                self.window_frames = min(
-                    MAX_CAPTURE_WINDOW_FRAMES,
-                    self.window_frames + 1,
-                )
+            self.window_frames = min(
+                MAX_CAPTURE_WINDOW_FRAMES,
+                self.window_frames + 1,
+            )
         elif key in ("DOWN", "[", "91"):
-            if self.mode == "match_edge":
-                self.edge_tension = round(max(0.0, self.edge_tension - 0.05), 4)
-            else:
-                self.window_frames = max(1, self.window_frames - 1)
+            self.window_frames = max(1, self.window_frames - 1)
 
     def handle_wheel(self, session, payload):
         del session
@@ -209,14 +189,6 @@ class FCurveFeatherStrategy(object):
         if not notches:
             return False
         self._wheel_remainder -= float(notches * 120)
-        if self.mode == "match_edge":
-            step = 0.15 if payload.get("control") else 0.05
-            previous = self.edge_tension
-            self.edge_tension = round(
-                max(0.0, min(1.0, self.edge_tension + (notches * step))),
-                4,
-            )
-            return abs(self.edge_tension - previous) > 1e-6
         step = 5 if payload.get("control") else 1
         previous = self.window_frames
         self.window_frames = max(
@@ -236,7 +208,6 @@ class FCurveFeatherStrategy(object):
             session.precision_active,
             session.numeric.text,
             self.window_frames,
-            self.edge_tension,
             self.mode,
             self.auto_tangents,
         )
@@ -246,18 +217,17 @@ class FCurveFeatherStrategy(object):
         numeric_value = (
             numeric_raw() if callable(numeric_raw) else numeric_raw
         )
-        low = -1.0 if self.mode == "match_edge" else 0.0
         if session.numeric.active and numeric_value is not None:
             numeric_val = float(numeric_value)
             if abs(numeric_val) > 1.0:
                 numeric_val *= 0.01
-            return max(low, min(1.0, numeric_val))
+            return max(0.0, min(1.0, numeric_val))
         cursor = payload.get("cursor", session.context.input.cursor_position())
         delta_x = float(cursor[0]) - float(session.segment_anchor[0])
         delta_strength = (
             delta_x / DRAG_PIXELS_FOR_FULL_STRENGTH
         ) * session.precision_multiplier
-        return max(low, min(1.0, self.segment_strength + delta_strength))
+        return max(0.0, min(1.0, self.segment_strength + delta_strength))
 
     def preview(self, session, payload):
         if self.service is None:
@@ -269,7 +239,6 @@ class FCurveFeatherStrategy(object):
             window_ticks,
             mode=self.mode,
             auto_tangents=self.auto_tangents,
-            edge_tension=self.edge_tension,
         )
         if changed:
             self.context.evaluation.request_fcurve()
@@ -288,16 +257,7 @@ class FCurveFeatherStrategy(object):
             )
             updater = getattr(manager, "update_fcurves_settings", None)
             if callable(updater):
-                if self.mode == "match_edge":
-                    updater(
-                        {
-                            "feather_edge_tension": round(
-                                float(self.edge_tension), 4
-                            )
-                        }
-                    )
-                else:
-                    updater({"feather_window_frames": int(self.window_frames)})
+                updater({"feather_window_frames": int(self.window_frames)})
         except Exception:
             pass
         self.context.evaluation.request_fcurve()
@@ -358,37 +318,18 @@ class FCurveFeatherStrategy(object):
                 points = tuple(pts)
 
         tangents_label = "Auto" if self.auto_tangents else "Keep"
-        if self.mode == "match_edge":
-            pct = int(round(self.strength * 100.0))
-            if pct > 0:
-                dir_text = "+%d%% -> Last" % pct
-            elif pct < 0:
-                dir_text = "%d%% <- First" % pct
-            else:
-                dir_text = "0% (L: First | R: Last)"
-            text = (
-                "Match Edge: %s | Tension: %d%% | Tangents: %s | Keys: %d"
-                "  (Wheel: Tension | M: Mode | T: Tangents)"
-                % (
-                    dir_text,
-                    int(round(self.edge_tension * 100.0)),
-                    tangents_label,
-                    int(neighbor_count),
-                )
+        mode_label = "Bridge" if self.mode == "bridge" else "Relax"
+        text = (
+            "Feather: %d%% | ±%df | %s | Tangents: %s | Keys: %d"
+            "  (Wheel: Range | M: Mode | T: Tangents)"
+            % (
+                int(round(self.strength * 100.0)),
+                int(self.window_frames),
+                mode_label,
+                tangents_label,
+                int(neighbor_count),
             )
-        else:
-            mode_label = "Bridge" if self.mode == "bridge" else "Relax"
-            text = (
-                "Feather: %d%% | ±%df | %s | Tangents: %s | Keys: %d"
-                "  (Wheel: Range | M: Mode | T: Tangents)"
-                % (
-                    int(round(self.strength * 100.0)),
-                    int(self.window_frames),
-                    mode_label,
-                    tangents_label,
-                    int(neighbor_count),
-                )
-            )
+        )
         return {
             "text": text,
             "feather_zones": zones,

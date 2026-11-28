@@ -874,7 +874,8 @@ class FlattenSessionInteractionTests(unittest.TestCase):
         )
         self.assertAlmostEqual(-0.4, session.strategy.current_factor, places=4)
 
-        # Pressing Tab mirrors -40% -> +40%
+        # Tab switches between Flatten and Match Edge preserving -40% factor
+        # and cleanly restoring outer key values in Match Edge
         session.handle_input(
             {
                 "type": "key_press",
@@ -884,7 +885,23 @@ class FlattenSessionInteractionTests(unittest.TestCase):
                 "control": False,
             }
         )
-        self.assertAlmostEqual(0.4, session.strategy.current_factor, places=4)
+        self.assertEqual("match_edge", session.strategy.mode)
+        self.assertAlmostEqual(-0.4, session.strategy.current_factor, places=4)
+        self.assertAlmostEqual(10.0, self.curve._states[0].value, places=4)
+        self.assertAlmostEqual(30.0, self.curve._states[2].value, places=4)
+        # Tab switches back to Flatten cleanly at -40%
+        session.handle_input(
+            {
+                "type": "key_press",
+                "key": "TAB",
+                "cursor": (cur_x, 300.0),
+                "shift": False,
+                "control": False,
+            }
+        )
+        self.assertEqual("flatten", session.strategy.mode)
+        self.assertAlmostEqual(-0.4, session.strategy.current_factor, places=4)
+        self.assertAlmostEqual(22.0, self.curve._states[2].value, places=4)
 
         # Dead-zone-free clamping past +100%: move way right, then slight move left
         session.handle_input(
@@ -998,6 +1015,160 @@ class FlattenSessionInteractionTests(unittest.TestCase):
         session = fcurve_flatten.execute(context)
         self.assertIsNone(session)
         self.assertEqual([fcurve_flatten.NO_SELECTION_MESSAGE], context.status_messages)
+
+    def test_match_edge_right_and_left_preserve_anchors_blend_tangents_and_restore(self):
+        curve = _FakeCurve(
+            [
+                _KeyState(0, 0.0, selected=False, left_deriv=1.0, right_deriv=1.0),
+                _KeyState(100, 0.0, selected=False, left_deriv=1.0, right_deriv=1.0),
+                _KeyState(200, 0.0, selected=True, left_deriv=1.0, right_deriv=1.0),
+                _KeyState(300, 12.0, selected=True, left_deriv=1.0, right_deriv=1.0),
+                _KeyState(400, 2.0, selected=True, left_deriv=1.0, right_deriv=1.0),
+                _KeyState(500, 15.0, selected=True, left_deriv=1.0, right_deriv=1.0),
+                _KeyState(600, 20.0, selected=True, left_deriv=1.0, right_deriv=1.0),
+                _KeyState(700, 20.0, selected=False, left_deriv=1.0, right_deriv=1.0),
+                _KeyState(800, 20.0, selected=False, left_deriv=1.0, right_deriv=1.0),
+            ]
+        )
+        prop = _FakeProperty("Lcl Translation", [(_FakeAnimNode(curve), True)])
+        records = (CurveRecord(prop, _FakeAnimNode(curve), curve),)
+        groups = eligible_curve_groups(records)
+        mutation = FlattenMutationService(groups, ticks_per_second=100.0)
+
+        # Drag right (+0.4): anchors untouched, near-anchor user tangent preserved
+        self.assertTrue(
+            mutation.apply(0.4, mode="match_edge", edge_tension=0.5, auto_tangents=True)
+        )
+        self.assertAlmostEqual(0.0, curve._states[2].value)
+        self.assertAlmostEqual(20.0, curve._states[6].value)
+        self.assertAlmostEqual(0.0, curve._states[1].value)
+        self.assertAlmostEqual(20.0, curve._states[7].value)
+        self.assertEqual(_FakeTangentMode.kFBTangentModeUser, curve._states[3].tangent_mode)
+
+        # Drag right (+1.0): full smooth monotone ramp from first to last key + auto tangents
+        self.assertTrue(
+            mutation.apply(1.0, mode="match_edge", edge_tension=0.65, auto_tangents=True)
+        )
+        self.assertAlmostEqual(0.0, curve._states[2].value)
+        self.assertAlmostEqual(20.0, curve._states[6].value)
+        self.assertTrue(
+            0.0 <= curve._states[3].value <= curve._states[4].value <= curve._states[5].value <= 20.0
+        )
+        self.assertEqual(_FakeTangentMode.kFBTangentModeAuto, curve._states[4].tangent_mode)
+
+        # Drag left (-1.0): full smooth ramp easing toward first key while anchors stay fixed
+        self.assertTrue(
+            mutation.apply(-1.0, mode="match_edge", edge_tension=0.65, auto_tangents=True)
+        )
+        self.assertAlmostEqual(0.0, curve._states[2].value)
+        self.assertAlmostEqual(20.0, curve._states[6].value)
+        self.assertTrue(
+            0.0 <= curve._states[3].value <= curve._states[4].value <= curve._states[5].value <= 20.0
+        )
+
+        # Toggle auto_tangents=False restores original user tangents
+        mutation.apply(-1.0, mode="match_edge", edge_tension=0.65, auto_tangents=False)
+        for st in curve._states[3:6]:
+            self.assertEqual(_FakeTangentMode.kFBTangentModeUser, st.tangent_mode)
+            self.assertAlmostEqual(1.0, st.left_deriv)
+            self.assertAlmostEqual(1.0, st.right_deriv)
+
+        # 0% / restore returns exact original values & tangents 1:1
+        mutation.apply(0.0, mode="match_edge")
+        self.assertAlmostEqual(12.0, curve._states[3].value)
+        self.assertAlmostEqual(2.0, curve._states[4].value)
+        self.assertAlmostEqual(15.0, curve._states[5].value)
+
+    def test_match_edge_two_selected_keys_is_noop_and_shows_subtitle(self):
+        curve = _FakeCurve(
+            [
+                _KeyState(0, 0.0, selected=False),
+                _KeyState(100, 5.0, selected=True),
+                _KeyState(200, 25.0, selected=True),
+                _KeyState(300, 25.0, selected=False),
+            ]
+        )
+        prop = _FakeProperty("Tz", [(_FakeAnimNode(curve), True)])
+        context = _FakeContext([prop], hovered="fcurve", cursor=(500.0, 300.0))
+        service = fcurve_flatten.start(context)
+        service.handle_key({"key": "V", "shift": True, "cursor": (500.0, 300.0)})
+        session = context.interactions.active
+        self.assertEqual("flatten", session.strategy.mode)
+
+        # Flatten moves both selected keys as usual
+        session.handle_input(
+            {"type": "mouse_move", "cursor": (500.0 + HALF_SWEEP_PIXELS * 0.5, 300.0)}
+        )
+        self.assertAlmostEqual(15.0, curve._states[1].value, places=4)
+
+        # Switching via Tab to Match Edge restores both boundary keys & leaves 2-key island untouched
+        session.handle_input(
+            {
+                "type": "key_press",
+                "key": "TAB",
+                "cursor": (500.0 + HALF_SWEEP_PIXELS * 0.5, 300.0),
+            }
+        )
+        self.assertEqual("match_edge", session.strategy.mode)
+        self.assertAlmostEqual(5.0, curve._states[1].value, places=4)
+        self.assertAlmostEqual(25.0, curve._states[2].value, places=4)
+        self.assertIn(
+            "3 contiguous keys",
+            context.overlays.overlay.status["slider"]["subtitle"],
+        )
+
+    def test_match_edge_wheel_adjusts_tension_and_persists_on_commit_while_flatten_wheel_is_noop(self):
+        import builtins
+
+        curve = _FakeCurve(
+            [
+                _KeyState(0, 0.0, selected=True),
+                _KeyState(100, 20.0, selected=True),
+                _KeyState(200, 5.0, selected=True),
+                _KeyState(300, 30.0, selected=True),
+            ]
+        )
+        prop = _FakeProperty("Ty", [(_FakeAnimNode(curve), True)])
+        context = _FakeContext([prop], hovered="fcurve", cursor=(500.0, 300.0))
+        context.fcurves_settings = {"flatten_edge_tension": 0.5}
+        service = fcurve_flatten.start(context)
+        service.handle_key({"key": "V", "shift": True, "cursor": (500.0, 300.0)})
+        session = context.interactions.active
+        self.assertTrue(session.handles_wheel)
+
+        # Wheel in flatten mode is a clean no-op
+        session.handle_input(
+            {"type": "wheel", "wheel_delta": 120, "control": False, "cursor": (500.0, 300.0)}
+        )
+        self.assertAlmostEqual(0.5, session.strategy.edge_tension)
+
+        # Switch to Match Edge via Tab, toggle Tangents via T, adjust tension with Wheel & Ctrl+Wheel
+        session.handle_input({"type": "key_press", "key": "TAB", "cursor": (500.0, 300.0)})
+        self.assertEqual("match_edge", session.strategy.mode)
+        session.handle_input({"type": "key_press", "key": "T", "cursor": (500.0, 300.0)})
+        self.assertFalse(session.strategy.auto_tangents)
+        session.handle_input(
+            {"type": "wheel", "wheel_delta": 120, "control": True, "cursor": (500.0, 300.0)}
+        )
+        self.assertAlmostEqual(0.65, session.strategy.edge_tension)
+        session.handle_input(
+            {"type": "wheel", "wheel_delta": -120, "control": False, "cursor": (500.0, 300.0)}
+        )
+        self.assertAlmostEqual(0.60, session.strategy.edge_tension)
+
+        persisted = []
+        old_mgr = getattr(builtins, "_motionbuilder_tools_manager", None)
+        builtins._motionbuilder_tools_manager = types.SimpleNamespace(
+            update_fcurves_settings=lambda vals: persisted.append(vals)
+        )
+        try:
+            session.commit()
+        finally:
+            if old_mgr is None:
+                delattr(builtins, "_motionbuilder_tools_manager")
+            else:
+                builtins._motionbuilder_tools_manager = old_mgr
+        self.assertEqual([{"flatten_edge_tension": 0.6}], persisted)
 
 
 class FlattenInputRouterAndOverlayTests(unittest.TestCase):
@@ -1137,6 +1308,47 @@ class FlattenInputRouterAndOverlayTests(unittest.TestCase):
             if QtGui.QColor.fromRgba(image.pixel(x, y)).alpha() > 0
         )
         self.assertGreater(non_transparent, 50)
+
+        # Also verify Match Edge HUD payload renders with custom accent, badges & subtitle
+        overlay.update(
+            {
+                "text": "",
+                "slider": {
+                    "mode": "bipolar",
+                    "title": "Match Edge \u2192 Last",
+                    "subtitle": "Select at least 3 contiguous keys for Match Edge",
+                    "factor": 0.45,
+                    "percent_text": "+45%",
+                    "left_label": "First (-100%)",
+                    "center_label": "0%",
+                    "right_label": "Last (+100%)",
+                    "accent_color": (76, 178, 152),
+                    "custom_badges": (
+                        ("MATCH EDGE", (76, 178, 152, 235)),
+                        ("TENSION 65%", (170, 200, 235, 225)),
+                        ("TANGENTS: AUTO", (190, 190, 200, 220)),
+                    ),
+                    "precision": False,
+                    "snap": False,
+                    "numeric_text": "",
+                    "hint": "LMB/Enter: Confirm  \u2022  RMB/Esc: Cancel  \u2022  Tab: Flatten",
+                },
+            }
+        )
+        image2 = QtGui.QImage(800, 400, QtGui.QImage.Format_ARGB32_Premultiplied)
+        image2.fill(0)
+        painter2 = QtGui.QPainter(image2)
+        try:
+            overlay._paint_slider(painter2, overlay.widget, overlay.status["slider"])
+        finally:
+            painter2.end()
+        non_transparent2 = sum(
+            1
+            for y in range(300, 390, 5)
+            for x in range(200, 600, 10)
+            if QtGui.QColor.fromRgba(image2.pixel(x, y)).alpha() > 0
+        )
+        self.assertGreater(non_transparent2, 50)
 
 
 if __name__ == "__main__":

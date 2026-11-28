@@ -420,11 +420,19 @@ slider starting at `0%` with a Blender Breakdown-style HUD along the bottom of
 the FCurves canvas: moving right (`0%` to `+100%`) flattens selected keys on
 each visible curve toward that curve's last selected key, moving left (`0%` to
 `-100%`) flattens toward its first selected key, and inner cubic tangents
-smoothly flatten to `0°` while preserving outer boundary handles. Returning to
-`0%` or cancelling (`RMB`/`Esc`) losslessly restores original values, tangent
-modes, and selection; `Shift` (after releasing the launch chord) enables `0.1x`
-precision, `Ctrl` snaps in `10%` increments, `Tab` mirrors the active percent,
-and numeric entry accepts exact signed percentages.
+smoothly flatten to `0°` while preserving outer boundary handles. Pressing `Tab`
+switches live between **Flatten** and **Match Edge** (preserving the active
+slider percentage and restoring boundary keys cleanly): **Match Edge** anchors
+the first/last endpoints of each selected island (`>= 3` keys; no-op for `2`
+keys) and smoothly eases interior keys toward the right key (`+100%`) or left
+key (`-100%`) using monotone-clamped boundary tangents, directional progression
+near the anchor, **Mouse Wheel** (or `[`/`]`) curve-tension control (`0%–100%`,
+persisted as `flatten_edge_tension`), and proportional partial-tangent
+preservation (`T` toggles `Auto` / `Keep`). Returning to `0%` or cancelling
+(`RMB`/`Esc`) losslessly restores original values, tangent modes, and
+selection; `Shift` (after releasing the launch chord) enables `0.1x` precision,
+`Ctrl` snaps in `10%` increments, and numeric entry accepts exact signed
+percentages.
 
 `Shift+W` toggles **FCurve Virtual Warp Curve** (`fcurves.warp_curve`, also available in the FCurves Quick Favorites context menu and the `...` FCurves toolbar menu) exclusively while the pointer is over the FCurves editor. It projects a lightweight 2D control spline directly over visible FCurves—auto-seeding salient extrema with `0.0` initial error and zero key reducing—allowing artists to add (`Ctrl+LMB` / double-click), remove (`Del`/`X`), pin (`P`), and drag handles in both Value (Y) and Time (X) with overshoot-free Fritsch–Carlson PCHIP interpolation and analytical chain-rule derivative preservation. `Enter` commits directly in one balanced undo transaction, `Shift+Enter` commits to a non-destructive native `Additive` animation layer (leaving the base curve untouched), and `Esc` restores the exact starting snapshot.
 
@@ -432,7 +440,7 @@ and numeric entry accepts exact signed percentages.
 
 **Soften Knee Pops** (`fcurves.knee_pop_soften`, available in both Viewer and FCurves Quick Favorites (`Q`) and in the FCurves `...` settings toolbar) detects HumanIK leg hyperextension (`d / (L1 + L2)`) and rapid extension-flexion angular snaps across the selected key range (or active take span) and softens them in real time via a `0%–100%` left/right drag HUD slider (`Shift` `0.1x` precision, `Ctrl` `10%` snap, numeric `%` entry). Scroll **Mouse Wheel** (or `Up`/`Down`) to tune the Soft-IK margin (`0.2%–8.0%`, default `1.5%`), press `M` to cycle correction target (`AUTO` grounded→Hips / airborne→Foot IK, `HIPS`, `FOOT`, `50/50`), press `L` to cycle leg filter (`BOTH`, `LEFT`, `RIGHT`), and press `[` / `]` (or `Left`/`Right`) to jump the playhead between detected pop peaks. Works on both dense (baked) and sparse (hand-keyed) curves, commits in one undo transaction (`LMB`/`Enter`), and restores all keys and tangents losslessly on `RMB`/`Esc`.
 
-**Feather FCurve Neighbors** (`fcurves.feather_neighbors`, available in FCurves Quick Favorites (`Q`) and in the `...` FCurves settings toolbar) supports three modes cycled via `M` or chosen in `...`: **Bridge Ease** and **Taubin Relax** lock selected key islands (`±window_frames`, dynamically resized via **Mouse Wheel** `±1f` / `Ctrl+Wheel` `±5f`) and blend neighboring unselected keys smoothly into them; **Match Edge (L/R)** locks one boundary of a selected island (`>= 3` keys) and bidirectionally eases interior selected keys (`0%` -> `+100%` right toward the last selected key keeping the first anchored, `-100%` <- `0%` left toward the first selected key keeping the last anchored) using monotone-clamped boundary tangents, directional progression near the anchor, proportional partial-tangent preservation (`T`), and **Mouse Wheel** curve-tension control (`0%–100%`, `±5%` / `Ctrl: ±15%`).
+**Feather FCurve Neighbors** (`fcurves.feather_neighbors`, available in FCurves Quick Favorites (`Q`) and in the `...` FCurves settings toolbar) supports two modes cycled via `M` or chosen in `...`: **Bridge Ease** and **Taubin Relax** lock selected key islands (`±window_frames`, dynamically resized via **Mouse Wheel** `±1f` / `Ctrl+Wheel` `±5f`) and blend neighboring unselected keys smoothly into them cleanly with `LMB`/`Enter` confirm and `RMB`/`Esc` lossless restore.
 
 **FCurve Smooth Brush** (`fcurves.smooth_brush`, available in FCurves Quick Favorites (`Q`) and `...`) enters a multi-stroke curve relax brush over the active FCurve canvas (including multi-layer additive/base views with pre-grab metric capture, bottom time-ruler X calibration, direct glyph OCR, blue zero-axis pairing, and surface reacquisition). Paint strokes with `LMB` (1 undo transaction per stroke, `Shift` precision `0.25x`), resize radius with `[`/`]` or `Shift+Wheel`, toggle `Lock Selected Keys` (`L`) and `2D Circle` / `1D Time Band` (`X`), switch directly to Grab Brush via `Tab`/`G`, pass through `MMB`, `F`/`A` framing keys, non-Shift `Wheel`, `Ctrl`/`Alt` gestures, and edge zoom/scrollbar interactions cleanly with automatic view-transform resynchronization on zoom/pan changes, and exit via `Esc`/`RMB`/`Enter`.
 

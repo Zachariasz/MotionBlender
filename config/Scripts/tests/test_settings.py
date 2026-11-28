@@ -105,12 +105,12 @@ class SettingsTests(unittest.TestCase):
         edge_validated = validate_fcurves_settings(
             {"feather_mode": "match_edge", "feather_edge_tension": 0.85}
         )
-        self.assertEqual("match_edge", edge_validated["feather_mode"])
-        self.assertAlmostEqual(0.85, edge_validated["feather_edge_tension"])
+        self.assertEqual("bridge", edge_validated["feather_mode"])
+        self.assertAlmostEqual(0.85, edge_validated["flatten_edge_tension"])
         with self.assertRaises(ValueError):
             validate_fcurves_settings({"feather_window_frames": 0})
         with self.assertRaises(ValueError):
-            validate_fcurves_settings({"feather_edge_tension": 1.5})
+            validate_fcurves_settings({"flatten_edge_tension": 1.5})
         with self.assertRaises(ValueError):
             validate_fcurves_settings({"brush_radius_px": 5})
         with self.assertRaises(ValueError):
