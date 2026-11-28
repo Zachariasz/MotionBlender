@@ -75,7 +75,80 @@ def undo_scope(context, label):
         with transaction(label) as scope:
             yield scope
         return
+    begin = getattr(undo, "begin", None)
+    if callable(begin):
+        tx = begin(label)
+        try:
+            yield tx
+        except Exception:
+            cancel = getattr(tx, "cancel", None)
+            if callable(cancel):
+                cancel()
+            raise
+        else:
+            commit = getattr(tx, "commit", None)
+            if callable(commit):
+                commit()
+        return
     yield None
+
+
+def _scope_add_object_create(scope, obj):
+    if scope is None or obj is None:
+        return
+    fn = getattr(scope, "add_object_create", None)
+    if callable(fn):
+        fn(obj)
+
+
+def _scope_add_object_destroy(scope, obj):
+    if scope is None or obj is None:
+        return
+    fn = getattr(scope, "add_object_destroy", None)
+    if callable(fn):
+        fn(obj)
+
+
+def _scope_add_constraint_state(scope, constraint):
+    if scope is None or constraint is None:
+        return
+    for prop_name in ("Active", "Lock", "Weight"):
+        prop = find_property(constraint, prop_name)
+        if prop is not None:
+            scope.add_property(prop)
+
+
+@contextmanager
+def _base_animation_layer_scope(sdk):
+    take = None
+    orig_layer = None
+    try:
+        take = getattr(sdk.FBSystem(), "CurrentTake", None)
+        get_layer = (
+            getattr(take, "GetCurrentLayer", None)
+            if take is not None
+            else None
+        )
+        set_layer = (
+            getattr(take, "SetCurrentLayer", None)
+            if take is not None
+            else None
+        )
+        if callable(get_layer) and callable(set_layer):
+            layer_idx = int(get_layer())
+            if layer_idx > 0:
+                set_layer(0)
+                orig_layer = layer_idx
+    except Exception:
+        orig_layer = None
+    try:
+        yield
+    finally:
+        if orig_layer is not None and take is not None:
+            try:
+                take.SetCurrentLayer(orig_layer)
+            except Exception:
+                pass
 
 
 def evaluate_scene(context, sdk=None):
@@ -256,7 +329,7 @@ def parent_weight_property(constraint, parent_model):
     """Return the per-source ``<Parent>.Weight`` property on ``constraint``."""
     if constraint is None or parent_model is None:
         return None
-    for attr in ("Name", "LongName"):
+    for attr in ("LongName", "Name"):
         try:
             value = str(getattr(parent_model, attr) or "").strip()
         except Exception:
@@ -271,7 +344,7 @@ def parent_weight_property(constraint, parent_model):
 def offset_properties(constraint, parent_model):
     """Return ``(offset_t_prop, offset_r_prop)`` for ``parent_model``."""
     candidates = []
-    for attr in ("Name", "LongName"):
+    for attr in ("LongName", "Name"):
         try:
             value = str(getattr(parent_model, attr) or "").strip()
         except Exception:
@@ -877,6 +950,23 @@ def _weight_had_active_segment_before(weight_prop, now_time):
     return False
 
 
+def _weight_had_active_segment_after(weight_prop, now_time):
+    if weight_prop is None or not _property_has_any_keys(weight_prop):
+        return False
+    try:
+        node = weight_prop.GetAnimationNode()
+        fcurve = getattr(node, "FCurve", None) if node is not None else None
+        if fcurve is None:
+            return False
+        now_ticks = _time_ticks(now_time)
+        for key in getattr(fcurve, "Keys", ()) or ():
+            if _time_ticks(key.Time) > now_ticks and float(key.Value) > 0.0:
+                return True
+    except Exception:
+        return False
+    return False
+
+
 def _vectors_differ(left, right, tol=1e-4):
     if left is None or right is None:
         return True
@@ -1266,9 +1356,28 @@ def key_model_tr_at_time(sdk, model, time_obj, local_t, local_r):
     r_prop = find_property(model, "Lcl Rotation") or getattr(
         model, "Rotation", None
     )
+    use_layer_key = False
+    try:
+        take = getattr(sdk.FBSystem(), "CurrentTake", None)
+        get_layer = (
+            getattr(take, "GetCurrentLayer", None)
+            if take is not None
+            else None
+        )
+        if (
+            callable(get_layer)
+            and int(get_layer()) > 0
+            and _time_ticks(time_obj) == _time_ticks(_current_time(sdk))
+        ):
+            use_layer_key = True
+    except Exception:
+        use_layer_key = False
+
     t_keyed = False
     r_keyed = False
-    if hasattr(t_prop, "GetAnimationNode"):
+    if use_layer_key and callable(getattr(t_prop, "Key", None)):
+        t_keyed = key_vector3_prop_at_current_time(sdk, t_prop, local_t)
+    elif hasattr(t_prop, "GetAnimationNode"):
         t_keyed = set_vector3_key(
             t_prop, time_obj, local_t, sdk=sdk, flat_tangents=True
         )
@@ -1278,7 +1387,9 @@ def key_model_tr_at_time(sdk, model, time_obj, local_t, local_r):
         t_keyed = set_vector3_key(
             model.Translation, time_obj, local_t, sdk=sdk, flat_tangents=True
         )
-    if hasattr(r_prop, "GetAnimationNode"):
+    if use_layer_key and callable(getattr(r_prop, "Key", None)):
+        r_keyed = key_vector3_prop_at_current_time(sdk, r_prop, local_r)
+    elif hasattr(r_prop, "GetAnimationNode"):
         r_keyed = set_vector3_key(
             r_prop, time_obj, local_r, sdk=sdk, flat_tangents=True
         )
@@ -1452,48 +1563,37 @@ def create_or_attach_constraint(
         else None
     )
     hik_mode = False
+    aux_existed = False
+    aux_was_active = False
     target_child = child_model
     main_eff = None
     main_reach_props = ()
     if hik_info is not None:
-        aux_existed = is_valid_component(hik_info.get("aux_effector"))
+        aux_existing = hik_info.get("aux_effector")
+        aux_existed = is_valid_component(aux_existing)
+        aux_was_active = aux_existed and hik_aux_is_active(aux_existing)
         main_eff = hik_info.get("main_effector")
         main_reach_props = (
             hik_aux_reach_props(main_eff)
             if is_valid_component(main_eff)
             else ()
         )
-        main_was_ik = is_valid_component(main_eff) and hik_aux_is_active(
-            main_eff
-        )
-        aux = (
-            hik_info["aux_effector"]
-            if aux_existed
-            else get_or_create_hik_aux(
-                sdk, hik_info["character"], hik_info["effector_id"]
-            )
-        )
-        if not aux_existed:
-            evaluate_scene(context, sdk)
-        if (
-            not hik_info["is_aux"]
-            and is_valid_component(main_eff)
-            and (aux_existed or main_was_ik)
-        ):
-            main_rows = _model_world_matrix_rows(sdk, main_eff)
-            _set_model_world_matrix_rows(sdk, aux, main_rows)
-            evaluate_scene(context, sdk)
-        target_child = aux
-        hik_mode = True
-        if _same_component(parent_model, target_child):
+        # Capture desired world pose BEFORE creating Aux1 or calling evaluate_scene(),
+        # using Aux1 when it actively drives the limb, or main_eff otherwise.
+        if (hik_info["is_aux"] or aux_was_active) and aux_existed:
+            desired_world_rows = _model_world_matrix_rows(sdk, aux_existing)
+        elif is_valid_component(main_eff):
+            desired_world_rows = _model_world_matrix_rows(sdk, main_eff)
+        else:
+            desired_world_rows = _model_world_matrix_rows(sdk, child_model)
+        if aux_existed and _same_component(parent_model, aux_existing):
             raise ValueError("Parent and child objects must be distinct models.")
+        if aux_existed:
+            target_child = aux_existing
+        hik_mode = True
+    else:
+        desired_world_rows = _model_world_matrix_rows(sdk, child_model)
 
-    broken_cycles = _break_dependency_cycles(
-        context, parent_model, target_child, hik_info=hik_info
-    )
-
-    child_name = component_name(target_child, "Name")
-    desired_world_rows = _model_world_matrix_rows(sdk, target_child)
     desired_t = [
         desired_world_rows[0][3],
         desired_world_rows[1][3],
@@ -1501,26 +1601,61 @@ def create_or_attach_constraint(
     ]
     desired_r_mat = [row[:3] for row in desired_world_rows[:3]]
 
-    existing_pair = find_constraint_pair(scene, parent_model, target_child)
-    existing_list = constraints_for_child(scene, target_child)
-    if existing_pair is not None:
-        constraint = existing_pair
-        created_new = False
-        added_new_source = False
-    elif existing_list:
-        constraint = existing_list[0]
-        created_new = False
-        added_new_source = True
-        keyed = True
-    else:
-        constraint = None
-        created_new = True
-        added_new_source = True
+    constraint = None
+    created_new = False
+    added_new_source = False
+    broken_cycles = ()
+    is_multi_parent = False
 
     with undo_scope(context, "Create Parent/Child Constraint") as scope:
         try:
+            if hik_mode:
+                aux = (
+                    hik_info["aux_effector"]
+                    if aux_existed
+                    else get_or_create_hik_aux(
+                        sdk, hik_info["character"], hik_info["effector_id"]
+                    )
+                )
+                if not aux_existed:
+                    _scope_add_object_create(scope, aux)
+                    evaluate_scene(context, sdk)
+                if not aux_was_active:
+                    if scope is not None:
+                        scope.add_model_trs(aux)
+                    _set_model_world_matrix_rows(sdk, aux, desired_world_rows)
+                target_child = aux
+                if _same_component(parent_model, target_child):
+                    raise ValueError(
+                        "Parent and child objects must be distinct models."
+                    )
+
+            broken_cycles = _break_dependency_cycles(
+                context, parent_model, target_child, hik_info=hik_info
+            )
+
+            child_name = component_name(target_child, "Name")
+            existing_pair = find_constraint_pair(
+                scene, parent_model, target_child
+            )
+            existing_list = constraints_for_child(scene, target_child)
+            if existing_pair is not None:
+                constraint = existing_pair
+                created_new = False
+                added_new_source = False
+            elif existing_list:
+                constraint = existing_list[0]
+                created_new = False
+                added_new_source = True
+                keyed = True
+            else:
+                constraint = None
+                created_new = True
+                added_new_source = True
+
             if constraint is None:
                 constraint = _create_parent_child_instance(sdk)
+                _scope_add_object_create(scope, constraint)
                 constraint.Name = "Parent/Child (%s -> %s)" % (
                     parent_name,
                     child_name,
@@ -1538,15 +1673,37 @@ def create_or_attach_constraint(
                         "Could not attach '%s' as Parent (Source)."
                         % parent_name
                     )
-            elif added_new_source:
-                _constrained_idx, source_idx = resolve_reference_groups(
-                    constraint
-                )
-                if not constraint.ReferenceAdd(source_idx, parent_model):
-                    raise RuntimeError(
-                        "Could not add '%s' as Parent (Source)." % parent_name
+            else:
+                _scope_add_constraint_state(scope, constraint)
+                if scope is not None:
+                    for existing_p in constraint_parents(constraint):
+                        pw = parent_weight_property(constraint, existing_p)
+                        if pw is not None:
+                            scope.add_property(pw)
+                        ot, orot = offset_properties(constraint, existing_p)
+                        if ot is not None:
+                            scope.add_property(ot)
+                        if orot is not None:
+                            scope.add_property(orot)
+                if added_new_source:
+                    _constrained_idx, source_idx = resolve_reference_groups(
+                        constraint
                     )
-                constraint.Name = "Parent/Child (Multi -> %s)" % child_name
+                    if not constraint.ReferenceAdd(source_idx, parent_model):
+                        raise RuntimeError(
+                            "Could not add '%s' as Parent (Source)."
+                            % parent_name
+                        )
+                    constraint.Name = "Parent/Child (Multi -> %s)" % child_name
+                    new_added_w = parent_weight_property(
+                        constraint, parent_model
+                    )
+                    if new_added_w is not None:
+                        # Initialize added source weight to 0 before undo registration
+                        # so Undo restores zero influence even if ReferenceAdd persists.
+                        new_added_w.Data = 0.0
+                        if scope is not None:
+                            scope.add_property(new_added_w)
 
             all_parents = constraint_parents(constraint)
             is_multi_parent = len(all_parents) > 1
@@ -1560,6 +1717,10 @@ def create_or_attach_constraint(
             reach_props = hik_aux_reach_props(target_child) if hik_mode else ()
 
             if scope is not None:
+                if hik_mode:
+                    scope.add_model_trs(target_child)
+                if is_valid_component(main_eff):
+                    scope.add_model_trs(main_eff)
                 for prop in (offset_t_prop, offset_r_prop, weight_prop):
                     if prop is not None:
                         scope.add_property(prop)
@@ -1567,6 +1728,11 @@ def create_or_attach_constraint(
                     pw = parent_weight_property(constraint, p_item)
                     if pw is not None:
                         scope.add_property(pw)
+                    ot, orot = offset_properties(constraint, p_item)
+                    if ot is not None:
+                        scope.add_property(ot)
+                    if orot is not None:
+                        scope.add_property(orot)
                 for rprop in reach_props:
                     if rprop is not None:
                         scope.add_property(rprop)
@@ -1577,201 +1743,288 @@ def create_or_attach_constraint(
             now = _current_time(sdk) if keyed else None
             prev = _stepped_frame_time(sdk, now, -1) if keyed else None
 
-            if keyed:
-                offset_t, offset_r = world_matrix_to_parent_local_tr(
-                    sdk,
-                    parent_model,
-                    desired_t,
-                    world_rotation_matrix3=desired_r_mat,
-                )
-                if hasattr(constraint, "Lock"):
-                    constraint.Lock = False
-                child_t_prop, child_r_prop = _model_tr_props(target_child)
-                prev_offset_t = (
-                    read_vector3_prop(offset_t_prop)
-                    if offset_t_prop is not None
-                    else None
-                )
-                prev_offset_r = (
-                    read_vector3_prop(offset_r_prop)
-                    if offset_r_prop is not None
-                    else None
-                )
-
-                if not is_multi_parent:
-                    if scope is not None:
-                        scope.add_model_trs(target_child)
-                    _preserve_vector3_before_time(
-                        child_t_prop,
-                        prev,
-                        now,
-                        seed_values=_vec3(target_child.Translation),
-                        sdk=sdk,
-                    )
-                    _preserve_vector3_before_time(
-                        child_r_prop,
-                        prev,
-                        now,
-                        seed_values=_vec3(target_child.Rotation),
-                        sdk=sdk,
-                    )
-                    had_prior_active = (
-                        not created_new
-                    ) and _weight_had_active_segment_before(weight_prop, now)
-                    if weight_prop is not None:
-                        _ensure_previous_stepped_value(
-                            sdk, weight_prop, now, prev, 0.0
-                        )
-                        set_stepped_scalar_key(sdk, weight_prop, now, 100.0)
-                        weight_prop.Data = 100.0
-                else:
-                    global_was_off = (not getattr(constraint, "Active", False)) or (
-                        weight_prop is not None
-                        and _numeric_prop(weight_prop, 100.0) <= 0.0
-                    )
-                    if global_was_off:
-                        if scope is not None:
-                            scope.add_model_trs(target_child)
-                        _preserve_vector3_before_time(
-                            child_t_prop,
-                            prev,
-                            now,
-                            seed_values=_vec3(target_child.Translation),
-                            sdk=sdk,
-                        )
-                        _preserve_vector3_before_time(
-                            child_r_prop,
-                            prev,
-                            now,
-                            seed_values=_vec3(target_child.Rotation),
-                            sdk=sdk,
-                        )
-                        if weight_prop is not None:
-                            _ensure_previous_stepped_value(
-                                sdk, weight_prop, now, prev, 0.0
-                            )
-                            set_stepped_scalar_key(sdk, weight_prop, now, 100.0)
-                            weight_prop.Data = 100.0
-
-                    for other_p in all_parents:
-                        if _same_component(other_p, parent_model):
-                            continue
-                        other_w = parent_weight_property(constraint, other_p)
-                        if other_w is None:
-                            continue
-                        if _numeric_prop(other_w, 0.0) > 0.0 or (
-                            not _property_has_any_keys(other_w)
-                            and not global_was_off
-                        ):
-                            _ensure_previous_stepped_value(
-                                sdk, other_w, now, prev, 100.0
-                            )
-                            set_stepped_scalar_key(sdk, other_w, now, 0.0)
-                        else:
-                            set_stepped_scalar_key(sdk, other_w, now, 0.0)
-                        other_w.Data = 0.0
-
-                    new_w = parent_weight_property(constraint, parent_model)
-                    had_prior_active = (not added_new_source) and (
-                        _weight_had_active_segment_before(new_w, now)
-                        or (
-                            not _property_has_any_keys(new_w)
-                            and _weight_had_active_segment_before(
-                                weight_prop, now
-                            )
-                        )
-                    )
-                    if new_w is not None:
-                        if added_new_source or _numeric_prop(new_w, 0.0) <= 0.0:
-                            _ensure_previous_stepped_value(
-                                sdk, new_w, now, prev, 0.0
-                            )
-                        set_stepped_scalar_key(sdk, new_w, now, 100.0)
-                        new_w.Data = 100.0
-
-                for offset_prop, prev_val, new_val in (
-                    (offset_t_prop, prev_offset_t, offset_t),
-                    (offset_r_prop, prev_offset_r, offset_r),
-                ):
-                    if offset_prop is None:
-                        continue
-                    needs_offset_key = _property_has_any_keys(offset_prop) or (
-                        had_prior_active and _vectors_differ(prev_val, new_val)
-                    )
-                    if needs_offset_key:
-                        _preserve_vector3_before_time(
-                            offset_prop,
-                            prev,
-                            now,
-                            seed_values=prev_val,
-                            sdk=sdk,
-                        )
-                        write_vector3_prop(sdk, offset_prop, new_val)
-                        set_vector3_key(
-                            offset_prop,
-                            now,
-                            new_val,
-                            sdk=sdk,
-                            flat_tangents=True,
-                        )
-                    else:
-                        write_vector3_prop(sdk, offset_prop, new_val)
-
-                if not getattr(constraint, "Active", False):
-                    constraint.Active = True
-            else:
-                if hasattr(constraint, "Lock"):
-                    constraint.Lock = False
-                if (
-                    not created_new
-                    and offset_t_prop is not None
-                    and offset_r_prop is not None
-                ):
+            with _base_animation_layer_scope(sdk):
+                if keyed:
                     offset_t, offset_r = world_matrix_to_parent_local_tr(
                         sdk,
                         parent_model,
                         desired_t,
                         world_rotation_matrix3=desired_r_mat,
                     )
-                    write_vector3_prop(sdk, offset_t_prop, offset_t)
-                    write_vector3_prop(sdk, offset_r_prop, offset_r)
-                    if weight_prop is not None:
-                        weight_prop.Data = 100.0
-                    constraint.Active = True
-                else:
-                    snap = getattr(constraint, "Snap", None)
-                    if callable(snap):
-                        snap()
-                    else:
-                        snap_suggested = getattr(
-                            constraint, "SnapSuggested", None
+                    if hasattr(constraint, "Lock"):
+                        constraint.Lock = False
+                    child_t_prop, child_r_prop = _model_tr_props(target_child)
+                    prev_offset_t = (
+                        read_vector3_prop(offset_t_prop)
+                        if offset_t_prop is not None
+                        else None
+                    )
+                    prev_offset_r = (
+                        read_vector3_prop(offset_r_prop)
+                        if offset_r_prop is not None
+                        else None
+                    )
+
+                    if not is_multi_parent:
+                        weight_has_keys = _property_has_any_keys(weight_prop)
+                        was_already_active = (
+                            (not created_new)
+                            and (weight_has_keys or (hik_mode and aux_was_active))
+                            and bool(getattr(constraint, "Active", False))
+                            and (
+                                weight_prop is None
+                                or _numeric_prop(weight_prop, 100.0) > 0.0
+                            )
                         )
-                        if callable(snap_suggested):
-                            snap_suggested()
+                        had_prior_active = (not created_new) and (
+                            _weight_had_active_segment_before(weight_prop, now)
+                            or (not weight_has_keys and was_already_active)
+                        )
+                        has_future_active = (
+                            not created_new
+                        ) and _weight_had_active_segment_after(weight_prop, now)
+                        if not was_already_active:
+                            if scope is not None:
+                                scope.add_model_trs(target_child)
+                            _preserve_vector3_before_time(
+                                child_t_prop,
+                                prev,
+                                now,
+                                seed_values=_vec3(target_child.Translation),
+                                sdk=sdk,
+                            )
+                            _preserve_vector3_before_time(
+                                child_r_prop,
+                                prev,
+                                now,
+                                seed_values=_vec3(target_child.Rotation),
+                                sdk=sdk,
+                            )
+                            if weight_prop is not None:
+                                _ensure_previous_stepped_value(
+                                    sdk, weight_prop, now, prev, 0.0
+                                )
+                                set_stepped_scalar_key(
+                                    sdk, weight_prop, now, 100.0
+                                )
+                                weight_prop.Data = 100.0
+                        elif weight_prop is not None:
+                            _ensure_previous_stepped_value(
+                                sdk, weight_prop, now, prev, 100.0
+                            )
+                            set_stepped_scalar_key(sdk, weight_prop, now, 100.0)
+                            weight_prop.Data = 100.0
+                    else:
+                        global_was_off = (
+                            not getattr(constraint, "Active", False)
+                        ) or (
+                            weight_prop is not None
+                            and _numeric_prop(weight_prop, 100.0) <= 0.0
+                        )
+                        if global_was_off:
+                            if scope is not None:
+                                scope.add_model_trs(target_child)
+                            _preserve_vector3_before_time(
+                                child_t_prop,
+                                prev,
+                                now,
+                                seed_values=_vec3(target_child.Translation),
+                                sdk=sdk,
+                            )
+                            _preserve_vector3_before_time(
+                                child_r_prop,
+                                prev,
+                                now,
+                                seed_values=_vec3(target_child.Rotation),
+                                sdk=sdk,
+                            )
+                            if weight_prop is not None:
+                                _ensure_previous_stepped_value(
+                                    sdk, weight_prop, now, prev, 0.0
+                                )
+                                set_stepped_scalar_key(
+                                    sdk, weight_prop, now, 100.0
+                                )
+                                weight_prop.Data = 100.0
+
+                        for other_p in all_parents:
+                            if _same_component(other_p, parent_model):
+                                continue
+                            other_w = parent_weight_property(
+                                constraint, other_p
+                            )
+                            if other_w is None:
+                                continue
+                            if _numeric_prop(other_w, 0.0) > 0.0 or (
+                                not _property_has_any_keys(other_w)
+                                and not global_was_off
+                            ):
+                                _ensure_previous_stepped_value(
+                                    sdk, other_w, now, prev, 100.0
+                                )
+                                set_stepped_scalar_key(sdk, other_w, now, 0.0)
+                            else:
+                                set_stepped_scalar_key(sdk, other_w, now, 0.0)
+                            other_w.Data = 0.0
+
+                        new_w = parent_weight_property(constraint, parent_model)
+                        new_w_was_on = (
+                            (not added_new_source)
+                            and (not global_was_off)
+                            and (new_w is None or _numeric_prop(new_w, 0.0) > 0.0)
+                        )
+                        had_prior_active = (not added_new_source) and (
+                            _weight_had_active_segment_before(new_w, now)
+                            or (
+                                not _property_has_any_keys(new_w)
+                                and (
+                                    new_w_was_on
+                                    or _weight_had_active_segment_before(
+                                        weight_prop, now
+                                    )
+                                )
+                            )
+                        )
+                        has_future_active = (not added_new_source) and (
+                            _weight_had_active_segment_after(new_w, now)
+                            or (
+                                not _property_has_any_keys(new_w)
+                                and _weight_had_active_segment_after(
+                                    weight_prop, now
+                                )
+                            )
+                        )
+                        if new_w is not None:
+                            if added_new_source or _numeric_prop(new_w, 0.0) <= 0.0:
+                                _ensure_previous_stepped_value(
+                                    sdk, new_w, now, prev, 0.0
+                                )
+                            set_stepped_scalar_key(sdk, new_w, now, 100.0)
+                            new_w.Data = 100.0
+
+                    next_time = _stepped_frame_time(sdk, now, 1)
+                    for offset_prop, prev_val, new_val in (
+                        (offset_t_prop, prev_offset_t, offset_t),
+                        (offset_r_prop, prev_offset_r, offset_r),
+                    ):
+                        if offset_prop is None:
+                            continue
+                        needs_offset_key = _property_has_any_keys(
+                            offset_prop
+                        ) or (
+                            (had_prior_active or has_future_active)
+                            and _vectors_differ(prev_val, new_val)
+                        )
+                        if needs_offset_key:
+                            if had_prior_active or _property_has_any_keys(
+                                offset_prop
+                            ):
+                                _preserve_vector3_before_time(
+                                    offset_prop,
+                                    prev,
+                                    now,
+                                    seed_values=prev_val,
+                                    sdk=sdk,
+                                )
+                            if (
+                                has_future_active
+                                and not _property_has_any_keys(offset_prop)
+                                and prev_val is not None
+                            ):
+                                set_vector3_key(
+                                    offset_prop,
+                                    next_time,
+                                    prev_val,
+                                    sdk=sdk,
+                                    flat_tangents=True,
+                                )
+                                _preserve_vector3_before_time(
+                                    offset_prop,
+                                    next_time,
+                                    _stepped_frame_time(sdk, next_time, 1),
+                                    seed_values=prev_val,
+                                    sdk=sdk,
+                                )
+                            write_vector3_prop(sdk, offset_prop, new_val)
+                            set_vector3_key(
+                                offset_prop,
+                                now,
+                                new_val,
+                                sdk=sdk,
+                                flat_tangents=True,
+                            )
+                            if has_future_active:
+                                _preserve_vector3_before_time(
+                                    offset_prop,
+                                    now,
+                                    next_time,
+                                    seed_values=new_val,
+                                    sdk=sdk,
+                                )
+                        else:
+                            write_vector3_prop(sdk, offset_prop, new_val)
+
                     if not getattr(constraint, "Active", False):
                         constraint.Active = True
-
-            if hasattr(constraint, "Lock"):
-                constraint.Lock = True
-
-            if hik_mode:
-                _key_hik_reach_1f(
-                    sdk, reach_props, now, prev, 0.0, 100.0, keyed=keyed
-                )
-                for mprop in main_reach_props:
-                    if mprop is None:
-                        continue
-                    cur_val = _numeric_prop(mprop, 0.0)
-                    if cur_val > 0.0 or _property_has_any_keys(mprop):
-                        _key_hik_reach_1f(
+                else:
+                    if hasattr(constraint, "Lock"):
+                        constraint.Lock = False
+                    if (
+                        (not created_new or hik_mode)
+                        and offset_t_prop is not None
+                        and offset_r_prop is not None
+                    ):
+                        offset_t, offset_r = world_matrix_to_parent_local_tr(
                             sdk,
-                            (mprop,),
-                            now,
-                            prev,
-                            cur_val if cur_val > 0.0 else 100.0,
-                            0.0,
-                            keyed=keyed,
+                            parent_model,
+                            desired_t,
+                            world_rotation_matrix3=desired_r_mat,
                         )
+                        write_vector3_prop(sdk, offset_t_prop, offset_t)
+                        write_vector3_prop(sdk, offset_r_prop, offset_r)
+                        if weight_prop is not None:
+                            weight_prop.Data = 100.0
+                        constraint.Active = True
+                    else:
+                        snap = getattr(constraint, "Snap", None)
+                        if callable(snap):
+                            snap()
+                        else:
+                            snap_suggested = getattr(
+                                constraint, "SnapSuggested", None
+                            )
+                            if callable(snap_suggested):
+                                snap_suggested()
+                        if not getattr(constraint, "Active", False):
+                            constraint.Active = True
+
+                if hasattr(constraint, "Lock"):
+                    constraint.Lock = True
+
+                if hik_mode:
+                    _key_hik_reach_1f(
+                        sdk,
+                        reach_props,
+                        now,
+                        prev,
+                        100.0 if aux_was_active else 0.0,
+                        100.0,
+                        keyed=keyed,
+                    )
+                    for mprop in main_reach_props:
+                        if mprop is None:
+                            continue
+                        cur_val = _numeric_prop(mprop, 0.0)
+                        if cur_val > 0.0 or _property_has_any_keys(mprop):
+                            _key_hik_reach_1f(
+                                sdk,
+                                (mprop,),
+                                now,
+                                prev,
+                                cur_val if cur_val > 0.0 else 100.0,
+                                0.0,
+                                keyed=keyed,
+                            )
         except Exception:
             if created_new and constraint is not None:
                 try:
@@ -1866,6 +2119,7 @@ def unparent_at_current_frame(context, child_model, constraint=None):
 
     with undo_scope(context, "Unparent at Current Frame") as scope:
         if scope is not None:
+            _scope_add_constraint_state(scope, constraint)
             scope.add_model_trs(target_child)
             if weight_prop is not None:
                 scope.add_property(weight_prop)
@@ -1878,38 +2132,45 @@ def unparent_at_current_frame(context, child_model, constraint=None):
             if is_valid_component(main_eff):
                 scope.add_model_trs(main_eff)
 
-        if weight_prop is not None:
-            _ensure_previous_stepped_value(
-                sdk, weight_prop, now, prev, 100.0
-            )
-            set_stepped_scalar_key(sdk, weight_prop, now, 0.0)
-            weight_prop.Data = 0.0
-        else:
-            constraint.Active = False
+        with _base_animation_layer_scope(sdk):
+            if weight_prop is not None:
+                _ensure_previous_stepped_value(
+                    sdk, weight_prop, now, prev, 100.0
+                )
+                set_stepped_scalar_key(sdk, weight_prop, now, 0.0)
+                weight_prop.Data = 0.0
+            else:
+                constraint.Active = False
 
-        if hasattr(constraint, "Lock"):
-            constraint.Lock = True
+            if hasattr(constraint, "Lock"):
+                constraint.Lock = True
+
+            if is_hik_aux_target:
+                _key_hik_reach_1f(
+                    sdk, reach_props, now, prev, 100.0, 0.0, keyed=True
+                )
+                if is_valid_component(main_eff):
+                    main_t_prop, main_r_prop = _model_tr_props(main_eff)
+                    _preserve_vector3_before_time(
+                        main_t_prop,
+                        prev,
+                        now,
+                        seed_values=_vec3(main_eff.Translation),
+                        sdk=sdk,
+                    )
+                    _preserve_vector3_before_time(
+                        main_r_prop,
+                        prev,
+                        now,
+                        seed_values=_vec3(main_eff.Rotation),
+                        sdk=sdk,
+                    )
+                    _key_hik_reach_1f(
+                        sdk, main_reach_props, now, prev, 0.0, 100.0, keyed=True
+                    )
 
         if is_hik_aux_target:
-            _key_hik_reach_1f(
-                sdk, reach_props, now, prev, 100.0, 0.0, keyed=True
-            )
             if is_valid_component(main_eff):
-                main_t_prop, main_r_prop = _model_tr_props(main_eff)
-                _preserve_vector3_before_time(
-                    main_t_prop,
-                    prev,
-                    now,
-                    seed_values=_vec3(main_eff.Translation),
-                    sdk=sdk,
-                )
-                _preserve_vector3_before_time(
-                    main_r_prop,
-                    prev,
-                    now,
-                    seed_values=_vec3(main_eff.Rotation),
-                    sdk=sdk,
-                )
                 try:
                     main_parent = main_eff.Parent
                 except Exception:
@@ -1918,9 +2179,6 @@ def unparent_at_current_frame(context, child_model, constraint=None):
                     sdk, main_parent, world_t, world_rotation_matrix3=world_r_mat
                 )
                 key_model_tr_at_time(sdk, main_eff, now, main_lt, main_lr)
-                _key_hik_reach_1f(
-                    sdk, main_reach_props, now, prev, 0.0, 100.0, keyed=True
-                )
         else:
             key_model_tr_at_time(sdk, target_child, now, local_t, local_r)
 
@@ -2022,6 +2280,7 @@ def unparent_before_current_frame(context, child_model, constraint=None):
 
     with undo_scope(context, "Unparent Before Current Frame") as scope:
         if scope is not None:
+            _scope_add_constraint_state(scope, constraint)
             scope.add_model_trs(target_child)
             if weight_prop is not None:
                 scope.add_property(weight_prop)
@@ -2034,29 +2293,33 @@ def unparent_before_current_frame(context, child_model, constraint=None):
             if is_valid_component(main_eff):
                 scope.add_model_trs(main_eff)
 
-        if weight_prop is not None:
-            _set_before_current_stepped_transition(
-                sdk, weight_prop, now, next_time, 0.0, 100.0
-            )
-            if not getattr(constraint, "Active", False):
-                constraint.Active = True
-        else:
-            constraint.Active = False
+        with _base_animation_layer_scope(sdk):
+            if weight_prop is not None:
+                _set_before_current_stepped_transition(
+                    sdk, weight_prop, now, next_time, 0.0, 100.0
+                )
+                if not getattr(constraint, "Active", False):
+                    constraint.Active = True
+            else:
+                constraint.Active = False
 
-        if hasattr(constraint, "Lock"):
-            constraint.Lock = True
+            if hasattr(constraint, "Lock"):
+                constraint.Lock = True
+
+            if is_hik_aux_target:
+                for rprop in reach_props:
+                    _set_before_current_stepped_transition(
+                        sdk, rprop, now, next_time, 0.0, 100.0
+                    )
+                if is_valid_component(main_eff):
+                    for mrprop in main_reach_props:
+                        _set_before_current_stepped_transition(
+                            sdk, mrprop, now, next_time, 100.0, 0.0
+                        )
 
         if is_hik_aux_target:
-            for rprop in reach_props:
-                _set_before_current_stepped_transition(
-                    sdk, rprop, now, next_time, 0.0, 100.0
-                )
             if is_valid_component(main_eff):
                 key_model_tr_at_time(sdk, main_eff, now, main_lt, main_lr)
-                for mrprop in main_reach_props:
-                    _set_before_current_stepped_transition(
-                        sdk, mrprop, now, next_time, 100.0, 0.0
-                    )
         else:
             key_model_tr_at_time(sdk, target_child, now, local_t, local_r)
 
@@ -2134,6 +2397,8 @@ def bake_and_delete_constraint(context, child_model, constraint=None):
 
     with undo_scope(context, "Bake and Remove Parent/Child Constraint") as scope:
         if scope is not None:
+            _scope_add_constraint_state(scope, constraint)
+            _scope_add_object_destroy(scope, constraint)
             scope.add_model_trs(child_model)
 
         take = system.CurrentTake

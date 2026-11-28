@@ -3274,6 +3274,9 @@ class UndoTransaction(object):
         self.closed = False
         self._registered_properties = set()
         self._registered_models = set()
+        self._registered_created = set()
+        self._registered_destroyed = set()
+        self._kept_refs = []
         try:
             self.manager = sdk.FBUndoManager()
             if not self.manager.TransactionIsOpen():
@@ -3283,6 +3286,9 @@ class UndoTransaction(object):
                 except Exception:
                     self.opened = bool(result)
                 self.owned = self.opened
+            else:
+                self.opened = True
+                self.owned = False
         except Exception:
             self.manager = None
 
@@ -3290,6 +3296,7 @@ class UndoTransaction(object):
         if prop is None or id(prop) in self._registered_properties:
             return
         self._registered_properties.add(id(prop))
+        self._kept_refs.append(prop)
         if self.manager is not None and self.opened:
             try:
                 self.manager.TransactionAddProperty(prop)
@@ -3300,6 +3307,7 @@ class UndoTransaction(object):
         if model is None or id(model) in self._registered_models:
             return
         self._registered_models.add(id(model))
+        self._kept_refs.append(model)
         if self.manager is not None and self.opened:
             for method_name in (
                 "TransactionAddModelTRS",
@@ -3313,11 +3321,38 @@ class UndoTransaction(object):
                     except Exception:
                         pass
 
+    def add_object_create(self, obj):
+        if obj is None or id(obj) in self._registered_created:
+            return
+        self._registered_created.add(id(obj))
+        self._kept_refs.append(obj)
+        if self.manager is not None and self.opened:
+            method = getattr(self.manager, "TransactionAddObjectCreate", None)
+            if callable(method):
+                try:
+                    method(obj)
+                except Exception:
+                    pass
+
+    def add_object_destroy(self, obj):
+        if obj is None or id(obj) in self._registered_destroyed:
+            return
+        self._registered_destroyed.add(id(obj))
+        self._kept_refs.append(obj)
+        if self.manager is not None and self.opened:
+            method = getattr(self.manager, "TransactionAddObjectDestroy", None)
+            if callable(method):
+                try:
+                    method(obj)
+                except Exception:
+                    pass
+
     def _end(self):
         if self.closed:
             return
         self.closed = True
-        if self.manager is not None and self.opened:
+        self._kept_refs = []
+        if self.manager is not None and self.opened and self.owned:
             try:
                 self.manager.TransactionEnd()
             except Exception:
@@ -3341,6 +3376,17 @@ class UndoHelper(object):
 
     def begin(self, label):
         return UndoTransaction(self.sdk, label)
+
+    @contextmanager
+    def transaction(self, label):
+        tx = self.begin(label)
+        try:
+            yield tx
+        except Exception:
+            tx.cancel()
+            raise
+        else:
+            tx.commit()
 
     @contextmanager
     def scope(self, label):
