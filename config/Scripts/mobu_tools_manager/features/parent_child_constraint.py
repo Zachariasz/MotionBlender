@@ -149,17 +149,23 @@ def selected_models(context):
 
 
 def _child_needs_keyed_attach(context, parent_model, child_model):
-    scene = getattr(context, "scene", None)
+    del parent_model
     sdk = _sdk(context)
-    if scene is None:
-        try:
-            scene = sdk.FBSystem().Scene
-        except Exception:
-            scene = None
-    if scene is not None and ops.find_constraint_pair(
-        scene, parent_model, child_model
-    ) is not None:
-        return True
+    try:
+        _target, existing_constraints, _hik = (
+            ops.resolve_effective_constraint_target(context, child_model)
+        )
+        if existing_constraints:
+            return True
+    except Exception:
+        scene = getattr(context, "scene", None)
+        if scene is None:
+            try:
+                scene = sdk.FBSystem().Scene
+            except Exception:
+                scene = None
+        if scene is not None and ops.constraints_for_child(scene, child_model):
+            return True
     try:
         system = sdk.FBSystem()
         take = system.CurrentTake
@@ -181,21 +187,38 @@ def create_parent_child_constraint(
     )
     constraint = result["constraint"]
     parent_name = _component_name(parent_model, "Name")
-    child_name = _component_name(child_model, "Name")
-    verb = "Attached (Keyed)" if keyed else "Created"
+    child_name = _component_name(
+        result.get("target_child") or child_model, "Name"
+    )
+    if result.get("hik_aux") is not None:
+        verb = "Grabbed (HIK Aux1)"
+    elif result.get("multi_parent") and not result.get("created_new"):
+        verb = "Switched Parent"
+    else:
+        verb = "Attached (Keyed)" if result.get("keyed") else "Created"
     message = "%s Parent/Child constraint: %s (Parent) -> %s (Child)" % (
         verb,
         parent_name,
         child_name,
     )
+    broken = result.get("broken_cycles") or ()
+    if broken:
+        message += " [Auto-released cycle: %s]" % ", ".join(
+            "%s <- %s" % pair for pair in broken
+        )
     _update_status(context, message)
     _record_diagnostic(
         context,
         "parent_child_constraint_created",
         parent=_component_name(parent_model, "LongName"),
         child=_component_name(child_model, "LongName"),
+        target_child=_component_name(
+            result.get("target_child") or child_model, "LongName"
+        ),
         constraint=_component_name(constraint, "Name"),
-        keyed=bool(keyed),
+        keyed=bool(result.get("keyed")),
+        hik_aux=result.get("hik_aux") is not None,
+        multi_parent=bool(result.get("multi_parent")),
     )
     result["message"] = message
     return result
@@ -351,15 +374,29 @@ class ParentSelectionMenu(object):
             (label_b, self.models[1], self.models[0]),
         )
         self._actions = []
+        sdk = _sdk(context)
+        scene = getattr(context, "scene", None)
+        if scene is None:
+            try:
+                scene = sdk.FBSystem().Scene
+            except Exception:
+                scene = None
         for label, parent_model, child_model in entries:
-            action = self.menu.addAction(label)
-            action.setToolTip(
-                "Parent: %s\nChild: %s"
-                % (
-                    _component_name(parent_model, "LongName"),
-                    _component_name(child_model, "LongName"),
-                )
+            is_hik = (
+                ops.resolve_hik_effector_info(sdk, scene, child_model)
+                is not None
             )
+            display = (
+                "%s  (Child -> HIK Aux1)" % label if is_hik else label
+            )
+            action = self.menu.addAction(display)
+            tip = "Parent: %s\nChild: %s" % (
+                _component_name(parent_model, "LongName"),
+                _component_name(child_model, "LongName"),
+            )
+            if is_hik:
+                tip += " [Auto HIK Aux1]"
+            action.setToolTip(tip)
             action.triggered.connect(
                 lambda _checked=False, p=parent_model, c=child_model: (
                     self._on_parent_chosen(p, c)

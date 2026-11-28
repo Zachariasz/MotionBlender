@@ -50,15 +50,47 @@ def unparent_selected(context, child_model, constraint):
     result = ops.unparent_at_current_frame(
         context, child_model, constraint=constraint
     )
-    msg = "Unparented '%s' at current frame (Weight -> 0)." % ops.component_name(
-        child_model
-    )
+    target = result.get("child") or child_model
+    if result.get("hik_released"):
+        msg = "Released HIK Aux1 grab on '%s' (1f)." % ops.component_name(
+            target
+        )
+    else:
+        msg = "Unparented '%s' at current frame (Weight -> 0)." % ops.component_name(
+            target
+        )
     _update_status(context, msg)
     _record_diagnostic(
         context,
         "parent_child_unparented",
-        child=ops.component_name(child_model, "LongName"),
+        child=ops.component_name(target, "LongName"),
         constraint=ops.component_name(constraint, "Name"),
+        hik_released=bool(result.get("hik_released")),
+    )
+    return result
+
+
+def unparent_before_selected(context, child_model, constraint):
+    result = ops.unparent_before_current_frame(
+        context, child_model, constraint=constraint
+    )
+    target = result.get("child") or child_model
+    if result.get("hik_released"):
+        msg = "Released HIK Aux1 grab before current frame on '%s' (1f)." % (
+            ops.component_name(target)
+        )
+    else:
+        msg = (
+            "Unparented '%s' before current frame (Weight 0..now, 100 from next)."
+            % ops.component_name(target)
+        )
+    _update_status(context, msg)
+    _record_diagnostic(
+        context,
+        "parent_child_unparented_before",
+        child=ops.component_name(target, "LongName"),
+        constraint=ops.component_name(constraint, "Name"),
+        hik_released=bool(result.get("hik_released")),
     )
     return result
 
@@ -67,18 +99,44 @@ def reattach_selected(context, parent_model, child_model):
     result = ops.create_or_attach_constraint(
         context, parent_model, child_model, keyed=True
     )
+    target = result.get("target_child") or child_model
     msg = "Attached '%s' -> '%s' at current frame (Weight -> 100)." % (
         ops.component_name(parent_model),
-        ops.component_name(child_model),
+        ops.component_name(target),
     )
+    broken = result.get("broken_cycles") or ()
+    if broken:
+        msg += " [Auto-released cycle: %s]" % ", ".join(
+            "%s <- %s" % pair for pair in broken
+        )
     _update_status(context, msg)
     _record_diagnostic(
         context,
         "parent_child_reattached",
         parent=ops.component_name(parent_model, "LongName"),
-        child=ops.component_name(child_model, "LongName"),
+        child=ops.component_name(target, "LongName"),
     )
     return result
+
+
+def select_model_in_scene(context, model):
+    if not ops.is_valid_component(model):
+        raise RuntimeError("Target object is no longer valid.")
+    sdk = getattr(context, "sdk", None)
+    if sdk is None:
+        import pyfbsdk as sdk
+    scene = _scene(context)
+    for comp in tuple(getattr(scene, "Components", ()) or ()):
+        try:
+            if getattr(comp, "Selected", False):
+                comp.Selected = False
+        except Exception:
+            pass
+    model.Selected = True
+    ops.evaluate_scene(context, sdk)
+    msg = "Selected '%s'." % ops.component_name(model)
+    _update_status(context, msg)
+    return {"selected": model}
 
 
 def key_offset_selected(context, child_model, constraint):
@@ -125,22 +183,13 @@ def key_selected_constraint_offsets(context):
     if not bindings:
         return {"keyed_count": 0, "all_constrained": False}
 
-    now = ops._current_time(sdk)
     with ops.undo_scope(context, "Key Parent/Child Offset") as scope:
         for binding in bindings:
             if scope is not None:
                 scope.add_property(binding.offset_t_prop)
                 scope.add_property(binding.offset_r_prop)
-            ops.set_vector3_key(
-                binding.offset_t_prop,
-                now,
-                ops.read_vector3_prop(binding.offset_t_prop),
-            )
-            ops.set_vector3_key(
-                binding.offset_r_prop,
-                now,
-                ops.read_vector3_prop(binding.offset_r_prop),
-            )
+            ops.key_vector3_prop_at_current_time(sdk, binding.offset_t_prop)
+            ops.key_vector3_prop_at_current_time(sdk, binding.offset_r_prop)
 
     ops.evaluate_scene(context, sdk)
     ops._notify_timeline_keys_overlay()
@@ -204,12 +253,21 @@ class DeferredManagePopup(object):
     """Wait for Alt+P release via shared UI observer before opening menu."""
 
     def __init__(
-        self, context, child_model, constraints, global_position, pressed_keys
+        self,
+        context,
+        child_model,
+        constraints,
+        global_position,
+        pressed_keys,
+        target_child=None,
+        hik_info=None,
     ):
         QtCore, _QtGui, _QtWidgets = _qt_modules()
         self.QtCore = QtCore
         self.context = context
         self.child_model = child_model
+        self.target_child = target_child or child_model
+        self.hik_info = hik_info
         self.constraints = tuple(constraints)
         self.global_position = QtCore.QPoint(global_position)
         self.pressed_virtual_keys = tuple(pressed_keys)
@@ -291,18 +349,30 @@ class DeferredManagePopup(object):
             self.child_model,
             self.constraints,
             self.global_position,
+            target_child=self.target_child,
+            hik_info=self.hik_info,
         )
 
 
 class ManageConstraintMenu(object):
     """Cursor popup menu for dynamic Parent/Child constraint control."""
 
-    def __init__(self, context, child_model, constraints, parent=None):
+    def __init__(
+        self,
+        context,
+        child_model,
+        constraints,
+        parent=None,
+        target_child=None,
+        hik_info=None,
+    ):
         QtCore, QtGui, QtWidgets = _qt_modules()
         self.QtCore = QtCore
         self.QtGui = QtGui
         self.context = context
         self.child_model = child_model
+        self.target_child = target_child or child_model
+        self.hik_info = hik_info
         self.constraints = tuple(constraints)
         self.source_surface, self.source_widget = _ui_snapshot(context)
         self._selected = False
@@ -313,62 +383,137 @@ class ManageConstraintMenu(object):
 
         primary = self.constraints[0]
         parents = ops.constraint_parents(primary)
-        parent_model = parents[0] if parents else None
+        active_parent = ops.active_parent_of_constraint(primary)
         weight_prop = ops.find_property(primary, "Weight")
         weight_val = (
             float(weight_prop.Data)
             if weight_prop is not None
             else (100.0 if getattr(primary, "Active", False) else 0.0)
         )
-        is_active = bool(getattr(primary, "Active", False)) and weight_val > 0.0
-
-        header_text = "Parent/Child: %s" % ops.component_name(child_model)
-        if parent_model is not None:
-            header_text += " <- %s (W:%.0f)" % (
-                ops.component_name(parent_model),
-                weight_val,
+        is_hik_aux = (
+            self.hik_info is not None
+            and ops.is_valid_component(self.hik_info.get("aux_effector"))
+            and ops._same_component(
+                self.target_child, self.hik_info["aux_effector"]
             )
+        )
+        constraint_active = bool(getattr(primary, "Active", False)) and weight_val > 0.0
+        is_active = (
+            constraint_active and ops.hik_aux_is_active(self.target_child)
+            if is_hik_aux
+            else constraint_active
+        )
+
+        if is_hik_aux:
+            if is_active and active_parent is not None:
+                header_text = "HIK Grab: %s [Aux1] <- %s" % (
+                    ops.component_name(self.child_model),
+                    ops.component_name(active_parent),
+                )
+            else:
+                header_text = "HIK Grab: %s [Aux1] (Released)" % ops.component_name(
+                    self.child_model
+                )
+        else:
+            header_text = "Parent/Child: %s" % ops.component_name(
+                self.target_child
+            )
+            if active_parent is not None:
+                header_text += " <- %s (W:%.0f)" % (
+                    ops.component_name(active_parent),
+                    weight_val,
+                )
+            elif parents:
+                header_text += " (Unparented)"
+
         header = self.menu.addAction(header_text)
         header.setEnabled(False)
         self.menu.addSeparator()
 
-        act_unparent = self.menu.addAction(
-            "Unparent at Current Frame (Keep World)"
+        unparent_label = (
+            "Release Grab at Current Frame (1f)"
+            if is_hik_aux
+            else "Unparent at Current Frame (Keep World)"
         )
+        act_unparent = self.menu.addAction(unparent_label)
         act_unparent.setEnabled(is_active)
         act_unparent.triggered.connect(
             lambda _checked=False: self._run_action(
                 lambda: unparent_selected(
-                    self.context, self.child_model, primary
+                    self.context, self.target_child, primary
                 )
             )
         )
 
-        act_attach = self.menu.addAction(
-            "Attach / Re-Snap at Current Frame (Key Weight 100)"
+        unparent_before_label = (
+            "Release Grab Before Current Frame (1f)"
+            if is_hik_aux
+            else "Unparent Before Current Frame (Keep World)"
         )
-        act_attach.setEnabled(parent_model is not None)
-        act_attach.triggered.connect(
+        act_unparent_before = self.menu.addAction(unparent_before_label)
+        act_unparent_before.triggered.connect(
             lambda _checked=False: self._run_action(
-                lambda: reattach_selected(
-                    self.context, parent_model, self.child_model
+                lambda: unparent_before_selected(
+                    self.context, self.target_child, primary
                 )
             )
         )
+
+        multi_parent = len(parents) > 1
+        for p_model in parents:
+            is_cur = (
+                is_active
+                and active_parent is not None
+                and ops._same_component(p_model, active_parent)
+            )
+            if multi_parent:
+                label = "Switch / Re-Snap -> %s (1f)%s" % (
+                    ops.component_name(p_model),
+                    " [Active]" if is_cur else "",
+                )
+            elif is_hik_aux:
+                label = "Re-Grab / Snap -> %s (1f)" % ops.component_name(
+                    p_model
+                )
+            else:
+                label = "Attach / Re-Snap at Current Frame (Key Weight 100)"
+            act_attach = self.menu.addAction(label)
+            act_attach.triggered.connect(
+                lambda _checked=False, pm=p_model: self._run_action(
+                    lambda: reattach_selected(
+                        self.context, pm, self.child_model
+                    )
+                )
+            )
 
         act_key_offset = self.menu.addAction(
             "Key Offset T/R at Current Frame"
         )
-        act_key_offset.setEnabled(is_active and parent_model is not None)
+        act_key_offset.setEnabled(is_active and active_parent is not None)
         act_key_offset.triggered.connect(
             lambda _checked=False: self._run_action(
                 lambda: key_offset_selected(
-                    self.context, self.child_model, primary
+                    self.context, self.target_child, primary
                 )
             )
         )
 
         self.menu.addSeparator()
+
+        if is_hik_aux and not ops._same_component(
+            self.target_child, self.child_model
+        ):
+            act_select_aux = self.menu.addAction(
+                "Select Aux1 Effector (%s)"
+                % ops.component_name(self.target_child)
+            )
+            act_select_aux.triggered.connect(
+                lambda _checked=False: self._run_action(
+                    lambda: select_model_in_scene(
+                        self.context, self.target_child
+                    )
+                )
+            )
 
         act_select = self.menu.addAction("Select Constraint in Scene")
         act_select.triggered.connect(
@@ -381,7 +526,7 @@ class ManageConstraintMenu(object):
         act_bake.triggered.connect(
             lambda _checked=False: self._run_action(
                 lambda: bake_and_delete_selected(
-                    self.context, self.child_model, primary
+                    self.context, self.target_child, primary
                 )
             )
         )
@@ -456,13 +601,25 @@ class ManageConstraintMenu(object):
         self.QtCore.QTimer.singleShot(0, finish)
 
 
-def _show_menu_now(context, child_model, constraints, anchor=None):
+def _show_menu_now(
+    context,
+    child_model,
+    constraints,
+    anchor=None,
+    target_child=None,
+    hik_info=None,
+):
     global _ACTIVE_MENU
     close()
     _QtCore, _QtGui, QtWidgets = _qt_modules()
     parent = _parent_window(context, QtWidgets)
     menu = ManageConstraintMenu(
-        context, child_model, constraints, parent=parent
+        context,
+        child_model,
+        constraints,
+        parent=parent,
+        target_child=target_child,
+        hik_info=hik_info,
     )
     _ACTIVE_MENU = menu
     return menu.popup(anchor)
@@ -498,7 +655,9 @@ def execute(context):
         }
 
     child_model = models[0]
-    constraints = ops.constraints_for_child(_scene(context), child_model)
+    target_child, constraints, hik_info = (
+        ops.resolve_effective_constraint_target(context, child_model)
+    )
     if not constraints:
         msg = (
             "Selected object '%s' has no Parent/Child constraint."
@@ -524,11 +683,24 @@ def execute(context):
 
     if pressed_keys:
         _PENDING_POPUP = DeferredManagePopup(
-            context, child_model, constraints, anchor, pressed_keys
+            context,
+            child_model,
+            constraints,
+            anchor,
+            pressed_keys,
+            target_child=target_child,
+            hik_info=hik_info,
         ).start()
         return {"opened": False, "pending": True}
 
-    menu = _show_menu_now(context, child_model, constraints, anchor)
+    menu = _show_menu_now(
+        context,
+        child_model,
+        constraints,
+        anchor,
+        target_child=target_child,
+        hik_info=hik_info,
+    )
     return {"opened": True, "menu": menu}
 
 

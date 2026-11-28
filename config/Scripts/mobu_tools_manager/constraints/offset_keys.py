@@ -192,7 +192,27 @@ def _selected_models(context, models=None, sdk=None):
     return ()
 
 
-def _collect_constraint_properties(scene, child_models):
+def _expand_models_with_hik_aux(scene, child_models, sdk=None):
+    expanded = []
+    seen = set()
+    for model in child_models:
+        if not ops.is_valid_component(model):
+            continue
+        if id(model) not in seen:
+            seen.add(id(model))
+            expanded.append(model)
+        info = _safe(
+            lambda m=model: ops.resolve_hik_effector_info(sdk, scene, m), None
+        )
+        if info is not None and not info.get("is_aux"):
+            aux_eff = info.get("aux_effector")
+            if ops.is_valid_component(aux_eff) and id(aux_eff) not in seen:
+                seen.add(id(aux_eff))
+                expanded.append(aux_eff)
+    return tuple(expanded)
+
+
+def _collect_constraint_properties(scene, child_models, sdk=None):
     """Collect deduplicated (constraint_name, offset_props, weight_props) entries."""
     offset_entries = []
     weight_entries = []
@@ -201,7 +221,7 @@ def _collect_constraint_properties(scene, child_models):
     seen_constraints = set()
     child_count = 0
 
-    for model in child_models:
+    for model in _expand_models_with_hik_aux(scene, child_models, sdk=sdk):
         constraints = ops.constraints_for_child(scene, model)
         if constraints:
             child_count += 1
@@ -221,9 +241,7 @@ def _collect_constraint_properties(scene, child_models):
                         seen_offset_props.add(id(prop))
                         offset_entries.append((cname, axis_kind, prop))
                 if parent is not None:
-                    pweight = ops.find_property(
-                        constraint, ops.component_name(parent, "Name") + ".Weight"
-                    )
+                    pweight = ops.parent_weight_property(constraint, parent)
                     if pweight is not None and id(pweight) not in seen_weight_props:
                         seen_weight_props.add(id(pweight))
                         weight_entries.append((cname, pweight))
@@ -272,7 +290,7 @@ def collect_offset_key_snapshot(context, sdk=None, models=None):
         return {"child_count": 0, "offset_keys": (), "weight_keys": ()}
 
     child_count, offset_entries, weight_entries = _collect_constraint_properties(
-        scene, selected
+        scene, selected, sdk=resolved_sdk
     )
     if not offset_entries and not weight_entries:
         return {"child_count": child_count, "offset_keys": (), "weight_keys": ()}
@@ -444,7 +462,7 @@ def move_offset_keys_frames(
         }
 
     _child_count, offset_entries, _weight_entries = _collect_constraint_properties(
-        scene, selected
+        scene, selected, sdk=resolved_sdk
     )
     if not offset_entries:
         return {
@@ -552,7 +570,7 @@ def delete_offset_keys_frames(context, selected_frames, sdk=None, models=None):
         return {"deleted_keys": 0, "curves_edited": 0}
 
     _child_count, offset_entries, _weight_entries = _collect_constraint_properties(
-        scene, selected
+        scene, selected, sdk=resolved_sdk
     )
     if not offset_entries:
         return {"deleted_keys": 0, "curves_edited": 0}
