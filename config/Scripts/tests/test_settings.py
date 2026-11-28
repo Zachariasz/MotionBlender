@@ -67,6 +67,9 @@ class SettingsTests(unittest.TestCase):
             self.assertEqual(6, store.data["fcurves"]["feather_window_frames"])
             self.assertEqual("bridge", store.data["fcurves"]["feather_mode"])
             self.assertTrue(store.data["fcurves"]["feather_auto_tangents"])
+            self.assertEqual("hermite", store.data["fcurves"]["smooth_keys_mode"])
+            self.assertAlmostEqual(1.0, store.data["fcurves"]["smooth_keys_tension"])
+            self.assertTrue(store.data["fcurves"]["smooth_keys_auto_tangents"])
             self.assertTrue(store.data["fcurves"]["brush_lock_selected"])
             self.assertEqual(45, store.data["fcurves"]["brush_radius_px"])
             self.assertEqual(60, store.data["fcurves"]["grab_brush_radius_px"])
@@ -77,6 +80,9 @@ class SettingsTests(unittest.TestCase):
                 "feather_window_frames": 12,
                 "feather_mode": "relax",
                 "feather_auto_tangents": False,
+                "smooth_keys_mode": "linear",
+                "smooth_keys_tension": 0.4,
+                "smooth_keys_auto_tangents": False,
                 "brush_lock_selected": False,
                 "brush_radius_px": 80,
                 "brush_strength": 0.5,
@@ -92,6 +98,9 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(12, validated["feather_window_frames"])
         self.assertEqual("relax", validated["feather_mode"])
         self.assertFalse(validated["feather_auto_tangents"])
+        self.assertEqual("linear", validated["smooth_keys_mode"])
+        self.assertAlmostEqual(0.4, validated["smooth_keys_tension"])
+        self.assertFalse(validated["smooth_keys_auto_tangents"])
         self.assertFalse(validated["brush_lock_selected"])
         self.assertEqual(80, validated["brush_radius_px"])
         self.assertEqual(0.5, validated["brush_strength"])
@@ -117,6 +126,10 @@ class SettingsTests(unittest.TestCase):
             validate_fcurves_settings({"grab_brush_radius_px": 5})
         with self.assertRaises(ValueError):
             validate_fcurves_settings({"grab_brush_falloff": "invalid"})
+        with self.assertRaises(ValueError):
+            validate_fcurves_settings({"smooth_keys_mode": "invalid"})
+        with self.assertRaises(ValueError):
+            validate_fcurves_settings({"smooth_keys_tension": 1.5})
 
     def test_quick_favorites_defaults_and_normalization(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -250,6 +263,11 @@ class SettingsTests(unittest.TestCase):
                     "label": "Grab Brush",
                     "target": "fcurves.grab_brush",
                 },
+                {
+                    "kind": "feature",
+                    "label": "Smooth Selected Keys",
+                    "target": "fcurves.smooth_keys",
+                },
             ],
             migrated["contexts"]["fcurves"],
         )
@@ -269,7 +287,7 @@ class SettingsTests(unittest.TestCase):
             }
         )
         viewer = migrated["contexts"]["viewer"]
-        self.assertEqual(8, migrated["version"])
+        self.assertEqual(9, migrated["version"])
         self.assertEqual("objects.find_in_hierarchy", viewer[1]["target"])
         self.assertIn(
             "fcurves.contact_lock",
@@ -335,10 +353,18 @@ class SettingsTests(unittest.TestCase):
                 if entry["kind"] == "feature"
             ],
         )
+        self.assertIn(
+            "fcurves.smooth_keys",
+            [
+                entry["target"]
+                for entry in migrated["contexts"]["fcurves"]
+                if entry["kind"] == "feature"
+            ],
+        )
 
         removed = validate_quick_favorites_settings(
             {
-                "version": 8,
+                "version": 9,
                 "contexts": {
                     "viewer": viewer[:1],
                     "timeline": [],
@@ -358,7 +384,7 @@ class SettingsTests(unittest.TestCase):
             def __init__(self):
                 self.data = {
                     "quick_favorites": {
-                        "version": 8,
+                        "version": 9,
                         "contexts": {"viewer": []},
                     }
                 }
@@ -374,7 +400,7 @@ class SettingsTests(unittest.TestCase):
             {"contexts": {"viewer": []}}
         )
 
-        self.assertEqual(8, updated["version"])
+        self.assertEqual(9, updated["version"])
         self.assertEqual([], updated["contexts"]["viewer"])
         self.assertTrue(manager.settings.saved)
 

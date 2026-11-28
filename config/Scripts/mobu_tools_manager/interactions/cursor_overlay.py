@@ -16,6 +16,7 @@ CURSOR_STYLE_BY_OPERATION = {
     "rotate": "rotate",
     "scale": "scale",
     "flatten": "slider",
+    "smooth_keys": "slider",
     "contact_lock": "slider",
     "knee_pop": "slider",
 }

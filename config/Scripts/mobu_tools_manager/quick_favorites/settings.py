@@ -20,6 +20,7 @@ QUICK_FAVORITES_FEATURE_ID = "ui.quick_favorites"
 FCURVE_ADD_KEY_FEATURE_ID = "fcurves.add_key"
 FCURVE_SYNC_LOOP_FEATURE_ID = "fcurves.sync_loop_tangents"
 FCURVE_FEATHER_FEATURE_ID = "fcurves.feather_neighbors"
+FCURVE_SMOOTH_KEYS_FEATURE_ID = "fcurves.smooth_keys"
 FCURVE_BRUSH_FEATURE_ID = "fcurves.smooth_brush"
 FCURVE_GRAB_BRUSH_FEATURE_ID = "fcurves.grab_brush"
 FCURVE_WARP_FEATURE_ID = "fcurves.warp_curve"
@@ -29,7 +30,7 @@ TIMELINE_MARKER_LABELS_FEATURE_ID = "animation.timeline_marker_labels"
 TIMELINE_ALT_RANGE_FEATURE_ID = "animation.timeline_toggle_alt_range"
 FIND_IN_HIERARCHY_FEATURE_ID = "objects.find_in_hierarchy"
 LEGACY_FCURVE_ADD_KEY_ACTION = "action.fcurve.insert_key"
-SETTINGS_VERSION = 8
+SETTINGS_VERSION = 9
 
 
 DEFAULT_CONTEXTS = {
@@ -90,6 +91,11 @@ DEFAULT_CONTEXTS = {
             "target": FCURVE_SYNC_LOOP_FEATURE_ID,
         },
         {"kind": "separator"},
+        {
+            "kind": "feature",
+            "label": "Smooth Selected Keys",
+            "target": FCURVE_SMOOTH_KEYS_FEATURE_ID,
+        },
         {
             "kind": "feature",
             "label": "Feather Neighbors",
@@ -373,6 +379,15 @@ def _migrate_fcurves_entries(entries, incoming_version=0):
                     "kind": "feature",
                     "label": "Grab Brush",
                     "target": FCURVE_GRAB_BRUSH_FEATURE_ID,
+                }
+            )
+    if incoming_version < 9:
+        if FCURVE_SMOOTH_KEYS_FEATURE_ID not in existing_targets:
+            additions.append(
+                {
+                    "kind": "feature",
+                    "label": "Smooth Selected Keys",
+                    "target": FCURVE_SMOOTH_KEYS_FEATURE_ID,
                 }
             )
     if additions:

@@ -12,9 +12,9 @@ detailed lifecycle rules and migration contracts, see the
 
 ## Current scope
 
-The catalog currently contains 77 managed features:
+The catalog currently contains 78 managed features:
 
-- 54 use manager-native modules under `mobu_tools_manager`.
+- 55 use manager-native modules under `mobu_tools_manager`.
 - The remaining 23 entries use the compile-once legacy adapter for scripts that
   have not yet been migrated.
 - Features are grouped under Transform, FCurves, Objects/Scene,
@@ -223,6 +223,7 @@ These catalog entries currently point directly at modules in `features/`:
 | `fcurves.add_key` | command | `features/fcurve_add_key.py` |
 | `fcurves.sync_loop_tangents` | command | `features/fcurve_sync_loop_tangents.py` |
 | `fcurves.feather_neighbors` | command | `features/fcurve_feather_neighbors.py` |
+| `fcurves.smooth_keys` | command | `features/fcurve_smooth_keys.py` |
 | `fcurves.smooth_brush` | tool | `features/fcurve_smooth_brush.py` |
 | `fcurves.grab_brush` | tool | `features/fcurve_grab_brush.py` |
 | `fcurves.flatten_keys` | command (resident hotkey) | `features/fcurve_flatten.py` |
@@ -441,6 +442,8 @@ percentages.
 **Soften Knee Pops** (`fcurves.knee_pop_soften`, available in both Viewer and FCurves Quick Favorites (`Q`) and in the FCurves `...` settings toolbar) detects HumanIK leg hyperextension (`d / (L1 + L2)`) and rapid extension-flexion angular snaps across the selected key range (or active take span) and softens them in real time via a `0%–100%` left/right drag HUD slider (`Shift` `0.1x` precision, `Ctrl` `10%` snap, numeric `%` entry). Scroll **Mouse Wheel** (or `Up`/`Down`) to tune the Soft-IK margin (`0.2%–8.0%`, default `1.5%`), press `M` to cycle correction target (`AUTO` grounded→Hips / airborne→Foot IK, `HIPS`, `FOOT`, `50/50`), press `L` to cycle leg filter (`BOTH`, `LEFT`, `RIGHT`), and press `[` / `]` (or `Left`/`Right`) to jump the playhead between detected pop peaks. Works on both dense (baked) and sparse (hand-keyed) curves, commits in one undo transaction (`LMB`/`Enter`), and restores all keys and tangents losslessly on `RMB`/`Esc`.
 
 **Feather FCurve Neighbors** (`fcurves.feather_neighbors`, available in FCurves Quick Favorites (`Q`) and in the `...` FCurves settings toolbar) supports two modes cycled via `M` or chosen in `...`: **Bridge Ease** and **Taubin Relax** lock selected key islands (`±window_frames`, dynamically resized via **Mouse Wheel** `±1f` / `Ctrl+Wheel` `±5f`) and blend neighboring unselected keys smoothly into them cleanly with `LMB`/`Enter` confirm and `RMB`/`Esc` lossless restore.
+
+**Smooth Selected Keys** (`fcurves.smooth_keys`, available in FCurves Quick Favorites (`Q`)) interactively smooths (`0%` to `+100%`, dragging right) or sharpens (`0%` to `-100%`, dragging left) interior selected keys (`>= 3` keys per curve/island) while keeping each span's first and last selected key strictly anchored. Press `M` or `Tab` to toggle **Curve (Hermite)** (adapting to outer incoming/outgoing slopes with **Mouse Wheel** / `[`/`]` edge tension `0%–100%`) vs **Linear** baseline, `T` to toggle `Auto` / `Keep` interior cubic tangents, `Shift` for `0.1x` precision, `Ctrl` for `10%` snapping, or type signed percentages directly; `LMB`/`Enter` commits in a single undo transaction and `RMB`/`Esc` restores original values, tangents, and selection losslessly.
 
 **FCurve Smooth Brush** (`fcurves.smooth_brush`, available in FCurves Quick Favorites (`Q`) and `...`) enters a multi-stroke curve relax brush over the active FCurve canvas (including multi-layer additive/base views with pre-grab metric capture, bottom time-ruler X calibration, direct glyph OCR, blue zero-axis pairing, and surface reacquisition). Paint strokes with `LMB` (1 undo transaction per stroke, `Shift` precision `0.25x`), resize radius with `[`/`]` or `Shift+Wheel`, toggle `Lock Selected Keys` (`L`) and `2D Circle` / `1D Time Band` (`X`), switch directly to Grab Brush via `Tab`/`G`, pass through `MMB`, `F`/`A` framing keys, non-Shift `Wheel`, `Ctrl`/`Alt` gestures, and edge zoom/scrollbar interactions cleanly with automatic view-transform resynchronization on zoom/pan changes, and exit via `Esc`/`RMB`/`Enter`.
 

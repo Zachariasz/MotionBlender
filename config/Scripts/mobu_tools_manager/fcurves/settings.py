@@ -4,6 +4,7 @@ from __future__ import absolute_import
 
 
 SUPPORTED_FEATHER_MODES = ("bridge", "relax")
+SUPPORTED_SMOOTH_KEYS_MODES = ("hermite", "linear")
 SUPPORTED_BRUSH_MODES = ("2d", "1d_time")
 SUPPORTED_GRAB_FALLOFFS = ("smooth", "sphere", "linear", "sharp")
 SUPPORTED_WARP_INTERPOLATIONS = ("pchip", "catmull_rom", "linear")
@@ -23,6 +24,9 @@ DEFAULTS = {
     "feather_window_frames": 6,
     "feather_mode": "bridge",
     "feather_auto_tangents": True,
+    "smooth_keys_mode": "hermite",
+    "smooth_keys_tension": 1.0,
+    "smooth_keys_auto_tangents": True,
     "flatten_edge_tension": 0.65,
     "brush_radius_px": 45,
     "brush_strength": 0.35,
@@ -99,6 +103,32 @@ def validate_fcurves_settings(values=None):
             DEFAULTS["feather_auto_tangents"],
         ),
         DEFAULTS["feather_auto_tangents"],
+    )
+
+    smooth_keys_mode = str(
+        incoming.get("smooth_keys_mode", DEFAULTS["smooth_keys_mode"]) or ""
+    ).strip().lower()
+    if smooth_keys_mode not in SUPPORTED_SMOOTH_KEYS_MODES:
+        raise ValueError("Smooth keys mode must be 'hermite' or 'linear'.")
+
+    try:
+        smooth_keys_tension = float(
+            incoming.get(
+                "smooth_keys_tension",
+                DEFAULTS["smooth_keys_tension"],
+            )
+        )
+    except (TypeError, ValueError):
+        raise ValueError("Smooth keys tension must be a number.")
+    if smooth_keys_tension < 0.0 or smooth_keys_tension > 1.0:
+        raise ValueError("Smooth keys tension must be between 0.0 and 1.0.")
+
+    smooth_keys_auto_tangents = _coerce_bool(
+        incoming.get(
+            "smooth_keys_auto_tangents",
+            DEFAULTS["smooth_keys_auto_tangents"],
+        ),
+        DEFAULTS["smooth_keys_auto_tangents"],
     )
 
     try:
@@ -393,6 +423,9 @@ def validate_fcurves_settings(values=None):
         "feather_window_frames": window_frames,
         "feather_mode": feather_mode,
         "feather_auto_tangents": feather_auto_tangents,
+        "smooth_keys_mode": smooth_keys_mode,
+        "smooth_keys_tension": round(smooth_keys_tension, 4),
+        "smooth_keys_auto_tangents": smooth_keys_auto_tangents,
         "flatten_edge_tension": round(flatten_edge_tension, 4),
         "brush_radius_px": brush_radius_px,
         "brush_strength": round(brush_strength, 4),

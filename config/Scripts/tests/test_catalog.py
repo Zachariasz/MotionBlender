@@ -14,7 +14,7 @@ STARTUP_ROOT = os.path.abspath(
 class CatalogTests(unittest.TestCase):
     def test_expected_coverage_and_unique_ids(self):
         files = [path for feature in FEATURES for path in feature.files]
-        self.assertEqual(77, len(FEATURES))
+        self.assertEqual(78, len(FEATURES))
         self.assertEqual(56, len(files))
         self.assertEqual(56, len(set(files)))
         self.assertEqual(38, sum(path.startswith("custom/") for path in files))
@@ -609,6 +609,20 @@ class CatalogTests(unittest.TestCase):
         self.assertIn(
             "mobu_tools_manager/fcurves/feather.py",
             feather.implementation_files,
+        )
+        smooth_keys = FEATURE_BY_ID["fcurves.smooth_keys"]
+        self.assertTrue(smooth_keys.uses_native)
+        self.assertEqual("command", smooth_keys.kind)
+        self.assertEqual("execute", smooth_keys.entrypoint)
+        self.assertIsNone(smooth_keys.action_slot)
+        self.assertEqual("", smooth_keys.default_shortcut)
+        self.assertIn(
+            "mobu_tools_manager/fcurves/smooth_keys.py",
+            smooth_keys.implementation_files,
+        )
+        self.assertIn(
+            "mobu_tools_manager/fcurves/smooth_keys_interaction.py",
+            smooth_keys.implementation_files,
         )
         brush = FEATURE_BY_ID["fcurves.smooth_brush"]
         self.assertTrue(brush.uses_native)
