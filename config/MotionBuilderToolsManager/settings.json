@@ -23,15 +23,24 @@
       "developer.codex_bridge": "",
       "fcurves.add_key": "",
       "fcurves.apply_filter": "{CTSH:C*DN}",
+      "fcurves.contact_lock": "",
+      "fcurves.feather_neighbors": "",
+      "fcurves.flatten_keys": "Shift+V",
+      "fcurves.grab_brush": "",
       "fcurves.infinite_repetition": "{SHFT:E*DN}",
       "fcurves.key_reducing_precision": "",
+      "fcurves.knee_pop_soften": "",
+      "fcurves.limb_pop_sculpt": "",
       "fcurves.move_keys_left": "",
       "fcurves.move_keys_right": "",
       "fcurves.move_values_down": "",
       "fcurves.move_values_up": "",
       "fcurves.select_displayed_keys": "{NONE:L*DN}",
+      "fcurves.smooth_brush": "",
+      "fcurves.smooth_keys": "",
       "fcurves.sync_loop_tangents": "",
       "fcurves.tangents_menu": "{NONE:V*DN}",
+      "fcurves.warp_curve": "Shift+W",
       "input.alt_wheel_preview_speed": "",
       "input.block_alt_menu_focus": "",
       "input.character_keying_hotkeys": "",
@@ -76,6 +85,10 @@
       "ui.save_options_templates": "",
       "ui.timeline_alt_range_button": "",
       "viewer.display_mode_menu": "Z",
+      "viewer.foot_pin": "",
+      "viewer.motion_path_grab_brush": "",
+      "viewer.motion_path_smooth_brush": "",
+      "viewer.motion_path_time_offset": "Shift+M",
       "viewer.toggle_global_local_reference": "X"
     },
     "MotionBuilder": {
@@ -126,9 +139,42 @@
     "brush_mode": "2d",
     "brush_radius_px": 45,
     "brush_strength": 0.35,
+    "contact_detection_mode": "auto",
+    "contact_edge_feather_frames": 2,
+    "contact_floor_y": 0.0,
+    "contact_include_rotation": false,
+    "contact_min_frames": 3,
+    "contact_sensitivity": 0.302,
+    "contact_xz_target": "zone_median",
+    "contact_y_target": "floor_zero",
+    "falloff_radius": 0.0,
     "feather_auto_tangents": true,
     "feather_mode": "bridge",
-    "feather_window_frames": 6
+    "feather_window_frames": 6,
+    "flatten_edge_tension": 0.65,
+    "grab_brush_auto_tangents": false,
+    "grab_brush_falloff": "smooth",
+    "grab_brush_lock_selected": true,
+    "grab_brush_mode": "2d",
+    "grab_brush_radius_px": 60,
+    "grab_brush_strength": 1.0,
+    "knee_pop_feather_frames": 4,
+    "knee_pop_snap_threshold": 4.5,
+    "knee_pop_soft_margin": 0.08,
+    "knee_pop_target_mode": "auto",
+    "limb_sculpt_core_frames": 11,
+    "limb_sculpt_falloff_frames": 4,
+    "limb_sculpt_hips_vertical": false,
+    "limb_sculpt_sparse_mode": "smart",
+    "limb_sculpt_target_mode": "both",
+    "smooth_keys_auto_tangents": true,
+    "smooth_keys_mode": "hermite",
+    "smooth_keys_tension": 1.0,
+    "warp_commit_mode": "direct",
+    "warp_interpolation": "pchip",
+    "warp_max_nodes": 9,
+    "warp_seed_mode": "extrema",
+    "warp_show_ghost": true
   },
   "features": {
     "animation.render_side_front": {
@@ -280,6 +326,37 @@
     "tangent_side_cycle_key": "T",
     "translation_snap": 1.0
   },
+  "motion_path": {
+    "foot_pin_auto_tangents": true,
+    "foot_pin_falloff_frames": 3,
+    "foot_pin_floor_y": -0.0,
+    "foot_pin_lock_rotation": true,
+    "foot_pin_mode": "click_range",
+    "foot_pin_radius_px": 75,
+    "foot_pin_snap_range": 8.0,
+    "grab_auto_tangents": false,
+    "grab_falloff": "smooth",
+    "grab_lock_selected": true,
+    "grab_radius_px": 70,
+    "grab_strength": 1.0,
+    "smooth_auto_tangents": false,
+    "smooth_lock_selected": false,
+    "smooth_radius_px": 55,
+    "smooth_strength": 1.0,
+    "window_enabled": false,
+    "window_frames": 30
+  },
+  "motion_path_time_offset": {
+    "channel_scope": "trs",
+    "drag_mode": "key_time",
+    "falloff_profile": "smooth",
+    "falloff_reach": 10.0,
+    "integer_snap": true,
+    "key_mode": "auto",
+    "object_scope": "active",
+    "window_half_frames": 40,
+    "window_mode": "window"
+  },
   "quick_favorites": {
     "contexts": {
       "fcurves": [
@@ -318,6 +395,42 @@
           "kind": "feature",
           "label": "Smooth Brush",
           "target": "fcurves.smooth_brush"
+        },
+        {
+          "kind": "separator"
+        },
+        {
+          "kind": "feature",
+          "label": "Virtual Warp Curve",
+          "target": "fcurves.warp_curve"
+        },
+        {
+          "kind": "feature",
+          "label": "Stabilize Contacts",
+          "target": "fcurves.contact_lock"
+        },
+        {
+          "kind": "feature",
+          "label": "Soften Knee Pops",
+          "target": "fcurves.knee_pop_soften"
+        },
+        {
+          "kind": "feature",
+          "label": "Grab Brush",
+          "target": "fcurves.grab_brush"
+        },
+        {
+          "kind": "feature",
+          "label": "Smooth Selected Keys",
+          "target": "fcurves.smooth_keys"
+        },
+        {
+          "kind": "separator"
+        },
+        {
+          "kind": "feature",
+          "label": "Sculpt Limb Pop",
+          "target": "fcurves.limb_pop_sculpt"
         }
       ],
       "other": [
@@ -388,10 +501,48 @@
           "kind": "feature",
           "label": "Camera Follow Selected",
           "target": "objects.lock_camera"
+        },
+        {
+          "kind": "separator"
+        },
+        {
+          "kind": "feature",
+          "label": "Stabilize Contacts",
+          "target": "fcurves.contact_lock"
+        },
+        {
+          "kind": "feature",
+          "label": "Soften Knee Pops",
+          "target": "fcurves.knee_pop_soften"
+        },
+        {
+          "kind": "feature",
+          "label": "Motion Path Smooth Brush",
+          "target": "viewer.motion_path_smooth_brush"
+        },
+        {
+          "kind": "feature",
+          "label": "Motion Path Grab Brush",
+          "target": "viewer.motion_path_grab_brush"
+        },
+        {
+          "kind": "feature",
+          "label": "Motion Path Time Offset",
+          "target": "viewer.motion_path_time_offset"
+        },
+        {
+          "kind": "feature",
+          "label": "Sculpt Limb Pop",
+          "target": "fcurves.limb_pop_sculpt"
+        },
+        {
+          "kind": "feature",
+          "label": "3D Foot Pin",
+          "target": "viewer.foot_pin"
         }
       ]
     },
-    "version": 4
+    "version": 13
   },
   "story": {
     "clip_path_min_distance": 50.0

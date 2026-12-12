@@ -14,7 +14,7 @@ STARTUP_ROOT = os.path.abspath(
 class CatalogTests(unittest.TestCase):
     def test_expected_coverage_and_unique_ids(self):
         files = [path for feature in FEATURES for path in feature.files]
-        self.assertEqual(78, len(FEATURES))
+        self.assertEqual(83, len(FEATURES))
         self.assertEqual(56, len(files))
         self.assertEqual(56, len(set(files)))
         self.assertEqual(38, sum(path.startswith("custom/") for path in files))
@@ -601,6 +601,21 @@ class CatalogTests(unittest.TestCase):
             "mobu_tools_manager/fcurves/knee_pop_interaction.py",
             knee_pop.implementation_files,
         )
+        limb_sculpt = FEATURE_BY_ID["fcurves.limb_pop_sculpt"]
+        self.assertTrue(limb_sculpt.uses_native)
+        self.assertEqual("command", limb_sculpt.kind)
+        self.assertEqual("execute", limb_sculpt.entrypoint)
+        self.assertEqual(57, limb_sculpt.action_slot)
+        self.assertEqual("", limb_sculpt.default_shortcut)
+        self.assertEqual((), limb_sculpt.files)
+        self.assertIn(
+            "mobu_tools_manager/fcurves/limb_pop_sculpt.py",
+            limb_sculpt.implementation_files,
+        )
+        self.assertIn(
+            "mobu_tools_manager/fcurves/limb_pop_sculpt_interaction.py",
+            limb_sculpt.implementation_files,
+        )
         feather = FEATURE_BY_ID["fcurves.feather_neighbors"]
         self.assertTrue(feather.uses_native)
         self.assertEqual("command", feather.kind)
@@ -643,6 +658,61 @@ class CatalogTests(unittest.TestCase):
         self.assertIn(
             "mobu_tools_manager/fcurves/grab_brush.py",
             grab_brush.implementation_files,
+        )
+        mp_smooth = FEATURE_BY_ID["viewer.motion_path_smooth_brush"]
+        self.assertTrue(mp_smooth.uses_native)
+        self.assertEqual("Transform", mp_smooth.category)
+        self.assertEqual("tool", mp_smooth.kind)
+        self.assertEqual("show", mp_smooth.entrypoint)
+        self.assertEqual("close", mp_smooth.stop_entrypoint)
+        self.assertIsNone(mp_smooth.action_slot)
+        self.assertIn(
+            "mobu_tools_manager/motion_path/smooth_brush.py",
+            mp_smooth.implementation_files,
+        )
+        mp_grab = FEATURE_BY_ID["viewer.motion_path_grab_brush"]
+        self.assertTrue(mp_grab.uses_native)
+        self.assertEqual("Transform", mp_grab.category)
+        self.assertEqual("tool", mp_grab.kind)
+        self.assertEqual("show", mp_grab.entrypoint)
+        self.assertEqual("close", mp_grab.stop_entrypoint)
+        self.assertIsNone(mp_grab.action_slot)
+        self.assertIn(
+            "mobu_tools_manager/motion_path/grab_brush.py",
+            mp_grab.implementation_files,
+        )
+        foot_pin = FEATURE_BY_ID["viewer.foot_pin"]
+        self.assertTrue(foot_pin.uses_native)
+        self.assertEqual("Transform", foot_pin.category)
+        self.assertEqual("tool", foot_pin.kind)
+        self.assertEqual("show", foot_pin.entrypoint)
+        self.assertEqual("close", foot_pin.stop_entrypoint)
+        self.assertIsNone(foot_pin.action_slot)
+        self.assertIn(
+            "mobu_tools_manager/motion_path/foot_pin.py",
+            foot_pin.implementation_files,
+        )
+        self.assertIn(
+            "mobu_tools_manager/motion_path/foot_pin_math.py",
+            foot_pin.implementation_files,
+        )
+        mp_time_offset = FEATURE_BY_ID["viewer.motion_path_time_offset"]
+        self.assertTrue(mp_time_offset.uses_native)
+        self.assertEqual("Transform", mp_time_offset.category)
+        self.assertEqual("tool", mp_time_offset.kind)
+        self.assertTrue(mp_time_offset.resident)
+        self.assertEqual("start", mp_time_offset.entrypoint)
+        self.assertEqual("stop", mp_time_offset.stop_entrypoint)
+        self.assertEqual("execute", mp_time_offset.run_resource_method)
+        self.assertEqual("Shift+M", mp_time_offset.default_shortcut)
+        self.assertIsNone(mp_time_offset.action_slot)
+        self.assertIn(
+            "mobu_tools_manager/motion_paths/controller.py",
+            mp_time_offset.implementation_files,
+        )
+        self.assertIn(
+            "mobu_tools_manager/motion_paths/timing_math.py",
+            mp_time_offset.implementation_files,
         )
         legacy_move_path = os.path.join(
             SCRIPTS_ROOT,

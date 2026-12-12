@@ -244,6 +244,9 @@ class SpinBox(Widget):
     def setSuffix(self, s):
         pass
 
+    def setPrefix(self, p):
+        pass
+
     def setDecimals(self, d):
         pass
 
@@ -452,20 +455,34 @@ class FCurvesToolbarTests(unittest.TestCase):
             controller.grab_brush_radius_input.valueChanged.emit(120)
             controller.grab_brush_falloff_combo.setCurrentIndex(1)
             controller.grab_brush_falloff_combo.currentIndexChanged.emit(1)
+            controller.limb_sculpt_target_combo.setCurrentIndex(1)
+            controller.limb_sculpt_target_combo.currentIndexChanged.emit(1)
+            controller.limb_sculpt_core_input.setValue(5)
+            controller.limb_sculpt_core_input.valueChanged.emit(5)
+            controller.limb_sculpt_falloff_input.setValue(9)
+            controller.limb_sculpt_falloff_input.valueChanged.emit(9)
+            controller.limb_sculpt_hips_vert_check.setChecked(True)
+            controller.limb_sculpt_hips_vert_check.toggled.emit(True)
             self.assertEqual("relax", state["feather_mode"])
             self.assertFalse(state["brush_lock_selected"])
             self.assertEqual(120, state["grab_brush_radius_px"])
             self.assertEqual("sphere", state["grab_brush_falloff"])
+            self.assertEqual("distal", state["limb_sculpt_target_mode"])
+            self.assertEqual(5, state["limb_sculpt_core_frames"])
+            self.assertEqual(9, state["limb_sculpt_falloff_frames"])
+            self.assertTrue(state["limb_sculpt_hips_vertical"])
 
             # Quick run buttons dispatch features
             controller._run_feather()
             controller._run_brush()
             controller._run_grab_brush()
+            controller._run_limb_pop_sculpt()
             self.assertEqual(
                 [
                     "fcurves.feather_neighbors",
                     "fcurves.smooth_brush",
                     "fcurves.grab_brush",
+                    "fcurves.limb_pop_sculpt",
                 ],
                 dispatched,
             )

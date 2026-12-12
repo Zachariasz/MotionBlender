@@ -21,6 +21,7 @@ GRAB_BRUSH_FEATURE_ID = "fcurves.grab_brush"
 WARP_FEATURE_ID = "fcurves.warp_curve"
 CONTACT_LOCK_FEATURE_ID = "fcurves.contact_lock"
 KNEE_POP_FEATURE_ID = "fcurves.knee_pop_soften"
+LIMB_POP_SCULPT_FEATURE_ID = "fcurves.limb_pop_sculpt"
 
 HOST_ACCESSIBLE_NAME = "FCurvePropertyView"
 ROW_ACCESSIBLE_NAME = "TopPanel"
@@ -185,6 +186,11 @@ class FCurvesToolbarController(QtCore.QObject):
         self.knee_pop_margin_input = None
         self.knee_pop_snap_input = None
         self.knee_pop_feather_input = None
+        self.limb_sculpt_target_combo = None
+        self.limb_sculpt_core_input = None
+        self.limb_sculpt_falloff_input = None
+        self.limb_sculpt_sparse_combo = None
+        self.limb_sculpt_hips_vert_check = None
         self.falloff_radius_input = None
 
         self.retry_timer = QtCore.QTimer(self)
@@ -325,6 +331,11 @@ class FCurvesToolbarController(QtCore.QObject):
         self.knee_pop_margin_input = None
         self.knee_pop_snap_input = None
         self.knee_pop_feather_input = None
+        self.limb_sculpt_target_combo = None
+        self.limb_sculpt_core_input = None
+        self.limb_sculpt_falloff_input = None
+        self.limb_sculpt_sparse_combo = None
+        self.limb_sculpt_hips_vert_check = None
         self.falloff_radius_input = None
         if not _valid(container):
             return
@@ -715,6 +726,56 @@ class FCurvesToolbarController(QtCore.QObject):
 
         root_layout.addWidget(knee_group)
 
+        limb_group = QtWidgets.QGroupBox("Limb Pop Sculpt", panel)
+        limb_form = QtWidgets.QFormLayout(limb_group)
+        limb_form.setContentsMargins(6, 8, 6, 6)
+        limb_form.setSpacing(4)
+
+        limb_target_combo = QtWidgets.QComboBox(limb_group)
+        limb_target_combo.addItem("Both (50/50)", "both")
+        limb_target_combo.addItem("Distal Only (Hand / Foot)", "distal")
+        limb_target_combo.addItem("Proximal Only (Chest / Hips)", "proximal")
+        limb_target_combo.currentIndexChanged.connect(self._commit_settings)
+        limb_form.addRow("Target:", limb_target_combo)
+
+        limb_core_spin = QtWidgets.QSpinBox(limb_group)
+        limb_core_spin.setRange(0, 120)
+        limb_core_spin.setSingleStep(1)
+        limb_core_spin.setPrefix("\u00b1")
+        limb_core_spin.setSuffix(" f")
+        limb_core_spin.valueChanged.connect(self._commit_settings)
+        limb_form.addRow("Core Range:", limb_core_spin)
+
+        limb_falloff_spin = QtWidgets.QSpinBox(limb_group)
+        limb_falloff_spin.setRange(0, 120)
+        limb_falloff_spin.setSingleStep(1)
+        limb_falloff_spin.setSuffix(" f")
+        limb_falloff_spin.valueChanged.connect(self._commit_settings)
+        limb_form.addRow("Falloff:", limb_falloff_spin)
+
+        limb_sparse_combo = QtWidgets.QComboBox(limb_group)
+        limb_sparse_combo.addItem("Smart Keys", "smart")
+        limb_sparse_combo.addItem("Per-Frame", "per_frame")
+        limb_sparse_combo.currentIndexChanged.connect(self._commit_settings)
+        limb_form.addRow("Sparse Keys:", limb_sparse_combo)
+
+        limb_hips_vert_check = QtWidgets.QCheckBox(
+            "Legs: Vertical Y Hips",
+            limb_group,
+        )
+        limb_hips_vert_check.toggled.connect(self._commit_settings)
+        limb_form.addRow("", limb_hips_vert_check)
+
+        run_limb_btn = QtWidgets.QPushButton(
+            "Run Sculpt Limb Pop",
+            limb_group,
+        )
+        run_limb_btn.setFocusPolicy(_qt_value("NoFocus", "FocusPolicy"))
+        run_limb_btn.clicked.connect(self._run_limb_pop_sculpt)
+        limb_form.addRow(run_limb_btn)
+
+        root_layout.addWidget(limb_group)
+
         widget_action = QtWidgets.QWidgetAction(menu)
         widget_action.setDefaultWidget(panel)
         menu.addAction(widget_action)
@@ -748,6 +809,11 @@ class FCurvesToolbarController(QtCore.QObject):
         self.knee_pop_margin_input = knee_margin_spin
         self.knee_pop_snap_input = knee_snap_spin
         self.knee_pop_feather_input = knee_feather_spin
+        self.limb_sculpt_target_combo = limb_target_combo
+        self.limb_sculpt_core_input = limb_core_spin
+        self.limb_sculpt_falloff_input = limb_falloff_spin
+        self.limb_sculpt_sparse_combo = limb_sparse_combo
+        self.limb_sculpt_hips_vert_check = limb_hips_vert_check
         self.falloff_radius_input = falloff_spin
         return menu
 
@@ -900,6 +966,30 @@ class FCurvesToolbarController(QtCore.QObject):
                 self.knee_pop_feather_input.setValue(
                     int(values["knee_pop_feather_frames"])
                 )
+            if _valid(self.limb_sculpt_target_combo):
+                idx = self.limb_sculpt_target_combo.findData(
+                    str(values["limb_sculpt_target_mode"])
+                )
+                if idx >= 0:
+                    self.limb_sculpt_target_combo.setCurrentIndex(idx)
+            if _valid(self.limb_sculpt_core_input):
+                self.limb_sculpt_core_input.setValue(
+                    int(values["limb_sculpt_core_frames"])
+                )
+            if _valid(self.limb_sculpt_falloff_input):
+                self.limb_sculpt_falloff_input.setValue(
+                    int(values["limb_sculpt_falloff_frames"])
+                )
+            if _valid(self.limb_sculpt_sparse_combo):
+                idx = self.limb_sculpt_sparse_combo.findData(
+                    str(values["limb_sculpt_sparse_mode"])
+                )
+                if idx >= 0:
+                    self.limb_sculpt_sparse_combo.setCurrentIndex(idx)
+            if _valid(self.limb_sculpt_hips_vert_check):
+                self.limb_sculpt_hips_vert_check.setChecked(
+                    bool(values["limb_sculpt_hips_vertical"])
+                )
             if _valid(self.falloff_radius_input):
                 self.falloff_radius_input.setValue(
                     float(values.get("falloff_radius", 0.0))
@@ -1019,6 +1109,26 @@ class FCurvesToolbarController(QtCore.QObject):
             payload["knee_pop_feather_frames"] = int(
                 self.knee_pop_feather_input.value()
             )
+        if _valid(self.limb_sculpt_target_combo):
+            payload["limb_sculpt_target_mode"] = str(
+                self.limb_sculpt_target_combo.currentData() or "both"
+            )
+        if _valid(self.limb_sculpt_core_input):
+            payload["limb_sculpt_core_frames"] = int(
+                self.limb_sculpt_core_input.value()
+            )
+        if _valid(self.limb_sculpt_falloff_input):
+            payload["limb_sculpt_falloff_frames"] = int(
+                self.limb_sculpt_falloff_input.value()
+            )
+        if _valid(self.limb_sculpt_sparse_combo):
+            payload["limb_sculpt_sparse_mode"] = str(
+                self.limb_sculpt_sparse_combo.currentData() or "smart"
+            )
+        if _valid(self.limb_sculpt_hips_vert_check):
+            payload["limb_sculpt_hips_vertical"] = bool(
+                self.limb_sculpt_hips_vert_check.isChecked()
+            )
         if _valid(self.falloff_radius_input):
             payload["falloff_radius"] = round(
                 float(self.falloff_radius_input.value()),
@@ -1060,6 +1170,11 @@ class FCurvesToolbarController(QtCore.QObject):
         if _valid(self.settings_menu):
             self.settings_menu.hide()
         self.manager.dispatch(KNEE_POP_FEATURE_ID)
+
+    def _run_limb_pop_sculpt(self):
+        if _valid(self.settings_menu):
+            self.settings_menu.hide()
+        self.manager.dispatch(LIMB_POP_SCULPT_FEATURE_ID)
 
     def _position_controls(self, snapshot):
         container = self.container

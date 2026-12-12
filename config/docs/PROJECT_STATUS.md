@@ -9,9 +9,9 @@ the source of truth.
 
 - Primary package: `Scripts/mobu_tools_manager`.
 - Active startup: `PythonStartup/000_MobuToolsManagerBootstrap.py`.
-- Catalog: 78 features.
+- Catalog: 83 features.
 - Audited external/legacy/startup paths represented by the catalog: 56.
-- Manager-native catalog features: 55.
+- Manager-native catalog features: 60.
 - Legacy-adapted catalog features: 23.
 - Package Python files excluding `__pycache__`: 157.
 - Generated ActionScript wrappers within that count: 45.
@@ -43,6 +43,7 @@ the package filesystem. Update this section when any of those change.
 - `fcurves.warp_curve`
 - `fcurves.contact_lock`
 - `fcurves.knee_pop_soften`
+- `fcurves.limb_pop_sculpt`
 - `objects.find_in_hierarchy`
 - `objects.parent_child_constraint`
 - `objects.parent_child_manage`
@@ -76,6 +77,7 @@ the package filesystem. Update this section when any of those change.
 - `selection.deselect_all`
 - `viewer.toggle_global_local_reference`
 - `viewer.display_mode_menu`
+- `viewer.foot_pin`
 - `animation.playback_frame_mode_menu`
 - `ui.motion_blender_topbar_menu`
 - `scene.grid_axis_lines`

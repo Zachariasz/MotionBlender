@@ -1,0 +1,374 @@
+"""Pure 3D math for Motion Path Smooth and Grab brushes."""
+
+from __future__ import absolute_import
+
+import math
+
+from ..object_transforms.targets import (
+    GLOBAL_AXES,
+    closest_axis_param,
+    dot,
+    intersect_ray_plane,
+    length,
+    multiply,
+    screen_ray,
+    subtract,
+)
+
+
+ALL_AXES = frozenset(("x", "y", "z"))
+AXIS_ORDER = ("x", "y", "z")
+AXIS_INDEX = {"x": 0, "y": 1, "z": 2}
+EPSILON = 1e-6
+
+SUPPORTED_FALLOFFS = ("smooth", "sphere", "linear", "sharp")
+FALLOFF_LABELS = {
+    "smooth": "Smooth",
+    "sphere": "Sphere",
+    "linear": "Linear",
+    "sharp": "Sharp",
+}
+
+
+def clamp(value, minimum, maximum):
+    return max(float(minimum), min(float(maximum), float(value)))
+
+
+class MotionPathAxisConstraint(object):
+    """2-state world-space single-axis (X/Y/Z) and plane-exclusion (Shift+X/Y/Z)."""
+
+    def __init__(self, active_axes=None):
+        if active_axes is not None:
+            valid = frozenset(
+                str(a).lower() for a in active_axes if str(a).lower() in ALL_AXES
+            )
+            self.active_axes = valid if valid else ALL_AXES
+        else:
+            self.active_axes = ALL_AXES
+
+    @staticmethod
+    def accepts(axis):
+        return str(axis or "").lower() in ALL_AXES
+
+    def reset(self):
+        self.active_axes = ALL_AXES
+
+    def toggle(self, axis, exclude=False):
+        axis = str(axis or "").lower()
+        if not self.accepts(axis):
+            return False
+        target = ALL_AXES - frozenset((axis,)) if exclude else frozenset((axis,))
+        if self.active_axes == target:
+            self.active_axes = ALL_AXES
+        else:
+            self.active_axes = target
+        return True
+
+    @property
+    def ordered_axes(self):
+        return tuple(a for a in AXIS_ORDER if a in self.active_axes)
+
+    @property
+    def single_axis(self):
+        if len(self.active_axes) == 1:
+            return next(iter(self.active_axes))
+        return None
+
+    @property
+    def excluded_axis(self):
+        if len(self.active_axes) == 2:
+            missing = ALL_AXES - self.active_axes
+            if len(missing) == 1:
+                return next(iter(missing))
+        return None
+
+    @property
+    def label(self):
+        ordered = self.ordered_axes
+        if len(ordered) == 3:
+            return "ALL XYZ"
+        if len(ordered) == 1:
+            return "AXIS %s" % ordered[0].upper()
+        return "PLANE %s" % "".join(a.upper() for a in ordered)
+
+    def mask_delta(self, delta_vec3):
+        return [
+            float(delta_vec3[idx]) if AXIS_ORDER[idx] in self.active_axes else 0.0
+            for idx in range(3)
+        ]
+
+
+def time_window_bounds(current_ticks, frame_ticks, window_frames):
+    """Return inclusive ``(min_ticks, max_ticks)`` around ``current_ticks``."""
+    if current_ticks is None:
+        return None
+    half = max(1, int(round(max(1, int(frame_ticks)) * max(1, int(window_frames)))))
+    center = int(current_ticks)
+    return (center - half, center + half)
+
+
+def compute_grab_falloff(normalized_dist, falloff="smooth"):
+    """Evaluate Blender-style normalized falloff weight for u in [0, 1)."""
+    u = float(normalized_dist)
+    if u >= 1.0:
+        return 0.0
+    u = max(0.0, u)
+    kind = str(falloff or "smooth").strip().lower()
+    if kind == "sphere":
+        return math.sqrt(max(0.0, 1.0 - (u * u)))
+    if kind == "linear":
+        return 1.0 - u
+    if kind == "sharp":
+        return (1.0 - u) ** 2
+    return (1.0 - (u * u)) ** 2
+
+
+def _in_time_bounds(time_ticks, time_bounds):
+    if time_bounds is None:
+        return True
+    lo, hi = int(time_bounds[0]), int(time_bounds[1])
+    t = int(time_ticks)
+    return lo <= t <= hi
+
+
+def compute_3d_smooth_step_updates(
+    points_world,
+    screen_points,
+    times,
+    locked_mask,
+    local_cursor,
+    radius_px,
+    strength,
+    active_axes=ALL_AXES,
+    time_bounds=None,
+):
+    """Compute time-weighted 3D Laplacian relax updates for keys under the brush.
+
+    Endpoints (``0`` and ``N-1``) are always kept pinned. Points outside
+    ``time_bounds``, locked keys, and behind-camera points (``None``) are skipped.
+    Returns ``(updates_by_grid_index, highlights_2d)``.
+    """
+    count = len(points_world)
+    if count < 3 or local_cursor is None:
+        return {}, ()
+
+    cx, cy = float(local_cursor[0]), float(local_cursor[1])
+    radius = max(1.0, float(radius_px))
+    radius_sq = radius * radius
+    eff_strength = clamp(strength, 0.0, 1.0)
+    axes_mask = tuple(AXIS_INDEX[a] for a in AXIS_ORDER if a in active_axes)
+    if not axes_mask:
+        return {}, ()
+
+    updates = {}
+    highlights = []
+
+    for pos in range(1, count - 1):
+        if locked_mask is not None and pos < len(locked_mask) and locked_mask[pos]:
+            continue
+        if not _in_time_bounds(times[pos], time_bounds):
+            continue
+        sp = screen_points[pos] if pos < len(screen_points) else None
+        if sp is None:
+            continue
+
+        px, py = float(sp[0]), float(sp[1])
+        dx_px = px - cx
+        dy_px = py - cy
+        dist_sq = (dx_px * dx_px) + (dy_px * dy_px)
+        if dist_sq > radius_sq:
+            continue
+
+        highlights.append((px, py))
+        normalized = dist_sq / radius_sq
+        falloff = (1.0 - normalized) ** 2
+        alpha = eff_strength * falloff
+        if alpha <= EPSILON:
+            continue
+
+        dt_left = abs(float(times[pos] - times[pos - 1]))
+        dt_right = abs(float(times[pos + 1] - times[pos]))
+        denom = dt_left + dt_right
+        if denom <= EPSILON:
+            continue
+
+        prev_w = points_world[pos - 1]
+        cur_w = points_world[pos]
+        next_w = points_world[pos + 1]
+
+        new_w = [float(cur_w[0]), float(cur_w[1]), float(cur_w[2])]
+        changed = False
+        for c in axes_mask:
+            target_c = ((dt_right * float(prev_w[c])) + (dt_left * float(next_w[c]))) / denom
+            delta_c = alpha * (target_c - float(cur_w[c]))
+            if abs(delta_c) > EPSILON:
+                new_w[c] = float(cur_w[c]) + delta_c
+                changed = True
+        if changed:
+            updates[int(pos)] = new_w
+
+    return updates, tuple(highlights)
+
+
+def capture_3d_grab_weights(
+    points_world,
+    screen_points,
+    times,
+    locked_mask,
+    local_cursor,
+    radius_px,
+    strength,
+    falloff="smooth",
+    time_bounds=None,
+):
+    """Capture per-grid-index grab weights at stroke start for one 3D trajectory.
+
+    Unlike Smooth Brush, endpoints (``0`` and ``N-1``) are movable.
+    Returns ``(weights_by_pos, highlights_2d, anchor_centroid_world)``.
+    """
+    count = len(points_world)
+    if count == 0 or local_cursor is None:
+        return {}, (), None
+
+    cx, cy = float(local_cursor[0]), float(local_cursor[1])
+    radius = max(1.0, float(radius_px))
+    eff_strength = clamp(strength, 0.0, 1.0)
+
+    weights = {}
+    highlights = []
+    weighted_sum = [0.0, 0.0, 0.0]
+    weight_total = 0.0
+
+    for pos in range(count):
+        if locked_mask is not None and pos < len(locked_mask) and locked_mask[pos]:
+            continue
+        if not _in_time_bounds(times[pos], time_bounds):
+            continue
+        sp = screen_points[pos] if pos < len(screen_points) else None
+        if sp is None:
+            continue
+
+        px, py = float(sp[0]), float(sp[1])
+        dist = math.hypot(px - cx, py - cy)
+        if dist >= radius:
+            continue
+
+        alpha = eff_strength * compute_grab_falloff(dist / radius, falloff)
+        if alpha <= EPSILON:
+            continue
+
+        weights[int(pos)] = float(alpha)
+        highlights.append((px, py))
+        w_pt = points_world[pos]
+        weighted_sum[0] += float(w_pt[0]) * alpha
+        weighted_sum[1] += float(w_pt[1]) * alpha
+        weighted_sum[2] += float(w_pt[2]) * alpha
+        weight_total += alpha
+
+    if weight_total <= EPSILON:
+        return {}, (), None
+
+    centroid = [
+        weighted_sum[0] / weight_total,
+        weighted_sum[1] / weight_total,
+        weighted_sum[2] / weight_total,
+    ]
+    return weights, tuple(highlights), centroid
+
+
+def compute_3d_grab_world_delta(
+    camera,
+    rect,
+    inv_view_proj,
+    view_depth,
+    anchor_world,
+    start_cursor_global,
+    effective_cursor_global,
+    active_axes=ALL_AXES,
+):
+    """Map global screen drag delta to a 3D world-space displacement vector."""
+    if (
+        inv_view_proj is None
+        or rect is None
+        or anchor_world is None
+        or start_cursor_global is None
+        or effective_cursor_global is None
+    ):
+        return [0.0, 0.0, 0.0]
+
+    dx_px = float(effective_cursor_global[0]) - float(start_cursor_global[0])
+    dy_px = float(effective_cursor_global[1]) - float(start_cursor_global[1])
+    if abs(dx_px) <= 1e-9 and abs(dy_px) <= 1e-9:
+        return [0.0, 0.0, 0.0]
+
+    ray0 = screen_ray(camera, start_cursor_global, rect, inv_view_proj)
+    ray1 = screen_ray(camera, effective_cursor_global, rect, inv_view_proj)
+    if ray0 is None or ray1 is None:
+        return [0.0, 0.0, 0.0]
+
+    def _camera_plane_delta():
+        p0 = intersect_ray_plane(ray0[0], ray0[1], anchor_world, view_depth)
+        p1 = intersect_ray_plane(ray1[0], ray1[1], anchor_world, view_depth)
+        if p0 is None or p1 is None:
+            return [0.0, 0.0, 0.0]
+        return subtract(p1, p0)
+
+    axes = frozenset(active_axes or ALL_AXES)
+    if len(axes) == 1:
+        axis = next(iter(axes))
+        axis_dir = GLOBAL_AXES[axis]
+        t0 = closest_axis_param(ray0[0], ray0[1], anchor_world, axis_dir)
+        t1 = closest_axis_param(ray1[0], ray1[1], anchor_world, axis_dir)
+        if t0 is not None and t1 is not None:
+            return multiply(axis_dir, t1 - t0)
+        cam_delta = _camera_plane_delta()
+        return multiply(axis_dir, dot(cam_delta, axis_dir))
+
+    if len(axes) == 2:
+        missing = ALL_AXES - axes
+        excluded = next(iter(missing)) if len(missing) == 1 else None
+        if excluded is not None:
+            plane_normal = GLOBAL_AXES[excluded]
+            if (
+                abs(dot(ray0[1], plane_normal)) > 0.08
+                and abs(dot(ray1[1], plane_normal)) > 0.08
+            ):
+                p0 = intersect_ray_plane(ray0[0], ray0[1], anchor_world, plane_normal)
+                p1 = intersect_ray_plane(ray1[0], ray1[1], anchor_world, plane_normal)
+                if p0 is not None and p1 is not None:
+                    delta = subtract(p1, p0)
+                    # Guard against extreme horizon projection blowups
+                    cam_delta = _camera_plane_delta()
+                    cam_len = max(1.0, length(cam_delta))
+                    if length(delta) <= cam_len * 12.0:
+                        return [
+                            float(delta[idx]) if AXIS_ORDER[idx] in axes else 0.0
+                            for idx in range(3)
+                        ]
+        cam_delta = _camera_plane_delta()
+        return [
+            float(cam_delta[idx]) if AXIS_ORDER[idx] in axes else 0.0
+            for idx in range(3)
+        ]
+
+    return _camera_plane_delta()
+
+
+def compute_3d_grab_world_targets(start_world_points, weights_by_pos, world_delta):
+    """Apply weighted ``world_delta`` to captured starting 3D world positions."""
+    if not weights_by_pos:
+        return {}
+    dx, dy, dz = float(world_delta[0]), float(world_delta[1]), float(world_delta[2])
+    targets = {}
+    for pos, weight in weights_by_pos.items():
+        idx = int(pos)
+        if idx < 0 or idx >= len(start_world_points):
+            continue
+        base = start_world_points[idx]
+        w = float(weight)
+        targets[idx] = [
+            float(base[0]) + (w * dx),
+            float(base[1]) + (w * dy),
+            float(base[2]) + (w * dz),
+        ]
+    return targets

@@ -19,6 +19,7 @@ ID_FAST_RENDER = 95270105
 ID_EXPORT_FBX = 95270106
 ID_RELOAD_MANAGER = 95270107
 ID_EXPORT_FBX_SINGLE = 95270108
+ID_MOTION_PATH_TIME_OFFSET = 95270109
 
 _CONTROLLER = None
 
@@ -99,6 +100,7 @@ class MotionBlenderMenuController(object):
             ("Fast Render (Active Take)", ID_FAST_RENDER),
             ("Export FBX (Single Take)", ID_EXPORT_FBX_SINGLE),
             ("Export FBX (All Takes)", ID_EXPORT_FBX),
+            ("Motion Path Time Offset (Shift+M)", ID_MOTION_PATH_TIME_OFFSET),
             ("Reload Tools Manager", ID_RELOAD_MANAGER),
         ]
         for caption, item_id in items_to_add:
@@ -127,6 +129,8 @@ class MotionBlenderMenuController(object):
                 )
             elif item_id == ID_EXPORT_FBX:
                 self._dispatch_feature("scene.export_fbx")
+            elif item_id == ID_MOTION_PATH_TIME_OFFSET:
+                self._dispatch_feature("viewer.motion_path_time_offset")
             elif item_id == ID_RELOAD_MANAGER:
                 self._reload_manager()
         except Exception:

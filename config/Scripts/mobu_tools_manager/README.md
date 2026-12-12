@@ -12,9 +12,9 @@ detailed lifecycle rules and migration contracts, see the
 
 ## Current scope
 
-The catalog currently contains 78 managed features:
+The catalog currently contains 83 managed features:
 
-- 55 use manager-native modules under `mobu_tools_manager`.
+- 60 use manager-native modules under `mobu_tools_manager`.
 - The remaining 23 entries use the compile-once legacy adapter for scripts that
   have not yet been migrated.
 - Features are grouped under Transform, FCurves, Objects/Scene,
@@ -125,6 +125,7 @@ Feature modules must not create competing lifecycle singletons in `builtins`.
 | [`features/`](features/) | Manager-native command, tool, and service entrypoints. |
 | [`interactions/`](interactions/) | Shared G/R/S state machine, input policy, constraints, numeric input, cursor, and overlay presentation. |
 | [`object_transforms/`](object_transforms/) | Viewer move/rotate/scale strategies, target snapshots, frozen axis guide, and HIK manipulation. |
+| [`motion_path/`](motion_path/) | 3D Viewport Motion Path smooth and grab brushes (world-space XYZ relaxation/sculpting, camera projection, time windowing, and axis/plane locks). |
 | [`fcurves/`](fcurves/) | Focused visible-channel discovery, direct key insertion, loop boundary tangent/value synchronization, exact Hermite multi-layer baking, neighbor feathering, smooth brush, FCurves settings/toolbar (`...`), key snapshots/mutation, view mapping, move/scale, and tangent operations. |
 | [`constraints/`](constraints/) | Parent/Child constraint discovery, multi-parent 1f space switching, Smart HIK `Aux1` grab/release, forward/backwards unparenting, layer-aware `Offset T/R` keying, time-shifting, deletion, and timeline visualization helpers. |
 | [`story/`](story/) | Story clip operations, settings, native toolbar integration, and native context-menu integration. |
@@ -217,6 +218,10 @@ These catalog entries currently point directly at modules in `features/`:
 | `transform.rotate_mouse_orbit` | command | `features/transform_rotate.py` |
 | `transform.precision` | tool | `features/transform_precision.py` |
 | `transform.scale_mouse_distance` | command | `features/transform_scale.py` |
+| `viewer.motion_path_smooth_brush` | tool | `features/motion_path_smooth_brush.py` |
+| `viewer.motion_path_grab_brush` | tool | `features/motion_path_grab_brush.py` |
+| `viewer.foot_pin` | tool | `features/foot_pin.py` |
+| `viewer.motion_path_time_offset` | tool (resident hotkey) | `features/motion_path_time_offset.py` |
 | `viewer.toggle_global_local_reference` | resident service | `features/reference_mode.py` |
 | `viewer.display_mode_menu` | resident service | `features/viewer_display_menu.py` |
 | `animation.playback_frame_mode_menu` | resident service | `features/playback_frame_mode.py` |
@@ -230,6 +235,7 @@ These catalog entries currently point directly at modules in `features/`:
 | `fcurves.warp_curve` | tool (resident hotkey) | `features/fcurve_warp_curve.py` |
 | `fcurves.contact_lock` | command | `features/fcurve_contact_lock.py` |
 | `fcurves.knee_pop_soften` | command | `features/fcurve_knee_pop.py` |
+| `fcurves.limb_pop_sculpt` | command | `features/fcurve_limb_pop_sculpt.py` |
 | `objects.find_in_hierarchy` | command | `features/find_in_hierarchy.py` |
 | `objects.parent_child_constraint` | command | `features/parent_child_constraint.py` |
 | `objects.parent_child_manage` | command | `features/parent_child_manage.py` |
@@ -441,6 +447,8 @@ percentages.
 
 **Soften Knee Pops** (`fcurves.knee_pop_soften`, available in both Viewer and FCurves Quick Favorites (`Q`) and in the FCurves `...` settings toolbar) detects HumanIK leg hyperextension (`d / (L1 + L2)`) and rapid extension-flexion angular snaps across the selected key range (or active take span) and softens them in real time via a `0%–100%` left/right drag HUD slider (`Shift` `0.1x` precision, `Ctrl` `10%` snap, numeric `%` entry). Scroll **Mouse Wheel** (or `Up`/`Down`) to tune the Soft-IK margin (`0.2%–8.0%`, default `1.5%`), press `M` to cycle correction target (`AUTO` grounded→Hips / airborne→Foot IK, `HIPS`, `FOOT`, `50/50`), press `L` to cycle leg filter (`BOTH`, `LEFT`, `RIGHT`), and press `[` / `]` (or `Left`/`Right`) to jump the playhead between detected pop peaks. Works on both dense (baked) and sparse (hand-keyed) curves, commits in one undo transaction (`LMB`/`Enter`), and restores all keys and tangents losslessly on `RMB`/`Esc`.
 
+**Sculpt Limb Pop** (`fcurves.limb_pop_sculpt`, available in Viewer and FCurves Quick Favorites (`Q`), in the FCurves `...` settings toolbar, and bindable via ActionScript slot 57) lets you park on a frame with a visible limb pop, select any bone or effector of any of the 4 HumanIK limbs (`left_leg`, `right_leg`, `left_arm`, `right_arm` — including `Aux` effectors), and interactively bend (`-`) or extend (`+`) the limb around the playhead with a bipolar left/right drag HUD slider (`±45°`, `Shift` `0.1x` precision, `Ctrl` `5°` snap, numeric degree entry). Press `M` / `Tab` to switch target controllers (`BOTH 50/50`, `HAND`/`FOOT ONLY`, `CHEST`/`HIPS ONLY`), scroll **Mouse Wheel** to adjust the full-strength core key range (`±0–120f`), scroll **`Shift + Mouse Wheel`** to adjust the C1 cosine smoothing falloff wings (`0–120f`), press `V` (legs) to toggle `Along Limb` vs `Vertical Y` Hips motion, press `K` to toggle `Smart Keys` vs `Per-Frame` sparse keying, and press `[` / `]` (or `Left`/`Right`) to scrub preview frames around the anchored pop. Commits in one undo transaction (`LMB`/`Enter`) and restores all keys, tangents, and playhead losslessly on `RMB`/`Esc`.
+
 **Feather FCurve Neighbors** (`fcurves.feather_neighbors`, available in FCurves Quick Favorites (`Q`) and in the `...` FCurves settings toolbar) supports two modes cycled via `M` or chosen in `...`: **Bridge Ease** and **Taubin Relax** lock selected key islands (`±window_frames`, dynamically resized via **Mouse Wheel** `±1f` / `Ctrl+Wheel` `±5f`) and blend neighboring unselected keys smoothly into them cleanly with `LMB`/`Enter` confirm and `RMB`/`Esc` lossless restore.
 
 **Smooth Selected Keys** (`fcurves.smooth_keys`, available in FCurves Quick Favorites (`Q`)) interactively smooths (`0%` to `+100%`, dragging right) or sharpens (`0%` to `-100%`, dragging left) interior selected keys (`>= 3` keys per curve/island) while keeping each span's first and last selected key strictly anchored. Press `M` or `Tab` to toggle **Curve (Hermite)** (adapting to outer incoming/outgoing slopes with **Mouse Wheel** / `[`/`]` edge tension `0%–100%`) vs **Linear** baseline, `T` to toggle `Auto` / `Keep` interior cubic tangents, `Shift` for `0.1x` precision, `Ctrl` for `10%` snapping, or type signed percentages directly; `LMB`/`Enter` commits in a single undo transaction and `RMB`/`Esc` restores original values, tangents, and selection losslessly.
@@ -448,6 +456,10 @@ percentages.
 **FCurve Smooth Brush** (`fcurves.smooth_brush`, available in FCurves Quick Favorites (`Q`) and `...`) enters a multi-stroke curve relax brush over the active FCurve canvas (including multi-layer additive/base views with pre-grab metric capture, bottom time-ruler X calibration, direct glyph OCR, blue zero-axis pairing, and surface reacquisition). Paint strokes with `LMB` (1 undo transaction per stroke, `Shift` precision `0.25x`), resize radius with `[`/`]` or `Shift+Wheel`, toggle `Lock Selected Keys` (`L`) and `2D Circle` / `1D Time Band` (`X`), switch directly to Grab Brush via `Tab`/`G`, pass through `MMB`, `F`/`A` framing keys, non-Shift `Wheel`, `Ctrl`/`Alt` gestures, and edge zoom/scrollbar interactions cleanly with automatic view-transform resynchronization on zoom/pan changes, and exit via `Esc`/`RMB`/`Enter`.
 
 **FCurve Grab Brush** (`fcurves.grab_brush`, available in FCurves Quick Favorites (`Q`) and `...`) enters a Blender Sculpt Mode–style soft grab brush over the active FCurve canvas. At `LMB` press, it captures every eligible key inside the brush reach (including curve endpoints, respecting `Lock Selected Keys` via `L`) with fixed stroke-start falloff weights (`Smooth`, `Sphere`, `Linear`, `Sharp`, cycled via `F`), and smoothly displaces them as you drag in **Free 2D (Time + Value)** with live **`X` (Time)** and **`Y` (Value)** axis locks, jump-free **`Shift` `0.25x` precision**, direction-aware two-pass monotonic time clamping so dense curves never cross or collide, 1 undo transaction per stroke (`Esc`/`RMB` mid-drag cancels and restores losslessly), `[`/`]` or `Shift+Wheel` radius resize (`10–400 px`), `M` to toggle `2D Circle` / `1D Time Band`, `Tab`/`S` to switch straight to Smooth Brush, and `Esc`/`RMB`/`Enter` to exit.
+
+**3D Motion Path Smooth & Grab Brushes** (`viewer.motion_path_smooth_brush` and `viewer.motion_path_grab_brush`, available in Viewer Quick Favorites (`Q`)) draw a lightweight 2D-projected cubic-evaluated (`FBFCurve.Evaluate`) 3D motion-path overlay (with active/dimmed segments, key dots, locked-key pins, current-frame marker, and stroke ghost) directly over the 3D Viewport and edit all 3 `Lcl Translation` FCurves (X, Y, Z) simultaneously in **World Space** (converting back through static, animated, multi-layer, HIK, or constrained parent matrices with residual world offsets without inserting extra keys). Paint smooth strokes or sculpt-grab trajectory arcs with `LMB` (`1` undo transaction per stroke, `Shift` `0.25x` precision, `Esc`/`RMB` mid-stroke lossless cancel), toggle world-space axis isolation (`X`/`Y`/`Z`) or plane exclusion (`Shift+X`/`Shift+Y`/`Shift+Z`, e.g., `Shift+Y` for `XZ`), toggle a playhead-centered time window (`W` for `FULL` vs `±N` frames, `,`/`.` to resize `3–240f`) to avoid self-intersection overlap, toggle `Lock Selected Keys` (`L`, default `OFF`) and `Auto Tangents` (`T`), resize radius with `[`/`]` or `Shift+Wheel`, tune Smooth strength with `-`/`=` or Grab falloff with `F` (`Smooth`, `Sphere`, `Linear`, `Sharp`), switch seamlessly between Smooth and Grab via `Tab`/`G`/`S`, pass through `Shift+MMB` (Orbit), `Shift+RMB` (Pan), `MMB`/`Alt+MMB` (Truck), `Alt+RMB` (Dolly), `Ctrl` gestures, non-Shift `Wheel`, `F`/`A`, and Numpad camera views with live 60Hz reprojection, and exit via `Esc`/`RMB`/`Enter`.
+
+**3D Foot Pin** (`viewer.foot_pin`, available in Viewer Quick Favorites (`Q`)) pins and grounds feet/toes directly in the 3D Viewport with two `Shift+Tab` / `B`-switchable modes sharing `Floor Y` (`Y` interactive global-Y floor slide with `Shift` precision and numeric cm input, `G` pick from sole, `0` reset, `Up`/`Down` nudge), HumanIK sole-height compensation (`FootBottomToAnkle`/`GetTOffset`), optional `Lcl Rotation` pinning (`R`), sparse boundary keying (plus per-frame counter-keys under animated parents), a non-destructive Timeline sibling overlay marking the anchor frame (`PIN F0`), forward/backward range bands, falloff zones, draggable `[Start]` / `[End]` edge handles, and active direction (`FWD ->` / `<- BWD`), and lossless `Esc`/`RMB` cancellation: **Brush** mode paints keys along the 3D Motion Path (`Tab` / `Shift+Tab` / `B` switches to Click & Range), averaging `(X, Z)` across each contiguous island, snapping `Y` to `Floor Y` when within `Snap Range` (`-`/`=`), and adjusting cosine falloff live with `Wheel`; **Click & Range** mode immediately snaps vertically beneath the foot at anchor frame `F0`, lets you hold and drag `LMB` or press `X`/`Y`/`Z` for constrained world-axis precision placement (`Shift` fine precision, direct cm typing, `LMB`/`Enter` to apply, `Esc`/`RMB` to cancel just the axis edit), uses bare `Wheel` (`400 ms` auto-settle) or dragging Timeline `[Start]`/`[End]` handles to expand/shrink the active side (`Tab` flips `FWD ->` ↔ `<- BWD`) while temporarily showing the **unpinned original animation** on the scrubbed playhead edge, adjusts falloff from range edges with `Shift+Wheel`, scrubs the pinned animation with `Ctrl+Wheel`, and commits/exits on `Enter` (or commits and moves to the next footstep on `Space`), in one undo transaction.
 
 ### Dynamic Parent/Child & HIK Aux1 Grab
 
@@ -600,7 +612,8 @@ to the left of (before) the **Help** option.
   - **Start / Stop Codex Bridge**: Toggles `developer.codex_bridge`.
   - **Start / Stop Antigravity Bridge**: Toggles `developer.antigravity_bridge`.
   - **Fast Render (Active Take)**: Dispatches `animation.render_side_front`.
-  - **Export FBX (Single Take)**: Dispatches `scene.export_fbx` with `{"single_take": True}`.
+  - **Motion Path Time Offset** (`viewer.motion_path_time_offset`, `Shift+M` over 3D Viewer, Viewer Quick Favorites `Q`, and **Motion Blender > Motion Path Time Offset**): Animatica Marionette–inspired interactive keyframe time-offset directly on 3D-projected Motion Paths with live neighbor falloff visualization (`Reach` via `Wheel` during drag or `Shift+Wheel` / `[`/`]`), 5 falloff profiles (`F`: `Smooth`, `Linear`, `Sharp`, `Hold`, `Sphere`), dual drag direction (`D`: `Key Time` / `Path Slide`), coupled `T+R+S` / `Translation` / `All Keyed` channel scope (`C`), `Auto` / `Sparse` (`Key.Time` + monotonic collision clamp + tangent scaling) / `Dense` (inverse monotonic Time-Warp resampling) modes (`M`), active/all-selected object scope (`A`), `Window` / `Full Take` span (`T`), integer snap (`S`), full 3D camera navigation pass-through, ghost-vs-live spacing beads, directional arc flow arrows, bottom HUD mini falloff ribbon, lossless `Esc`/`RMB` restore, and single-step `UndoHelper` commit.
+- **Export FBX (Single Take)**: Dispatches `scene.export_fbx` with `{"single_take": True}`.
   - **Export FBX (All Takes)**: Dispatches `scene.export_fbx`.
   - **Reload Tools Manager**: Safely restarts the tools manager runtime.
 - **Event Handling**: Listens to clicks via `menu.OnMenuActivate.Add(callback)` and

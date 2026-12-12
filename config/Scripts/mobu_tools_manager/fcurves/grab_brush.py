@@ -1234,6 +1234,12 @@ def toggle_grab_brush(
         stop_active_brush()
     except Exception:
         pass
+    try:
+        from ..motion_path import stop_all_motion_path_brushes
+
+        stop_all_motion_path_brushes()
+    except Exception:
+        pass
     controller = FCurveGrabBrushController(
         context,
         surface,

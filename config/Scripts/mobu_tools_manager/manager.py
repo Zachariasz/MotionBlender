@@ -207,6 +207,8 @@ class MotionBuilderToolsManager(object):
             self.settings.data.get("interaction"),
             self.settings.data.get("story"),
             self.settings.data.get("fcurves"),
+            self.settings.data.get("motion_path"),
+            self.settings.data.get("motion_path_time_offset"),
         )
         self.runtime.start()
         native_action_backups = os.path.join(
@@ -1128,6 +1130,68 @@ class MotionBuilderToolsManager(object):
         self._refresh_ui()
         return validated
 
+    def motion_path_settings(self):
+        from .motion_path.settings import validate_motion_path_settings
+
+        if self.settings is None:
+            return validate_motion_path_settings()
+        return validate_motion_path_settings(
+            self.settings.data.get("motion_path")
+        )
+
+    def update_motion_path_settings(self, values):
+        from .motion_path.settings import validate_motion_path_settings
+
+        existing = (
+            dict(self.settings.data.get("motion_path") or {})
+            if self.settings is not None
+            else {}
+        )
+        existing.update(dict(values or {}))
+        validated = validate_motion_path_settings(existing)
+        if self.settings is not None:
+            self.settings.data["motion_path"] = validated
+            self.settings.save()
+        if self.runtime is not None:
+            self.runtime.motion_path_settings = dict(validated)
+        self._record("motion_path_settings_updated", values=validated)
+        self._refresh_ui()
+        return validated
+
+    def motion_path_time_offset_settings(self):
+        from .motion_paths.timing_math import (
+            validate_motion_path_time_offset_settings,
+        )
+
+        if self.settings is None:
+            return validate_motion_path_time_offset_settings()
+        return validate_motion_path_time_offset_settings(
+            self.settings.data.get("motion_path_time_offset")
+        )
+
+    def update_motion_path_time_offset_settings(self, values):
+        from .motion_paths.timing_math import (
+            validate_motion_path_time_offset_settings,
+        )
+
+        existing = (
+            dict(self.settings.data.get("motion_path_time_offset") or {})
+            if self.settings is not None
+            else {}
+        )
+        existing.update(dict(values or {}))
+        validated = validate_motion_path_time_offset_settings(existing)
+        if self.settings is not None:
+            self.settings.data["motion_path_time_offset"] = validated
+            self.settings.save()
+        if self.runtime is not None:
+            self.runtime.motion_path_time_offset_settings = dict(validated)
+        self._record(
+            "motion_path_time_offset_settings_updated", values=validated
+        )
+        self._refresh_ui()
+        return validated
+
     def quick_favorites_settings(self):
         from .quick_favorites.settings import (
             validate_quick_favorites_settings,
@@ -1529,6 +1593,12 @@ class MotionBuilderToolsManager(object):
                             feature.id,
                             error=traceback.format_exc(),
                         )
+            try:
+                from .motion_path import stop_all_motion_path_brushes
+
+                stop_all_motion_path_brushes()
+            except Exception:
+                pass
             if self.runtime is not None:
                 try:
                     self.runtime.stop()

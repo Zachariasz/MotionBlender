@@ -1,0 +1,600 @@
+"""Shared lifecycle, camera projection sync, pass-through, and UI overlay logic."""
+
+from __future__ import absolute_import
+
+from ..fcurves.feather import frame_ticks_for_context
+from .math_ops import (
+    ALL_AXES,
+    MotionPathAxisConstraint,
+    clamp,
+    time_window_bounds,
+)
+from .trajectory import (
+    SMOOTH_PALETTE,
+    build_motion_path_overlay_payload,
+    capture_camera_state,
+    capture_motion_path_targets,
+    current_local_time_ticks,
+    local_cursor_in_rect,
+    reacquire_viewer_surface,
+    resolve_viewer_surface_and_rect,
+    valid_widget,
+)
+
+
+MIN_WINDOW_FRAMES = 3
+MAX_WINDOW_FRAMES = 240
+WINDOW_STEP_FRAMES = 5
+
+
+class MotionPathBrushBase(object):
+    """Base controller for multi-stroke 3D Motion Path brushes in the Viewer."""
+
+    handles_wheel = True
+    wheel_requires_shift = True
+    operation_name = "motion_path_brush"
+    undo_label = "3D Motion Path Brush"
+    palette = SMOOTH_PALETTE
+    pin_endpoints = True
+
+    def __init__(
+        self,
+        context,
+        surface=None,
+        manager=None,
+        initial_targets=None,
+        initial_cursor=None,
+        initial_axis_constraint=None,
+        initial_window_enabled=None,
+        initial_window_frames=None,
+    ):
+        self.context = context
+        self.surface = surface
+        self.manager = manager
+        self.invocation = {
+            "operation": self.operation_name,
+            "domain": "viewer",
+            "ui_context": "viewer",
+            "surface": surface,
+        }
+        self.active = False
+        self.pending_right_exit = False
+        self._suppress_next_right_release = False
+        self.targets = tuple(initial_targets) if initial_targets else ()
+        self._has_initial_targets = initial_targets is not None
+        self.axis_constraint = (
+            MotionPathAxisConstraint(initial_axis_constraint.active_axes)
+            if initial_axis_constraint is not None
+            else MotionPathAxisConstraint()
+        )
+        self.window_enabled = False
+        self.window_frames = 30
+        self._initial_window_enabled = initial_window_enabled
+        self._initial_window_frames = initial_window_frames
+        self.radius_px = 55
+        self.strength = 0.35
+        self.lock_selected = False
+        self.auto_tangents = True
+
+        self._overlay = None
+        self._overlay_rect = None
+        self._cursor_claimed = False
+        self._cursor_global = (
+            (float(initial_cursor[0]), float(initial_cursor[1]))
+            if initial_cursor is not None
+            else (0.0, 0.0)
+        )
+        self._has_initial_cursor = initial_cursor is not None
+        self._shift_down = False
+        self._native_drag_active = False
+        self._native_drag_button = None
+        self._refresh_timer = None
+        self._observer_attached = False
+
+        self.camera = None
+        self.view_proj = None
+        self.inv_view_proj = None
+        self.view_depth = [0.0, 0.0, -1.0]
+        self._last_view_signature = None
+        self._last_local_time = None
+        self._screen_points = {}
+        self._display_screen_points = {}
+        self._ghost_screen_points = {}
+        self._stroke_snapshots = {}
+        self._stroke_undo = None
+
+    def _is_stroking(self):
+        return False
+
+    def _load_settings(self):
+        raise NotImplementedError
+
+    def _save_settings(self):
+        raise NotImplementedError
+
+    def _settings_dict(self):
+        if self.manager is not None and hasattr(self.manager, "motion_path_settings"):
+            return dict(self.manager.motion_path_settings() or {})
+        return dict(getattr(self.context, "motion_path_settings", {}) or {})
+
+    def _persist_settings(self, updates):
+        if self.manager is not None and hasattr(
+            self.manager, "update_motion_path_settings"
+        ):
+            try:
+                self.manager.update_motion_path_settings(updates)
+            except Exception:
+                pass
+
+    def _apply_initial_window_overrides(self):
+        if self._initial_window_enabled is not None:
+            self.window_enabled = bool(self._initial_window_enabled)
+            self._initial_window_enabled = None
+        if self._initial_window_frames is not None:
+            self.window_frames = int(
+                clamp(self._initial_window_frames, MIN_WINDOW_FRAMES, MAX_WINDOW_FRAMES)
+            )
+            self._initial_window_frames = None
+
+    def _ensure_surface(self):
+        if valid_widget(self.surface):
+            return self.surface
+        reacquired = reacquire_viewer_surface(self.context)
+        if valid_widget(reacquired):
+            self.surface = reacquired
+            self.invocation["surface"] = reacquired
+            try:
+                self.context.input.rebind_surface(self, reacquired)
+            except Exception:
+                pass
+            return reacquired
+        return None
+
+    def _stop_other_modal_tools(self):
+        try:
+            interactions = getattr(self.context, "interactions", None)
+            if interactions is not None and getattr(interactions, "active", None) is not None:
+                interactions.cancel()
+        except Exception:
+            pass
+        try:
+            from ..fcurves.brush import stop_active_brush
+
+            stop_active_brush()
+        except Exception:
+            pass
+        try:
+            from ..fcurves.grab_brush import stop_active_grab_brush
+
+            stop_active_grab_brush()
+        except Exception:
+            pass
+        try:
+            from .smooth_brush import (
+                active_motion_path_smooth_brush,
+                stop_active_motion_path_smooth_brush,
+            )
+
+            active_smooth = active_motion_path_smooth_brush()
+            if active_smooth is not None and active_smooth is not self:
+                stop_active_motion_path_smooth_brush()
+        except Exception:
+            pass
+        try:
+            from .grab_brush import (
+                active_motion_path_grab_brush,
+                stop_active_motion_path_grab_brush,
+            )
+
+            active_grab = active_motion_path_grab_brush()
+            if active_grab is not None and active_grab is not self:
+                stop_active_motion_path_grab_brush()
+        except Exception:
+            pass
+        try:
+            from .foot_pin import active_foot_pin, stop_active_foot_pin
+
+            active_pin = active_foot_pin()
+            if active_pin is not None and active_pin is not self:
+                stop_active_foot_pin()
+        except Exception:
+            pass
+
+    def start(self):
+        if self.active:
+            return True
+        self._stop_other_modal_tools()
+        self._load_settings()
+        self._apply_initial_window_overrides()
+
+        surface, rect, camera = resolve_viewer_surface_and_rect(
+            self.context,
+            self.invocation,
+        )
+        if valid_widget(surface):
+            self.surface = surface
+            self.invocation["surface"] = surface
+        self.camera = camera
+        if rect is None:
+            return False
+        self._overlay_rect = tuple(int(v) for v in rect)
+
+        if not self._has_initial_targets:
+            self.targets = capture_motion_path_targets(self.context)
+        self._has_initial_targets = False
+        if not self.targets:
+            return False
+
+        if not self._has_initial_cursor:
+            try:
+                self._cursor_global = self.context.input.cursor_position()
+            except Exception:
+                self._cursor_global = (
+                    float(self._overlay_rect[0]) + float(self._overlay_rect[2]) * 0.5,
+                    float(self._overlay_rect[1]) + float(self._overlay_rect[3]) * 0.5,
+                )
+
+        self._overlay = self.context.overlays.claim(self, self._overlay_rect)
+        try:
+            self._cursor_claimed = bool(
+                self.context.overlays.claim_cursor(
+                    self,
+                    self.surface,
+                    "brush",
+                )
+            )
+        except Exception:
+            self._cursor_claimed = False
+        self.context.input.claim(
+            self,
+            self.handle_input,
+            self.stop,
+            self.surface,
+        )
+        ui_ctx = getattr(self.context, "ui_context", None)
+        add_obs = getattr(ui_ctx, "add_event_observer", None)
+        if callable(add_obs) and not self._observer_attached:
+            try:
+                add_obs(self._on_ui_event)
+                self._observer_attached = True
+            except Exception:
+                pass
+        self.active = True
+        self._sync_camera_and_projection(force=True)
+        self._update_overlay(repaint_immediately=True)
+        return True
+
+    def stop(self):
+        if not self.active:
+            return
+        self.active = False
+        self.pending_right_exit = False
+        self._suppress_next_right_release = False
+        self._native_drag_active = False
+        self._native_drag_button = None
+        if self._observer_attached:
+            ui_ctx = getattr(self.context, "ui_context", None)
+            rem_obs = getattr(ui_ctx, "remove_event_observer", None)
+            if callable(rem_obs):
+                try:
+                    rem_obs(self._on_ui_event)
+                except Exception:
+                    pass
+            self._observer_attached = False
+        self._stop_refresh_timer()
+        self._end_stroke(commit=True)
+        try:
+            self.context.input.release(self)
+        except Exception:
+            pass
+        try:
+            self.context.overlays.release(self)
+        except Exception:
+            pass
+        if self._cursor_claimed:
+            try:
+                self.context.overlays.release_cursor(self)
+            except Exception:
+                pass
+            self._cursor_claimed = False
+        self._overlay = None
+
+    def _stop_refresh_timer(self):
+        timer = self._refresh_timer
+        self._refresh_timer = None
+        if timer is not None:
+            try:
+                timer.stop()
+                timer.deleteLater()
+            except Exception:
+                pass
+
+    def _ensure_refresh_timer(self):
+        if not self.active:
+            return None
+        try:
+            try:
+                from PySide6 import QtCore
+            except ImportError:
+                from PySide2 import QtCore
+        except Exception:
+            return None
+        if self._refresh_timer is None:
+            timer = QtCore.QTimer()
+            timer.setSingleShot(True)
+            timer.timeout.connect(self._on_delayed_refresh)
+            self._refresh_timer = timer
+        return self._refresh_timer
+
+    def _schedule_projection_refresh(self, delay_ms=45):
+        timer = self._ensure_refresh_timer()
+        if timer is None:
+            return
+        try:
+            timer.start(int(delay_ms))
+        except Exception:
+            pass
+
+    def _schedule_live_camera_refresh(self, interval_ms=16):
+        """Throttle projection refreshes at ~60Hz during active camera drags."""
+        timer = self._ensure_refresh_timer()
+        if timer is None:
+            return
+        try:
+            if not timer.isActive():
+                timer.start(int(interval_ms))
+        except Exception:
+            pass
+
+    def _on_ui_event(self, watched, event):
+        if not self.active or self._is_stroking():
+            return False
+        try:
+            etype = event.type()
+            ename = str(getattr(etype, "name", etype))
+        except Exception:
+            return False
+        if ename not in ("Wheel", "MouseButtonRelease", "Resize", "MouseMove"):
+            return False
+        if ename == "MouseMove" and not self._native_drag_active:
+            return False
+        try:
+            acc_name = ""
+            if hasattr(watched, "accessibleName"):
+                acc_name = str(watched.accessibleName() or "")
+            if (
+                watched is self.surface
+                or acc_name in ("Viewer", "3D Viewer", "Display")
+            ):
+                if ename == "MouseMove":
+                    self._schedule_live_camera_refresh(16)
+                else:
+                    self._schedule_projection_refresh(45)
+        except Exception:
+            pass
+        return False
+
+    def _on_delayed_refresh(self):
+        if not self.active or self._is_stroking():
+            return
+        self._sync_camera_and_projection(force=True)
+        self._update_overlay()
+
+    def should_pass_through(self, payload):
+        event_type = payload.get("type")
+        button = payload.get("button")
+        if event_type in ("key_press", "key_release"):
+            key = str(payload.get("key") or "").upper()
+            if key in ("SHIFT", "CONTROL", "ALT"):
+                if key == "SHIFT":
+                    self._shift_down = event_type == "key_press"
+                    if self.active and hasattr(self, "_update_overlay"):
+                        try:
+                            self._update_overlay()
+                        except Exception:
+                            pass
+                return True
+            if not self._is_stroking():
+                if (
+                    key in ("F", "A")
+                    and not payload.get("control")
+                    and not payload.get("alt")
+                    and not payload.get("shift")
+                ):
+                    # In Grab Brush, unmodified F cycles falloff instead of framing!
+                    if key == "F" and self.operation_name == "motion_path_grab_brush":
+                        return False
+                    self._schedule_projection_refresh(60)
+                    return True
+                if payload.get("keypad") and key in (
+                    "0", "1", "3", "5", "7",
+                    "N0", "N1", "N3", "N5", "N7",
+                ):
+                    self._schedule_projection_refresh(60)
+                    return True
+        if event_type in ("mouse_press", "mouse_move", "mouse_release"):
+            if button == "middle" or self.context.input.mouse_button_down("middle"):
+                if event_type == "mouse_press":
+                    self._native_drag_active = True
+                    self._native_drag_button = "middle"
+                    self._schedule_live_camera_refresh()
+                elif event_type == "mouse_release" and button == "middle":
+                    self._native_drag_active = False
+                    self._native_drag_button = None
+                    self._schedule_projection_refresh(40)
+                else:
+                    self._schedule_live_camera_refresh()
+                return True
+            if (
+                not self._is_stroking()
+                and event_type == "mouse_press"
+                and button == "right"
+                and payload.get("shift")
+            ):
+                self._native_drag_active = True
+                self._native_drag_button = "right"
+                self._schedule_live_camera_refresh()
+                return True
+            if not self._is_stroking() and (
+                payload.get("control") or payload.get("alt")
+            ):
+                if event_type == "mouse_press":
+                    self._native_drag_active = True
+                    self._native_drag_button = button
+                    self._schedule_live_camera_refresh()
+                elif event_type == "mouse_release":
+                    self._native_drag_active = False
+                    self._native_drag_button = None
+                    self._schedule_projection_refresh(40)
+                else:
+                    self._schedule_live_camera_refresh()
+                return True
+            if self._native_drag_active:
+                if event_type == "mouse_release" and (
+                    self._native_drag_button is None
+                    or button == self._native_drag_button
+                ):
+                    self._native_drag_active = False
+                    self._native_drag_button = None
+                    self._schedule_projection_refresh(40)
+                else:
+                    self._schedule_live_camera_refresh()
+                return True
+        if event_type == "wheel":
+            if not payload.get("shift"):
+                self._schedule_projection_refresh(35)
+                return True
+        return False
+
+    def _sync_camera_and_projection(self, force=False):
+        self._ensure_surface()
+        camera, rect, vp, inv_vp, depth = capture_camera_state(
+            self.context,
+            self.surface,
+            fallback_rect=self._overlay_rect,
+        )
+        local_time = current_local_time_ticks(self.context)
+        if rect is not None and tuple(rect) != tuple(self._overlay_rect or ()):
+            self._overlay_rect = tuple(int(v) for v in rect)
+            if self._overlay is not None:
+                self._overlay.set_rect(self._overlay_rect)
+            force = True
+
+        vp_sig = tuple(round(float(v), 6) for v in vp) if vp is not None else None
+        sig = (vp_sig, self._overlay_rect, local_time)
+        if not force and sig == self._last_view_signature:
+            return False
+
+        self.camera = camera
+        self.view_proj = vp
+        self.inv_view_proj = inv_vp
+        self.view_depth = depth
+        self._last_local_time = local_time
+        self._last_view_signature = sig
+        self._reproject_all_targets()
+        return True
+
+    def _reproject_all_targets(self):
+        screen = {}
+        display_screen = {}
+        ghost = {}
+        for target in self.targets:
+            screen[target] = target.project(self.view_proj, self._overlay_rect)
+            display_screen[target] = target.project_display(
+                self.view_proj,
+                self._overlay_rect,
+            )
+            snap = self._stroke_snapshots.get(target)
+            if snap is not None:
+                ghost_pts = snap.get("display_world_positions") or snap.get("world_positions")
+                if ghost_pts:
+                    ghost[target] = target.project_display(
+                        self.view_proj,
+                        self._overlay_rect,
+                        world_points=ghost_pts,
+                    )
+        self._screen_points = screen
+        self._display_screen_points = display_screen
+        self._ghost_screen_points = ghost
+
+    def _active_time_bounds(self):
+        if not self.window_enabled:
+            return None
+        current_ticks = self._last_local_time
+        if current_ticks is None:
+            current_ticks = current_local_time_ticks(self.context)
+        if current_ticks is None:
+            return None
+        frame_ticks = frame_ticks_for_context(self.context)
+        return time_window_bounds(current_ticks, frame_ticks, self.window_frames)
+
+    def _locked_key_count(self):
+        if not self.lock_selected:
+            return 0
+        return sum(
+            sum(1 for flag in target.selected_mask if flag)
+            for target in self.targets
+        )
+
+    def _lock_status_label(self):
+        if not self.lock_selected:
+            return "OFF"
+        locked_count = self._locked_key_count()
+        return "ON(%d)" % locked_count if locked_count > 0 else "ON"
+
+    def _build_overlay_motion_paths(self):
+        return build_motion_path_overlay_payload(
+            self.targets,
+            self._screen_points,
+            ghost_screen_by_target=(
+                self._ghost_screen_points if self._is_stroking() else None
+            ),
+            time_bounds=self._active_time_bounds(),
+            lock_selected=self.lock_selected,
+            pin_endpoints=self.pin_endpoints,
+            current_ticks=self._last_local_time,
+            palette=self.palette,
+            display_screen_by_target=self._display_screen_points,
+        )
+
+    def _handle_common_hotkey(self, key, shift_down=False):
+        if key in ("X", "Y", "Z"):
+            if self.axis_constraint.toggle(key.lower(), exclude=bool(shift_down)):
+                return "axis_changed"
+        if key == "W":
+            self.window_enabled = not self.window_enabled
+            self._save_settings()
+            return "handled"
+        if key in (",", "44", "<", "COMMA"):
+            new_frames = int(
+                clamp(
+                    self.window_frames - WINDOW_STEP_FRAMES,
+                    MIN_WINDOW_FRAMES,
+                    MAX_WINDOW_FRAMES,
+                )
+            )
+            self.window_frames = new_frames
+            self.window_enabled = True
+            self._save_settings()
+            return "handled"
+        if key in (".", "46", ">", "PERIOD"):
+            new_frames = int(
+                clamp(
+                    self.window_frames + WINDOW_STEP_FRAMES,
+                    MIN_WINDOW_FRAMES,
+                    MAX_WINDOW_FRAMES,
+                )
+            )
+            self.window_frames = new_frames
+            self.window_enabled = True
+            self._save_settings()
+            return "handled"
+        if key == "L":
+            self.lock_selected = not self.lock_selected
+            self._save_settings()
+            return "handled"
+        if key == "T":
+            self.auto_tangents = not self.auto_tangents
+            self._save_settings()
+            return "handled"
+        return None

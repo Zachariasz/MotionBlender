@@ -13,6 +13,14 @@ from .fcurves.settings import (
     validate_fcurves_settings,
 )
 from .interactions.policy import DEFAULTS as INTERACTION_DEFAULTS
+from .motion_path.settings import (
+    DEFAULTS as MOTION_PATH_DEFAULTS,
+    validate_motion_path_settings,
+)
+from .motion_paths.timing_math import (
+    DEFAULTS as MOTION_PATH_TIME_OFFSET_DEFAULTS,
+    validate_motion_path_time_offset_settings,
+)
 from .quick_favorites.settings import (
     DEFAULTS as QUICK_FAVORITES_DEFAULTS,
     validate_quick_favorites_settings,
@@ -41,6 +49,10 @@ class SettingsStore(object):
             "interaction": dict(INTERACTION_DEFAULTS),
             "story": dict(STORY_DEFAULTS),
             "fcurves": validate_fcurves_settings(FCURVES_DEFAULTS),
+            "motion_path": validate_motion_path_settings(MOTION_PATH_DEFAULTS),
+            "motion_path_time_offset": validate_motion_path_time_offset_settings(
+                MOTION_PATH_TIME_OFFSET_DEFAULTS
+            ),
             "quick_favorites": validate_quick_favorites_settings(
                 QUICK_FAVORITES_DEFAULTS
             ),
@@ -76,6 +88,26 @@ class SettingsStore(object):
                 )
             except Exception:
                 merged["fcurves"] = validate_fcurves_settings(FCURVES_DEFAULTS)
+            try:
+                merged["motion_path"] = validate_motion_path_settings(
+                    merged.get("motion_path")
+                )
+            except Exception:
+                merged["motion_path"] = validate_motion_path_settings(
+                    MOTION_PATH_DEFAULTS
+                )
+            try:
+                merged["motion_path_time_offset"] = (
+                    validate_motion_path_time_offset_settings(
+                        merged.get("motion_path_time_offset")
+                    )
+                )
+            except Exception:
+                merged["motion_path_time_offset"] = (
+                    validate_motion_path_time_offset_settings(
+                        MOTION_PATH_TIME_OFFSET_DEFAULTS
+                    )
+                )
             merged["quick_favorites"] = validate_quick_favorites_settings(
                 merged.get("quick_favorites")
             )

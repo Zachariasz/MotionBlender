@@ -158,6 +158,11 @@ class CtrlWheelFrameScrubService(object):
                 return False
             if event.type() != self._wheel_event:
                 return False
+            claims_exclusive = getattr(
+                self.context.input, "owner_claims_exclusive_wheel", None
+            )
+            if callable(claims_exclusive) and claims_exclusive():
+                return False
             if not self.context.input.virtual_keys_are_down(CTRL_VIRTUAL_KEYS):
                 return False
             if time.perf_counter() - self._last_native_time < QT_DEDUP_SECONDS:

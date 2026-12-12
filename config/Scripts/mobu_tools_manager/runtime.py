@@ -1395,8 +1395,10 @@ class InputRouter(object):
         "V": 0x56,
         "SHIFT": 0x10,
         "CONTROL": 0x11,
+        "ALT": 0x12,
         "LEFT": 0x01,
         "RIGHT": 0x02,
+        "MIDDLE": 0x04,
     }
 
     def __init__(
@@ -1430,6 +1432,7 @@ class InputRouter(object):
         self.parent_child_key_offset_launcher = None
         self.fcurve_flatten_launcher = None
         self.fcurve_warp_launcher = None
+        self.motion_path_launcher = None
         self.surface = None
         self._queue = []
         self._drain_scheduled = False
@@ -1448,6 +1451,7 @@ class InputRouter(object):
         self._native_wheel_timer = None
         self._native_wheel_started = False
         self._owner_wheel_mode = None
+        self._owner_wheel_exclusive = False
         self._last_owner_native_wheel_time = 0.0
 
     def start(self):
@@ -1553,21 +1557,30 @@ class InputRouter(object):
                 for token, record in self._native_wheel_observers.items()
             )
             owner_mode = self._owner_wheel_mode
+            owner_exclusive = bool(getattr(self, "_owner_wheel_exclusive", False))
         matched = []
-        for token, virtual_keys in registrations:
-            if self.virtual_keys_are_down(virtual_keys):
-                matched.append(int(token))
+        if not owner_exclusive:
+            for token, virtual_keys in registrations:
+                if self.virtual_keys_are_down(virtual_keys):
+                    matched.append(int(token))
         owner_matched = False
         if owner_mode == "all":
             owner_matched = True
         elif owner_mode == "shift" and self.virtual_keys_are_down((0x10,)):
             owner_matched = True
+        if not owner_exclusive and not owner_matched and not matched:
+            return False
+        if owner_exclusive and not owner_matched:
+            for token, virtual_keys in registrations:
+                if self.virtual_keys_are_down(virtual_keys):
+                    matched.append(int(token))
         if not matched and not owner_matched:
             return False
         with self._native_wheel_lock:
-            for token in matched:
-                if token in self._native_wheel_observers:
-                    self._native_wheel_queue.append((token, delta))
+            if not (owner_matched and owner_exclusive):
+                for token in matched:
+                    if token in self._native_wheel_observers:
+                        self._native_wheel_queue.append((token, delta))
             if owner_matched and self._owner_wheel_mode is not None:
                 self._native_wheel_queue.append(("_owner", delta))
         return True
@@ -1743,6 +1756,14 @@ class InputRouter(object):
         if callback is None or current is callback:
             self.fcurve_warp_launcher = None
 
+    def configure_motion_path_launcher(self, callback):
+        self.motion_path_launcher = callback
+
+    def clear_motion_path_launcher(self, callback=None):
+        current = getattr(self, "motion_path_launcher", None)
+        if callback is None or current is callback:
+            self.motion_path_launcher = None
+
     def _update_owner_wheel_mode(self):
         lock = getattr(self, "_native_wheel_lock", None)
         if lock is None:
@@ -1754,13 +1775,22 @@ class InputRouter(object):
         new_mode = None
         if handles_wheel:
             new_mode = "shift" if requires_shift else "all"
+        exclusive = bool(handles_wheel and getattr(self.owner, "wheel_exclusive", False))
         with lock:
             self._owner_wheel_mode = new_mode
+            self._owner_wheel_exclusive = exclusive
             has_observers = bool(self._native_wheel_observers)
         if new_mode is not None:
             self._ensure_native_wheel_capture()
         elif not has_observers:
             self._stop_native_wheel_capture()
+
+    def refresh_owner_wheel_mode(self, owner):
+        if self.owner is owner:
+            self._update_owner_wheel_mode()
+
+    def owner_claims_exclusive_wheel(self):
+        return bool(self.owner is not None and getattr(self, "_owner_wheel_exclusive", False))
 
     def claim(self, owner, callback, cancel_callback, surface=None):
         if self.owner is not None and self.owner is not owner:
@@ -2387,6 +2417,31 @@ class InputRouter(object):
             return False
         return result is not None and result is not False
 
+    def _try_motion_path_launcher(self, event):
+        callback = getattr(self, "motion_path_launcher", None)
+        if not callable(callback):
+            return False
+        payload = self._payload("key_press", event)
+        launch_cursor = getattr(self, "_last_mouse_cursor", None)
+        if launch_cursor is not None:
+            payload["cursor"] = launch_cursor
+        if (
+            payload.get("auto_repeat")
+            or not payload.get("shift")
+            or payload.get("control")
+            or payload.get("alt")
+            or payload.get("meta")
+            or payload.get("keypad")
+            or str(payload.get("key") or "").upper() != "M"
+            or self._shortcut_focus_is_blocked()
+        ):
+            return False
+        try:
+            result = callback(payload)
+        except Exception:
+            return False
+        return result is not None and result is not False
+
     def _try_transform_launcher(self, event):
         callback = getattr(self, "transform_launcher", None)
         if not callable(callback):
@@ -2501,6 +2556,11 @@ class InputRouter(object):
             if (
                 event_type == "key_press"
                 and self._try_fcurve_warp_launcher(event)
+            ):
+                return True
+            if (
+                event_type == "key_press"
+                and self._try_motion_path_launcher(event)
             ):
                 return True
             if (
@@ -2659,6 +2719,9 @@ class InputRouter(object):
         self.parent_child_key_offset_launcher = None
         self.fcurve_flatten_launcher = None
         self.fcurve_warp_launcher = None
+
+
+        self.motion_path_launcher = None
 
 
 class OverlayCoordinator(object):
@@ -3507,6 +3570,14 @@ class CommandContext(object):
         return dict(self._runtime.fcurves_settings)
 
     @property
+    def motion_path_settings(self):
+        return dict(self._runtime.motion_path_settings)
+
+    @property
+    def motion_path_time_offset_settings(self):
+        return dict(self._runtime.motion_path_time_offset_settings)
+
+    @property
     def interactions(self):
         return self._runtime.interactions
 
@@ -3577,12 +3648,18 @@ class RuntimeServices(object):
         interaction_settings=None,
         story_settings=None,
         fcurves_settings=None,
+        motion_path_settings=None,
+        motion_path_time_offset_settings=None,
     ):
         import pyfbsdk as sdk
         from .fcurves.settings import validate_fcurves_settings
         from .fcurves.view_transform import FCurveViewTransformCache
         from .interactions.policy import InteractionPolicy
         from .interactions.session import InteractionManager
+        from .motion_path.settings import validate_motion_path_settings
+        from .motion_paths.timing_math import (
+            validate_motion_path_time_offset_settings,
+        )
         from .object_transforms.hik import HIKIndex
         from .story.settings import validate_story_settings
 
@@ -3591,6 +3668,14 @@ class RuntimeServices(object):
         self.policy = InteractionPolicy(interaction_settings)
         self.story_settings = validate_story_settings(story_settings)
         self.fcurves_settings = validate_fcurves_settings(fcurves_settings)
+        self.motion_path_settings = validate_motion_path_settings(
+            motion_path_settings
+        )
+        self.motion_path_time_offset_settings = (
+            validate_motion_path_time_offset_settings(
+                motion_path_time_offset_settings
+            )
+        )
         self.system = sdk.FBSystem()
         self.application = sdk.FBApplication()
         self.player_control = sdk.FBPlayerControl()

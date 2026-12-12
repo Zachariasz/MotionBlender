@@ -19,6 +19,7 @@ CURSOR_STYLE_BY_OPERATION = {
     "smooth_keys": "slider",
     "contact_lock": "slider",
     "knee_pop": "slider",
+    "limb_pop_sculpt": "slider",
 }
 SCALE_CURSOR_ROTATION_OFFSET = 90.0
 SCALE_CURSOR_SIZE_DIVISOR = 1.5
@@ -403,6 +404,14 @@ class InteractionOverlay(object):
                 )
             )
 
+        motion_paths = self.status.get("motion_paths") or ()
+        if motion_paths:
+            self._paint_motion_paths(painter, motion_paths)
+
+        foot_pin = self.status.get("foot_pin_overlay")
+        if isinstance(foot_pin, dict):
+            self._paint_foot_pin(painter, foot_pin)
+
         highlight_points = self.status.get("highlight_points") or ()
         if highlight_points:
             painter.setPen(
@@ -570,6 +579,14 @@ class InteractionOverlay(object):
             )
             painter.restore()
 
+        motion_path_offset = self.status.get("motion_path_time_offset")
+        if isinstance(motion_path_offset, dict):
+            self._paint_motion_path_time_offset(
+                painter, widget, motion_path_offset
+            )
+            painter.end()
+            return
+
         warp_curve = self.status.get("warp_curve")
         if isinstance(warp_curve, dict):
             self._paint_warp_curve(painter, widget, warp_curve)
@@ -607,6 +624,226 @@ class InteractionOverlay(object):
                 text,
             )
         painter.end()
+
+    def _paint_motion_paths(self, painter, motion_paths):
+        """Render 3D-projected motion path polylines, key dots, pins, and frame marker."""
+        no_brush = _enum(self.QtCore.Qt, "BrushStyle", "NoBrush")
+        dash_style = _enum(self.QtCore.Qt, "PenStyle", "DashLine")
+
+        def _draw_segments(segments):
+            for seg in segments or ():
+                if len(seg) < 2:
+                    continue
+                path = self.QtGui.QPainterPath()
+                path.moveTo(float(seg[0][0]), float(seg[0][1]))
+                for pt in seg[1:]:
+                    path.lineTo(float(pt[0]), float(pt[1]))
+                painter.drawPath(path)
+
+        for entry in motion_paths:
+            rgba = entry.get("color") or (95, 200, 255, 225)
+            r, g, b = int(rgba[0]), int(rgba[1]), int(rgba[2])
+            alpha = int(rgba[3]) if len(rgba) >= 4 else 225
+
+            ghost_segments = entry.get("ghost_segments") or ()
+            if ghost_segments:
+                ghost_pen = self.QtGui.QPen(
+                    self.QtGui.QColor(r, g, b, 105),
+                    1.25,
+                )
+                try:
+                    ghost_pen.setStyle(dash_style)
+                except Exception:
+                    pass
+                painter.setPen(ghost_pen)
+                painter.setBrush(no_brush)
+                _draw_segments(ghost_segments)
+
+            dim_segments = entry.get("dim_segments") or ()
+            if dim_segments:
+                painter.setPen(
+                    self.QtGui.QPen(self.QtGui.QColor(r, g, b, 65), 1.5)
+                )
+                painter.setBrush(no_brush)
+                _draw_segments(dim_segments)
+
+            active_segments = entry.get("active_segments") or ()
+            if active_segments:
+                painter.setPen(
+                    self.QtGui.QPen(self.QtGui.QColor(r, g, b, alpha), 2.2)
+                )
+                painter.setBrush(no_brush)
+                _draw_segments(active_segments)
+
+            endpoint_points = entry.get("endpoint_points") or ()
+            if endpoint_points:
+                painter.setPen(
+                    self.QtGui.QPen(self.QtGui.QColor(24, 26, 30, 220), 1.1)
+                )
+                painter.setBrush(self.QtGui.QColor(175, 182, 195, 210))
+                for px, py in endpoint_points:
+                    painter.drawEllipse(
+                        self.QtCore.QPointF(float(px), float(py)),
+                        3.0,
+                        3.0,
+                    )
+
+            key_points = entry.get("key_points") or ()
+            if key_points:
+                painter.setPen(
+                    self.QtGui.QPen(self.QtGui.QColor(20, 22, 26, 200), 1.0)
+                )
+                painter.setBrush(self.QtGui.QColor(r, g, b, min(255, alpha + 20)))
+                for px, py in key_points:
+                    painter.drawEllipse(
+                        self.QtCore.QPointF(float(px), float(py)),
+                        2.2,
+                        2.2,
+                    )
+
+            locked_points = entry.get("locked_points") or ()
+            if locked_points:
+                painter.setPen(
+                    self.QtGui.QPen(self.QtGui.QColor(30, 22, 20, 235), 1.2)
+                )
+                painter.setBrush(self.QtGui.QColor(255, 115, 75, 230))
+                for px, py in locked_points:
+                    painter.drawRect(
+                        self.QtCore.QRectF(
+                            float(px) - 3.0,
+                            float(py) - 3.0,
+                            6.0,
+                            6.0,
+                        )
+                    )
+
+            current_point = entry.get("current_point")
+            if current_point is not None:
+                painter.setPen(
+                    self.QtGui.QPen(self.QtGui.QColor(255, 255, 255, 250), 1.8)
+                )
+                painter.setBrush(self.QtGui.QColor(80, 245, 150, 240))
+                painter.drawEllipse(
+                    self.QtCore.QPointF(
+                        float(current_point[0]),
+                        float(current_point[1]),
+                    ),
+                    4.8,
+                    4.8,
+                )
+
+    def _paint_foot_pin(self, painter, payload):
+        """Render 3D Foot Pin floor reticle, band/pinned/falloff dots, and range pill."""
+        no_brush = _enum(self.QtCore.Qt, "BrushStyle", "NoBrush")
+        dash_style = _enum(self.QtCore.Qt, "PenStyle", "DashLine")
+
+        floor_ring = payload.get("floor_ring_points") or ()
+        if len(floor_ring) >= 3:
+            path = self.QtGui.QPainterPath()
+            path.moveTo(float(floor_ring[0][0]), float(floor_ring[0][1]))
+            for pt in floor_ring[1:]:
+                path.lineTo(float(pt[0]), float(pt[1]))
+            ring_pen = self.QtGui.QPen(
+                self.QtGui.QColor(70, 235, 165, 220), 1.6
+            )
+            painter.setPen(ring_pen)
+            painter.setBrush(self.QtGui.QColor(70, 235, 165, 26))
+            painter.drawPath(path)
+
+        floor_cross = payload.get("floor_cross_lines") or ()
+        if floor_cross:
+            painter.setPen(
+                self.QtGui.QPen(self.QtGui.QColor(110, 245, 185, 210), 1.3)
+            )
+            painter.setBrush(no_brush)
+            for p0, p1 in floor_cross:
+                painter.drawLine(
+                    self.QtCore.QPointF(float(p0[0]), float(p0[1])),
+                    self.QtCore.QPointF(float(p1[0]), float(p1[1])),
+                )
+
+        drop_line = payload.get("floor_drop_line")
+        if drop_line and len(drop_line) == 2:
+            drop_pen = self.QtGui.QPen(
+                self.QtGui.QColor(120, 235, 255, 190), 1.25
+            )
+            try:
+                drop_pen.setStyle(dash_style)
+            except Exception:
+                pass
+            painter.setPen(drop_pen)
+            painter.setBrush(no_brush)
+            painter.drawLine(
+                self.QtCore.QPointF(float(drop_line[0][0]), float(drop_line[0][1])),
+                self.QtCore.QPointF(float(drop_line[1][0]), float(drop_line[1][1])),
+            )
+
+        band_points = payload.get("band_points") or ()
+        if band_points:
+            painter.setPen(
+                self.QtGui.QPen(self.QtGui.QColor(20, 32, 38, 200), 1.0)
+            )
+            painter.setBrush(self.QtGui.QColor(90, 215, 255, 190))
+            for px, py in band_points:
+                painter.drawEllipse(
+                    self.QtCore.QPointF(float(px), float(py)), 3.0, 3.0
+                )
+
+        falloff_points = payload.get("falloff_points") or ()
+        if falloff_points:
+            painter.setPen(
+                self.QtGui.QPen(self.QtGui.QColor(35, 24, 15, 220), 1.1)
+            )
+            painter.setBrush(self.QtGui.QColor(255, 185, 65, 230))
+            for px, py in falloff_points:
+                painter.drawEllipse(
+                    self.QtCore.QPointF(float(px), float(py)), 3.5, 3.5
+                )
+
+        pinned_points = payload.get("pinned_points") or ()
+        if pinned_points:
+            painter.setPen(
+                self.QtGui.QPen(self.QtGui.QColor(255, 255, 255, 245), 1.4)
+            )
+            painter.setBrush(self.QtGui.QColor(60, 235, 140, 245))
+            for px, py in pinned_points:
+                painter.drawEllipse(
+                    self.QtCore.QPointF(float(px), float(py)), 4.5, 4.5
+                )
+
+        range_badge = payload.get("range_badge")
+        if range_badge and len(range_badge) >= 3:
+            bx, by, badge_text = (
+                float(range_badge[0]),
+                float(range_badge[1]),
+                str(range_badge[2]),
+            )
+            accent_rgba = (
+                tuple(int(c) for c in range_badge[3])
+                if len(range_badge) >= 4 and range_badge[3] is not None
+                else (70, 235, 150, 225)
+            )
+            font = painter.font()
+            font.setPointSize(9)
+            painter.setFont(font)
+            metrics = self.QtGui.QFontMetrics(font)
+            bw = metrics.horizontalAdvance(badge_text) + 14
+            bh = metrics.height() + 8
+            rx = max(6.0, bx)
+            ry = max(6.0, by - float(bh) * 0.5)
+            painter.setPen(
+                self.QtGui.QPen(self.QtGui.QColor(*accent_rgba), 1.1)
+            )
+            painter.setBrush(self.QtGui.QColor(18, 24, 22, 215))
+            painter.drawRoundedRect(
+                self.QtCore.QRectF(rx, ry, float(bw), float(bh)), 4.0, 4.0
+            )
+            painter.setPen(self.QtGui.QColor(235, 250, 240))
+            painter.drawText(
+                self.QtCore.QRectF(rx + 7.0, ry + 3.0, float(bw - 14), float(bh - 6)),
+                _enum(self.QtCore.Qt, "AlignmentFlag", "AlignCenter"),
+                badge_text,
+            )
 
     def _paint_slider(self, painter, widget, slider):
         """Render a Blender Breakdown-style bipolar or unipolar slider HUD."""
@@ -1190,6 +1427,449 @@ class InteractionOverlay(object):
                 pass
             painter.drawText(
                 self.QtCore.QRect(panel_x + pad_x, panel_y + 29, hint_w, 16),
+                align_center,
+                hint,
+            )
+
+    def _paint_motion_path_time_offset(self, painter, widget, motion_path):
+        """Render 3D-projected Motion Paths, falloff heat zones, flow arrows, and HUD."""
+        from ..motion_paths.timing_math import (
+            heat_color_for_weight as _heat_color_for_weight,
+        )
+
+        dash_style = _enum(self.QtCore.Qt, "PenStyle", "DashLine")
+        solid_style = _enum(self.QtCore.Qt, "PenStyle", "SolidLine")
+        no_brush = _enum(self.QtCore.Qt, "BrushStyle", "NoBrush")
+
+        tracks = motion_path.get("tracks") or ()
+        ordered_tracks = sorted(
+            tracks,
+            key=lambda item: 1 if item.get("is_primary") else 0,
+        )
+
+        for track in ordered_tracks:
+            is_primary = bool(track.get("is_primary"))
+            rgb = track.get("color") or (95, 185, 245)
+            r, g, b = int(rgb[0]), int(rgb[1]), int(rgb[2])
+
+            for pts, is_future in (
+                (track.get("past") or (), False),
+                (track.get("future") or (), True),
+            ):
+                if len(pts) < 2:
+                    continue
+                path = self.QtGui.QPainterPath()
+                path.moveTo(float(pts[0][0]), float(pts[0][1]))
+                for px, py in pts[1:]:
+                    path.lineTo(float(px), float(py))
+                painter.setBrush(no_brush)
+                painter.setPen(
+                    self.QtGui.QPen(
+                        self.QtGui.QColor(12, 14, 18, 165 if is_primary else 100),
+                        4.0 if is_primary else 2.5,
+                        solid_style,
+                    )
+                )
+                painter.drawPath(path)
+                if is_primary:
+                    seg_color = (
+                        self.QtGui.QColor(245, 175, 95, 225)
+                        if is_future
+                        else self.QtGui.QColor(r, g, b, 225)
+                    )
+                else:
+                    seg_color = self.QtGui.QColor(r, g, b, 130)
+                painter.setPen(
+                    self.QtGui.QPen(
+                        seg_color,
+                        2.0 if is_primary else 1.3,
+                        solid_style,
+                    )
+                )
+                painter.drawPath(path)
+
+            # Falloff heat gradient overlay
+            for p0, p1, rgba in track.get("heat_segments") or ():
+                pen = self.QtGui.QPen(
+                    self.QtGui.QColor(
+                        int(rgba[0]), int(rgba[1]), int(rgba[2]), int(rgba[3])
+                    ),
+                    4.5,
+                    solid_style,
+                )
+                painter.setPen(pen)
+                painter.drawLine(
+                    self.QtCore.QPointF(float(p0[0]), float(p0[1])),
+                    self.QtCore.QPointF(float(p1[0]), float(p1[1])),
+                )
+
+            # +/- Reach brackets
+            brackets = track.get("reach_brackets") or ()
+            if brackets:
+                painter.setPen(
+                    self.QtGui.QPen(self.QtGui.QColor(135, 215, 255, 215), 1.8)
+                )
+                for b0, b1 in brackets:
+                    painter.drawLine(
+                        self.QtCore.QPointF(float(b0[0]), float(b0[1])),
+                        self.QtCore.QPointF(float(b1[0]), float(b1[1])),
+                    )
+
+            # Ghost spacing beads
+            ghost_beads = track.get("ghost_beads") or ()
+            if ghost_beads:
+                painter.setPen(
+                    self.QtGui.QPen(self.QtGui.QColor(210, 220, 235, 75), 1.0)
+                )
+                painter.setBrush(no_brush)
+                for bx, by in ghost_beads:
+                    painter.drawEllipse(
+                        self.QtCore.QPointF(float(bx), float(by)), 1.8, 1.8
+                    )
+
+            # Live spacing beads
+            live_beads = track.get("live_beads") or ()
+            if live_beads:
+                painter.setPen(
+                    self.QtGui.QPen(self.QtGui.QColor(15, 18, 24, 180), 0.8)
+                )
+                painter.setBrush(
+                    self.QtGui.QColor(
+                        245, 248, 255, 215 if ghost_beads else 160
+                    )
+                )
+                rad = 2.4 if ghost_beads else 1.8
+                for bx, by in live_beads:
+                    painter.drawEllipse(
+                        self.QtCore.QPointF(float(bx), float(by)), rad, rad
+                    )
+
+            # Directional flow arrows along the arc
+            for arrow in track.get("flow_arrows") or ():
+                pts = arrow.get("points") or ()
+                if len(pts) < 2:
+                    continue
+                rgba = arrow.get("color") or (255, 210, 75, 230)
+                is_anc = bool(arrow.get("is_anchor"))
+                acolor = self.QtGui.QColor(
+                    int(rgba[0]), int(rgba[1]), int(rgba[2]), int(rgba[3])
+                )
+                apath = self.QtGui.QPainterPath()
+                apath.moveTo(float(pts[0][0]), float(pts[0][1]))
+                for ax, ay in pts[1:]:
+                    apath.lineTo(float(ax), float(ay))
+                painter.setBrush(no_brush)
+                painter.setPen(
+                    self.QtGui.QPen(acolor, 3.0 if is_anc else 2.0, solid_style)
+                )
+                painter.drawPath(apath)
+
+                p_prev = pts[-2]
+                p_tip = pts[-1]
+                vx = float(p_tip[0]) - float(p_prev[0])
+                vy = float(p_tip[1]) - float(p_prev[1])
+                vlen = (vx * vx + vy * vy) ** 0.5
+                if vlen > 1e-3:
+                    ux, uy = vx / vlen, vy / vlen
+                    nx, ny = -uy, ux
+                    head = 8.0 if is_anc else 6.0
+                    wing = 4.0 if is_anc else 3.0
+                    poly = self.QtGui.QPolygonF(
+                        [
+                            self.QtCore.QPointF(float(p_tip[0]), float(p_tip[1])),
+                            self.QtCore.QPointF(
+                                float(p_tip[0]) - ux * head + nx * wing,
+                                float(p_tip[1]) - uy * head + ny * wing,
+                            ),
+                            self.QtCore.QPointF(
+                                float(p_tip[0]) - ux * head - nx * wing,
+                                float(p_tip[1]) - uy * head - ny * wing,
+                            ),
+                        ]
+                    )
+                    painter.setBrush(acolor)
+                    painter.setPen(self.QtGui.QPen(acolor, 1.0))
+                    painter.drawPolygon(poly)
+
+            # Keyframe diamonds
+            for key_item in track.get("keys") or ():
+                kx = float(key_item.get("x", 0.0))
+                ky = float(key_item.get("y", 0.0))
+                ox = float(key_item.get("orig_x", kx))
+                oy = float(key_item.get("orig_y", ky))
+                moved = bool(key_item.get("moved"))
+                is_anc = bool(key_item.get("is_anchor"))
+                weight = float(key_item.get("weight", 0.0))
+
+                if moved:
+                    ghost_r = 4.5
+                    g_poly = self.QtGui.QPolygonF(
+                        [
+                            self.QtCore.QPointF(ox, oy - ghost_r),
+                            self.QtCore.QPointF(ox + ghost_r, oy),
+                            self.QtCore.QPointF(ox, oy + ghost_r),
+                            self.QtCore.QPointF(ox - ghost_r, oy),
+                        ]
+                    )
+                    painter.setPen(
+                        self.QtGui.QPen(
+                            self.QtGui.QColor(220, 225, 235, 165), 1.2, dash_style
+                        )
+                    )
+                    painter.setBrush(no_brush)
+                    painter.drawPolygon(g_poly)
+
+                if weight > 0.02 and not is_anc:
+                    hcol = _heat_color_for_weight(weight)
+                    painter.setPen(
+                        self.QtGui.QPen(
+                            self.QtGui.QColor(hcol[0], hcol[1], hcol[2], 210), 1.5
+                        )
+                    )
+                    painter.setBrush(no_brush)
+                    ring_r = 5.5 + (3.5 * weight)
+                    painter.drawEllipse(
+                        self.QtCore.QPointF(kx, ky), ring_r, ring_r
+                    )
+
+                rad = 7.0 if is_anc else (5.4 if weight > 0.05 else 4.2)
+                if is_anc:
+                    fill = self.QtGui.QColor(255, 212, 72, 250)
+                    border = self.QtGui.QColor(255, 255, 255, 255)
+                elif weight > 0.05:
+                    hcol = _heat_color_for_weight(weight)
+                    fill = self.QtGui.QColor(hcol[0], hcol[1], hcol[2], 240)
+                    border = self.QtGui.QColor(20, 22, 26, 240)
+                else:
+                    fill = self.QtGui.QColor(r, g, b, 230 if is_primary else 150)
+                    border = self.QtGui.QColor(18, 20, 24, 240)
+
+                poly = self.QtGui.QPolygonF(
+                    [
+                        self.QtCore.QPointF(kx, ky - rad),
+                        self.QtCore.QPointF(kx + rad, ky),
+                        self.QtCore.QPointF(kx, ky + rad),
+                        self.QtCore.QPointF(kx - rad, ky),
+                    ]
+                )
+                painter.setPen(
+                    self.QtGui.QPen(border, 1.8 if is_anc else 1.2)
+                )
+                painter.setBrush(fill)
+                painter.drawPolygon(poly)
+
+            # Current playhead ring
+            cur_pt = track.get("current_point")
+            if cur_pt is not None:
+                cx, cy = float(cur_pt[0]), float(cur_pt[1])
+                painter.setPen(
+                    self.QtGui.QPen(self.QtGui.QColor(255, 255, 255, 235), 1.8)
+                )
+                painter.setBrush(no_brush)
+                painter.drawEllipse(self.QtCore.QPointF(cx, cy), 6.5, 6.5)
+
+        # Horizontal fallback scrub guide
+        scrub_guide = motion_path.get("scrub_guide")
+        if scrub_guide:
+            p0, p1 = scrub_guide
+            painter.setPen(
+                self.QtGui.QPen(
+                    self.QtGui.QColor(255, 225, 115, 190), 1.5, dash_style
+                )
+            )
+            painter.drawLine(
+                self.QtCore.QPointF(float(p0[0]), float(p0[1])),
+                self.QtCore.QPointF(float(p1[0]), float(p1[1])),
+            )
+
+        # De-cluttered screen delta labels
+        labels = motion_path.get("labels") or ()
+        if labels:
+            lbl_font = painter.font()
+            lbl_font.setPointSize(8)
+            lbl_font.setBold(True)
+            painter.setFont(lbl_font)
+            lbl_metrics = self.QtGui.QFontMetrics(lbl_font)
+            align_center = _enum(self.QtCore.Qt, "AlignmentFlag", "AlignCenter")
+            for item in labels:
+                txt = str(item.get("text") or "")
+                if not txt:
+                    continue
+                tw = lbl_metrics.horizontalAdvance(txt) + 12
+                th = lbl_metrics.height() + 4
+                lx = float(item["x"]) - (tw * 0.5)
+                ly = float(item["y"]) - (th * 0.5)
+                lcol = item.get("color") or (255, 224, 110)
+                painter.setPen(
+                    self.QtGui.QPen(
+                        self.QtGui.QColor(int(lcol[0]), int(lcol[1]), int(lcol[2]), 210),
+                        1.0,
+                    )
+                )
+                painter.setBrush(self.QtGui.QColor(20, 22, 26, 220))
+                painter.drawRoundedRect(
+                    self.QtCore.QRectF(lx, ly, float(tw), float(th)), 4.0, 4.0
+                )
+                painter.setPen(
+                    self.QtGui.QColor(int(lcol[0]), int(lcol[1]), int(lcol[2]), 250)
+                )
+                painter.drawText(
+                    self.QtCore.QRectF(lx, ly, float(tw), float(th)),
+                    align_center,
+                    txt,
+                )
+
+        # Bottom HUD with mini 1D falloff bell curve & timeline ticks
+        hud = motion_path.get("hud") or {}
+        if not hud:
+            return
+        widget_w = max(1, int(widget.width()))
+        widget_h = max(1, int(widget.height()))
+        panel_w = max(360, min(700, widget_w - 24))
+        panel_h = 84
+        panel_x = max(8, int((widget_w - panel_w) * 0.5))
+        panel_y = max(8, int(widget_h - panel_h - 14))
+
+        align_left = _enum(self.QtCore.Qt, "AlignmentFlag", "AlignLeft") | _enum(
+            self.QtCore.Qt, "AlignmentFlag", "AlignVCenter"
+        )
+        align_center = _enum(self.QtCore.Qt, "AlignmentFlag", "AlignCenter")
+
+        painter.setPen(self.QtGui.QPen(self.QtGui.QColor(88, 96, 110, 225), 1.0))
+        painter.setBrush(self.QtGui.QColor(24, 26, 30, 236))
+        painter.drawRoundedRect(
+            self.QtCore.QRectF(
+                float(panel_x),
+                float(panel_y),
+                float(panel_w),
+                float(panel_h),
+            ),
+            7.0,
+            7.0,
+        )
+
+        pad_x = 12
+        badge_font = painter.font()
+        badge_font.setPointSize(7)
+        badge_font.setBold(True)
+        painter.setFont(badge_font)
+        badge_metrics = self.QtGui.QFontMetrics(badge_font)
+
+        cursor_right = panel_x + panel_w - pad_x
+        for badge_item in reversed(hud.get("badges") or ()):
+            b_text, b_rgba = str(badge_item[0]), badge_item[1]
+            bw = badge_metrics.horizontalAdvance(b_text) + 10
+            bx = cursor_right - bw
+            if bx < panel_x + pad_x + 150:
+                break
+            b_col = self.QtGui.QColor(
+                int(b_rgba[0]), int(b_rgba[1]), int(b_rgba[2]), int(b_rgba[3])
+            )
+            painter.setPen(self.QtGui.QPen(b_col, 1.0))
+            painter.setBrush(
+                self.QtGui.QColor(b_col.red(), b_col.green(), b_col.blue(), 38)
+            )
+            painter.drawRoundedRect(
+                self.QtCore.QRectF(float(bx), float(panel_y + 8), float(bw), 15.0),
+                3.0,
+                3.0,
+            )
+            painter.setPen(b_col)
+            painter.drawText(
+                self.QtCore.QRect(int(bx), panel_y + 7, int(bw), 16),
+                align_center,
+                b_text,
+            )
+            cursor_right = bx - 5
+
+        title_font = painter.font()
+        title_font.setPointSize(8)
+        title_font.setBold(True)
+        painter.setFont(title_font)
+        painter.setPen(self.QtGui.QColor(240, 244, 248, 250))
+        title_w = max(80, cursor_right - (panel_x + pad_x))
+        painter.drawText(
+            self.QtCore.QRect(panel_x + pad_x, panel_y + 6, title_w, 18),
+            align_left,
+            str(hud.get("title") or "Motion Path Time Offset"),
+        )
+
+        # Mini 1D Falloff Ribbon & Keyframe Ticks
+        ribbon = hud.get("ribbon") or {}
+        rib_x = float(panel_x + pad_x)
+        rib_y = float(panel_y + 29)
+        rib_w = float(panel_w - (pad_x * 2))
+        rib_h = 26.0
+        painter.setPen(self.QtGui.QPen(self.QtGui.QColor(60, 66, 76, 190), 1.0))
+        painter.setBrush(self.QtGui.QColor(16, 18, 22, 210))
+        painter.drawRoundedRect(
+            self.QtCore.QRectF(rib_x, rib_y, rib_w, rib_h), 4.0, 4.0
+        )
+
+        bell = ribbon.get("bell") or ()
+        if len(bell) >= 2:
+            bell_path = self.QtGui.QPainterPath()
+            bell_path.moveTo(rib_x + float(bell[0][0]) * rib_w, rib_y + rib_h - 2.0)
+            for bu, bw in bell:
+                bx = rib_x + float(bu) * rib_w
+                by = rib_y + rib_h - 2.0 - (float(bw) * (rib_h - 6.0))
+                bell_path.lineTo(bx, by)
+            bell_path.lineTo(rib_x + float(bell[-1][0]) * rib_w, rib_y + rib_h - 2.0)
+            bell_path.closeSubpath()
+            painter.setPen(
+                self.QtGui.QPen(self.QtGui.QColor(255, 195, 85, 185), 1.2)
+            )
+            painter.setBrush(self.QtGui.QColor(255, 180, 65, 45))
+            painter.drawPath(bell_path)
+
+        for tick in ribbon.get("ticks") or ():
+            tx_orig = rib_x + float(tick.get("u_orig", 0.5)) * rib_w
+            tx_new = rib_x + float(tick.get("u_new", 0.5)) * rib_w
+            tw = float(tick.get("weight", 0.0))
+            is_anc = bool(tick.get("is_anchor"))
+
+            painter.setPen(
+                self.QtGui.QPen(self.QtGui.QColor(150, 158, 170, 120), 1.0)
+            )
+            painter.drawLine(
+                self.QtCore.QPointF(tx_orig, rib_y + 4.0),
+                self.QtCore.QPointF(tx_orig, rib_y + rib_h - 3.0),
+            )
+            if abs(tx_new - tx_orig) >= 1.0:
+                tcol = (
+                    (255, 215, 75, 245)
+                    if is_anc
+                    else _heat_color_for_weight(tw)
+                )
+                painter.setPen(
+                    self.QtGui.QPen(
+                        self.QtGui.QColor(tcol[0], tcol[1], tcol[2], tcol[3]),
+                        2.2 if is_anc else 1.5,
+                    )
+                )
+                painter.drawLine(
+                    self.QtCore.QPointF(tx_new, rib_y + 3.0),
+                    self.QtCore.QPointF(tx_new, rib_y + rib_h - 3.0),
+                )
+
+        # Hint line
+        hint = str(hud.get("hint") or "")
+        if hint:
+            hint_font = painter.font()
+            hint_font.setPointSize(7)
+            hint_font.setBold(False)
+            painter.setFont(hint_font)
+            painter.setPen(self.QtGui.QColor(156, 162, 172, 225))
+            hint_w = panel_w - (pad_x * 2)
+            try:
+                elide_mode = _enum(self.QtCore.Qt, "TextElideMode", "ElideRight")
+                hint = self.QtGui.QFontMetrics(hint_font).elidedText(
+                    hint, elide_mode, hint_w
+                )
+            except Exception:
+                pass
+            painter.drawText(
+                self.QtCore.QRect(panel_x + pad_x, panel_y + 62, hint_w, 16),
                 align_center,
                 hint,
             )

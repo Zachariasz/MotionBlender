@@ -26,11 +26,16 @@ FCURVE_GRAB_BRUSH_FEATURE_ID = "fcurves.grab_brush"
 FCURVE_WARP_FEATURE_ID = "fcurves.warp_curve"
 FCURVE_CONTACT_LOCK_FEATURE_ID = "fcurves.contact_lock"
 FCURVE_KNEE_POP_FEATURE_ID = "fcurves.knee_pop_soften"
+FCURVE_LIMB_POP_SCULPT_FEATURE_ID = "fcurves.limb_pop_sculpt"
+VIEWER_MOTION_PATH_SMOOTH_BRUSH_FEATURE_ID = "viewer.motion_path_smooth_brush"
+VIEWER_MOTION_PATH_GRAB_BRUSH_FEATURE_ID = "viewer.motion_path_grab_brush"
+VIEWER_MOTION_PATH_TIME_OFFSET_FEATURE_ID = "viewer.motion_path_time_offset"
+VIEWER_FOOT_PIN_FEATURE_ID = "viewer.foot_pin"
 TIMELINE_MARKER_LABELS_FEATURE_ID = "animation.timeline_marker_labels"
 TIMELINE_ALT_RANGE_FEATURE_ID = "animation.timeline_toggle_alt_range"
 FIND_IN_HIERARCHY_FEATURE_ID = "objects.find_in_hierarchy"
 LEGACY_FCURVE_ADD_KEY_ACTION = "action.fcurve.insert_key"
-SETTINGS_VERSION = 9
+SETTINGS_VERSION = 13
 
 
 DEFAULT_CONTEXTS = {
@@ -61,6 +66,31 @@ DEFAULT_CONTEXTS = {
             "kind": "feature",
             "label": "Soften Knee Pops",
             "target": FCURVE_KNEE_POP_FEATURE_ID,
+        },
+        {
+            "kind": "feature",
+            "label": "Sculpt Limb Pop",
+            "target": FCURVE_LIMB_POP_SCULPT_FEATURE_ID,
+        },
+        {
+            "kind": "feature",
+            "label": "Motion Path Smooth Brush",
+            "target": VIEWER_MOTION_PATH_SMOOTH_BRUSH_FEATURE_ID,
+        },
+        {
+            "kind": "feature",
+            "label": "Motion Path Grab Brush",
+            "target": VIEWER_MOTION_PATH_GRAB_BRUSH_FEATURE_ID,
+        },
+        {
+            "kind": "feature",
+            "label": "Motion Path Time Offset",
+            "target": VIEWER_MOTION_PATH_TIME_OFFSET_FEATURE_ID,
+        },
+        {
+            "kind": "feature",
+            "label": "3D Foot Pin",
+            "target": VIEWER_FOOT_PIN_FEATURE_ID,
         },
     ],
     CONTEXT_FCURVES: [
@@ -125,6 +155,31 @@ DEFAULT_CONTEXTS = {
             "kind": "feature",
             "label": "Soften Knee Pops",
             "target": FCURVE_KNEE_POP_FEATURE_ID,
+        },
+        {
+            "kind": "feature",
+            "label": "Sculpt Limb Pop",
+            "target": FCURVE_LIMB_POP_SCULPT_FEATURE_ID,
+        },
+        {
+            "kind": "feature",
+            "label": "Motion Path Smooth Brush",
+            "target": VIEWER_MOTION_PATH_SMOOTH_BRUSH_FEATURE_ID,
+        },
+        {
+            "kind": "feature",
+            "label": "Motion Path Grab Brush",
+            "target": VIEWER_MOTION_PATH_GRAB_BRUSH_FEATURE_ID,
+        },
+        {
+            "kind": "feature",
+            "label": "Motion Path Time Offset",
+            "target": VIEWER_MOTION_PATH_TIME_OFFSET_FEATURE_ID,
+        },
+        {
+            "kind": "feature",
+            "label": "3D Foot Pin",
+            "target": VIEWER_FOOT_PIN_FEATURE_ID,
         },
     ],
     CONTEXT_TIMELINE: [
@@ -301,6 +356,67 @@ def _migrate_viewer_entries(entries, incoming_version=0):
                 "target": FCURVE_KNEE_POP_FEATURE_ID,
             }
         )
+    if incoming_version < 10:
+        if not any(
+            entry.get("kind") == "feature"
+            and entry.get("target") == VIEWER_MOTION_PATH_SMOOTH_BRUSH_FEATURE_ID
+            for entry in entries
+        ):
+            entries.append(
+                {
+                    "kind": "feature",
+                    "label": "Motion Path Smooth Brush",
+                    "target": VIEWER_MOTION_PATH_SMOOTH_BRUSH_FEATURE_ID,
+                }
+            )
+        if not any(
+            entry.get("kind") == "feature"
+            and entry.get("target") == VIEWER_MOTION_PATH_GRAB_BRUSH_FEATURE_ID
+            for entry in entries
+        ):
+            entries.append(
+                {
+                    "kind": "feature",
+                    "label": "Motion Path Grab Brush",
+                    "target": VIEWER_MOTION_PATH_GRAB_BRUSH_FEATURE_ID,
+                }
+            )
+    if incoming_version < 11 and not any(
+        entry.get("kind") == "feature"
+        and entry.get("target") == VIEWER_MOTION_PATH_TIME_OFFSET_FEATURE_ID
+        for entry in entries
+    ):
+        entries.append(
+            {
+                "kind": "feature",
+                "label": "Motion Path Time Offset",
+                "target": VIEWER_MOTION_PATH_TIME_OFFSET_FEATURE_ID,
+            }
+        )
+    if incoming_version < 12 and not any(
+        entry.get("kind") == "feature"
+        and entry.get("target") == FCURVE_LIMB_POP_SCULPT_FEATURE_ID
+        for entry in entries
+    ):
+        entries.append(
+            {
+                "kind": "feature",
+                "label": "Sculpt Limb Pop",
+                "target": FCURVE_LIMB_POP_SCULPT_FEATURE_ID,
+            }
+        )
+    if incoming_version < 13 and not any(
+        entry.get("kind") == "feature"
+        and entry.get("target") == VIEWER_FOOT_PIN_FEATURE_ID
+        for entry in entries
+    ):
+        entries.append(
+            {
+                "kind": "feature",
+                "label": "3D Foot Pin",
+                "target": VIEWER_FOOT_PIN_FEATURE_ID,
+            }
+        )
     return entries
 
 
@@ -388,6 +504,15 @@ def _migrate_fcurves_entries(entries, incoming_version=0):
                     "kind": "feature",
                     "label": "Smooth Selected Keys",
                     "target": FCURVE_SMOOTH_KEYS_FEATURE_ID,
+                }
+            )
+    if incoming_version < 12:
+        if FCURVE_LIMB_POP_SCULPT_FEATURE_ID not in existing_targets:
+            additions.append(
+                {
+                    "kind": "feature",
+                    "label": "Sculpt Limb Pop",
+                    "target": FCURVE_LIMB_POP_SCULPT_FEATURE_ID,
                 }
             )
     if additions:

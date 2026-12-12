@@ -19,6 +19,8 @@ SUPPORTED_CONTACT_Y_TARGETS = (
 SUPPORTED_CONTACT_XZ_TARGETS = ("zone_median", "zone_mean", "first_key")
 SUPPORTED_CONTACT_DETECTION_MODES = ("auto", "3d", "per_axis")
 SUPPORTED_KNEE_POP_TARGET_MODES = ("auto", "hips", "foot", "both")
+SUPPORTED_LIMB_SCULPT_TARGET_MODES = ("both", "distal", "proximal")
+SUPPORTED_LIMB_SCULPT_SPARSE_MODES = ("smart", "per_frame")
 
 DEFAULTS = {
     "feather_window_frames": 6,
@@ -55,6 +57,11 @@ DEFAULTS = {
     "knee_pop_snap_threshold": 4.5,
     "knee_pop_target_mode": "auto",
     "knee_pop_feather_frames": 4,
+    "limb_sculpt_core_frames": 2,
+    "limb_sculpt_falloff_frames": 4,
+    "limb_sculpt_target_mode": "both",
+    "limb_sculpt_sparse_mode": "smart",
+    "limb_sculpt_hips_vertical": False,
     "falloff_radius": 0.0,
 }
 
@@ -411,6 +418,66 @@ def validate_fcurves_settings(values=None):
         )
 
     try:
+        limb_sculpt_core_frames = int(
+            incoming.get(
+                "limb_sculpt_core_frames",
+                DEFAULTS["limb_sculpt_core_frames"],
+            )
+        )
+    except (TypeError, ValueError):
+        raise ValueError("Limb sculpt core frames must be a whole number.")
+    if limb_sculpt_core_frames < 0 or limb_sculpt_core_frames > 120:
+        raise ValueError(
+            "Limb sculpt core frames must be between 0 and 120."
+        )
+
+    try:
+        limb_sculpt_falloff_frames = int(
+            incoming.get(
+                "limb_sculpt_falloff_frames",
+                DEFAULTS["limb_sculpt_falloff_frames"],
+            )
+        )
+    except (TypeError, ValueError):
+        raise ValueError("Limb sculpt falloff frames must be a whole number.")
+    if limb_sculpt_falloff_frames < 0 or limb_sculpt_falloff_frames > 120:
+        raise ValueError(
+            "Limb sculpt falloff frames must be between 0 and 120."
+        )
+
+    limb_sculpt_target_mode = str(
+        incoming.get(
+            "limb_sculpt_target_mode",
+            DEFAULTS["limb_sculpt_target_mode"],
+        )
+        or ""
+    ).strip().lower()
+    if limb_sculpt_target_mode not in SUPPORTED_LIMB_SCULPT_TARGET_MODES:
+        raise ValueError(
+            "Limb sculpt target mode must be 'both', 'distal', or 'proximal'."
+        )
+
+    limb_sculpt_sparse_mode = str(
+        incoming.get(
+            "limb_sculpt_sparse_mode",
+            DEFAULTS["limb_sculpt_sparse_mode"],
+        )
+        or ""
+    ).strip().lower()
+    if limb_sculpt_sparse_mode not in SUPPORTED_LIMB_SCULPT_SPARSE_MODES:
+        raise ValueError(
+            "Limb sculpt sparse mode must be 'smart' or 'per_frame'."
+        )
+
+    limb_sculpt_hips_vertical = _coerce_bool(
+        incoming.get(
+            "limb_sculpt_hips_vertical",
+            DEFAULTS["limb_sculpt_hips_vertical"],
+        ),
+        DEFAULTS["limb_sculpt_hips_vertical"],
+    )
+
+    try:
         falloff_radius = float(
             incoming.get("falloff_radius", DEFAULTS["falloff_radius"])
         )
@@ -454,5 +521,10 @@ def validate_fcurves_settings(values=None):
         "knee_pop_snap_threshold": round(knee_pop_snap_threshold, 4),
         "knee_pop_target_mode": knee_pop_target_mode,
         "knee_pop_feather_frames": knee_pop_feather_frames,
+        "limb_sculpt_core_frames": limb_sculpt_core_frames,
+        "limb_sculpt_falloff_frames": limb_sculpt_falloff_frames,
+        "limb_sculpt_target_mode": limb_sculpt_target_mode,
+        "limb_sculpt_sparse_mode": limb_sculpt_sparse_mode,
+        "limb_sculpt_hips_vertical": limb_sculpt_hips_vertical,
         "falloff_radius": round(falloff_radius, 4),
     }

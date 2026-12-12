@@ -6,6 +6,10 @@ import unittest
 from mobu_tools_manager.settings import SettingsStore
 from mobu_tools_manager.manager import MotionBuilderToolsManager
 from mobu_tools_manager.fcurves.settings import validate_fcurves_settings
+from mobu_tools_manager.motion_path.settings import validate_motion_path_settings
+from mobu_tools_manager.motion_paths.timing_math import (
+    validate_motion_path_time_offset_settings,
+)
 from mobu_tools_manager.quick_favorites.settings import (
     validate_quick_favorites_settings,
 )
@@ -131,6 +135,80 @@ class SettingsTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate_fcurves_settings({"smooth_keys_tension": 1.5})
 
+    def test_motion_path_defaults_and_validation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = SettingsStore(directory)
+            self.assertEqual(55, store.data["motion_path"]["smooth_radius_px"])
+            self.assertAlmostEqual(0.35, store.data["motion_path"]["smooth_strength"])
+            self.assertFalse(store.data["motion_path"]["smooth_lock_selected"])
+            self.assertEqual(70, store.data["motion_path"]["grab_radius_px"])
+            self.assertEqual("smooth", store.data["motion_path"]["grab_falloff"])
+            self.assertFalse(store.data["motion_path"]["grab_lock_selected"])
+            self.assertFalse(store.data["motion_path"]["window_enabled"])
+            self.assertEqual(30, store.data["motion_path"]["window_frames"])
+        validated = validate_motion_path_settings(
+            {
+                "smooth_radius_px": 120,
+                "smooth_strength": 0.6,
+                "smooth_lock_selected": False,
+                "smooth_auto_tangents": False,
+                "grab_radius_px": 150,
+                "grab_strength": 0.8,
+                "grab_falloff": "sphere",
+                "grab_lock_selected": False,
+                "grab_auto_tangents": True,
+                "window_enabled": True,
+                "window_frames": 45,
+            }
+        )
+        self.assertEqual(120, validated["smooth_radius_px"])
+        self.assertAlmostEqual(0.6, validated["smooth_strength"])
+        self.assertFalse(validated["smooth_lock_selected"])
+        self.assertFalse(validated["smooth_auto_tangents"])
+        self.assertEqual(150, validated["grab_radius_px"])
+        self.assertAlmostEqual(0.8, validated["grab_strength"])
+        self.assertEqual("sphere", validated["grab_falloff"])
+        self.assertFalse(validated["grab_lock_selected"])
+        self.assertTrue(validated["grab_auto_tangents"])
+        self.assertTrue(validated["window_enabled"])
+        self.assertEqual(45, validated["window_frames"])
+        with self.assertRaises(ValueError):
+            validate_motion_path_settings({"smooth_radius_px": 5})
+        with self.assertRaises(ValueError):
+            validate_motion_path_settings({"grab_falloff": "invalid"})
+        with self.assertRaises(ValueError):
+            validate_motion_path_settings({"window_frames": 2})
+
+    def test_motion_path_time_offset_defaults_and_validation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = SettingsStore(directory)
+            section = store.data["motion_path_time_offset"]
+            self.assertAlmostEqual(10.0, section["falloff_reach"])
+            self.assertEqual("smooth", section["falloff_profile"])
+            self.assertEqual("key_time", section["drag_mode"])
+            self.assertEqual("trs", section["channel_scope"])
+            self.assertEqual("auto", section["key_mode"])
+        validated = validate_motion_path_time_offset_settings(
+            {
+                "falloff_reach": 16.5,
+                "falloff_profile": "hold",
+                "drag_mode": "path_slide",
+                "channel_scope": "translation",
+                "key_mode": "dense",
+                "integer_snap": False,
+            }
+        )
+        self.assertAlmostEqual(16.5, validated["falloff_reach"])
+        self.assertEqual("hold", validated["falloff_profile"])
+        self.assertEqual("path_slide", validated["drag_mode"])
+        self.assertEqual("translation", validated["channel_scope"])
+        self.assertEqual("dense", validated["key_mode"])
+        self.assertFalse(validated["integer_snap"])
+        with self.assertRaises(ValueError):
+            validate_motion_path_time_offset_settings({"falloff_reach": -5.0})
+        with self.assertRaises(ValueError):
+            validate_motion_path_time_offset_settings({"drag_mode": "invalid"})
+
     def test_quick_favorites_defaults_and_normalization(self):
         with tempfile.TemporaryDirectory() as directory:
             store = SettingsStore(directory)
@@ -192,6 +270,31 @@ class SettingsTests(unittest.TestCase):
                     "kind": "feature",
                     "label": "Soften Knee Pops",
                     "target": "fcurves.knee_pop_soften",
+                },
+                {
+                    "kind": "feature",
+                    "label": "Motion Path Smooth Brush",
+                    "target": "viewer.motion_path_smooth_brush",
+                },
+                {
+                    "kind": "feature",
+                    "label": "Motion Path Grab Brush",
+                    "target": "viewer.motion_path_grab_brush",
+                },
+                {
+                    "kind": "feature",
+                    "label": "Motion Path Time Offset",
+                    "target": "viewer.motion_path_time_offset",
+                },
+                {
+                    "kind": "feature",
+                    "label": "Sculpt Limb Pop",
+                    "target": "fcurves.limb_pop_sculpt",
+                },
+                {
+                    "kind": "feature",
+                    "label": "3D Foot Pin",
+                    "target": "viewer.foot_pin",
                 },
             ],
             values["contexts"]["viewer"],
@@ -268,6 +371,11 @@ class SettingsTests(unittest.TestCase):
                     "label": "Smooth Selected Keys",
                     "target": "fcurves.smooth_keys",
                 },
+                {
+                    "kind": "feature",
+                    "label": "Sculpt Limb Pop",
+                    "target": "fcurves.limb_pop_sculpt",
+                },
             ],
             migrated["contexts"]["fcurves"],
         )
@@ -287,7 +395,7 @@ class SettingsTests(unittest.TestCase):
             }
         )
         viewer = migrated["contexts"]["viewer"]
-        self.assertEqual(9, migrated["version"])
+        self.assertEqual(13, migrated["version"])
         self.assertEqual("objects.find_in_hierarchy", viewer[1]["target"])
         self.assertIn(
             "fcurves.contact_lock",
@@ -299,6 +407,30 @@ class SettingsTests(unittest.TestCase):
         )
         self.assertIn(
             "fcurves.knee_pop_soften",
+            [
+                entry["target"]
+                for entry in viewer
+                if entry["kind"] == "feature"
+            ],
+        )
+        self.assertIn(
+            "viewer.motion_path_smooth_brush",
+            [
+                entry["target"]
+                for entry in viewer
+                if entry["kind"] == "feature"
+            ],
+        )
+        self.assertIn(
+            "viewer.motion_path_grab_brush",
+            [
+                entry["target"]
+                for entry in viewer
+                if entry["kind"] == "feature"
+            ],
+        )
+        self.assertIn(
+            "viewer.motion_path_time_offset",
             [
                 entry["target"]
                 for entry in viewer
@@ -361,10 +493,26 @@ class SettingsTests(unittest.TestCase):
                 if entry["kind"] == "feature"
             ],
         )
+        self.assertIn(
+            "fcurves.limb_pop_sculpt",
+            [
+                entry["target"]
+                for entry in migrated["contexts"]["fcurves"]
+                if entry["kind"] == "feature"
+            ],
+        )
+        self.assertIn(
+            "viewer.foot_pin",
+            [
+                entry["target"]
+                for entry in viewer
+                if entry["kind"] == "feature"
+            ],
+        )
 
         removed = validate_quick_favorites_settings(
             {
-                "version": 9,
+                "version": 13,
                 "contexts": {
                     "viewer": viewer[:1],
                     "timeline": [],
@@ -384,7 +532,7 @@ class SettingsTests(unittest.TestCase):
             def __init__(self):
                 self.data = {
                     "quick_favorites": {
-                        "version": 9,
+                        "version": 13,
                         "contexts": {"viewer": []},
                     }
                 }
@@ -400,7 +548,7 @@ class SettingsTests(unittest.TestCase):
             {"contexts": {"viewer": []}}
         )
 
-        self.assertEqual(9, updated["version"])
+        self.assertEqual(13, updated["version"])
         self.assertEqual([], updated["contexts"]["viewer"])
         self.assertTrue(manager.settings.saved)
 
