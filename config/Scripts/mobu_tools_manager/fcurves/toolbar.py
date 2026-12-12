@@ -2,6 +2,8 @@
 
 from __future__ import absolute_import
 
+import time
+
 try:
     from PySide6 import QtCore, QtWidgets
     from shiboken6 import isValid as _is_valid
@@ -36,6 +38,8 @@ REQUIRED_ROW_CONTROLS = frozenset(
     )
 )
 RETRY_INTERVAL_MS = 500
+REFRESH_DEBOUNCE_MS = 45
+UNATTACHED_SCAN_COOLDOWN_S = 0.5
 CONTAINER_WIDTH = 26
 BUTTON_STYLE = (
     "QToolButton {"
@@ -128,14 +132,40 @@ def _widgets_below(widget):
         return ()
 
 
+def _widget_relates_to_host(widget, host):
+    if widget is None or host is None:
+        return False
+    if widget is host:
+        return True
+    current = widget
+    for _ in range(16):
+        if current is host:
+            return True
+        try:
+            current = current.parentWidget()
+        except Exception:
+            current = None
+        if current is None:
+            break
+    current = host
+    for _ in range(6):
+        try:
+            current = current.parentWidget()
+        except Exception:
+            current = None
+        if current is None:
+            break
+        if current is widget:
+            return True
+    return False
+
+
 class FCurvesToolbarController(QtCore.QObject):
     """Own the extensible '...' FCurves settings button on FCurvePropertyView."""
 
-    REFRESH_EVENTS = tuple(
+    HOST_LAYOUT_EVENTS = tuple(
         value
         for value in (
-            _event_value("FocusIn"),
-            _event_value("WindowActivate"),
             _event_value("Show"),
             _event_value("Hide"),
             _event_value("Resize"),
@@ -145,6 +175,15 @@ class FCurvesToolbarController(QtCore.QObject):
         )
         if value is not None
     )
+    GLOBAL_STATE_EVENTS = tuple(
+        value
+        for value in (
+            _event_value("FocusIn"),
+            _event_value("WindowActivate"),
+        )
+        if value is not None
+    )
+    REFRESH_EVENTS = HOST_LAYOUT_EVENTS + GLOBAL_STATE_EVENTS
 
     def __init__(self, manager, ui_context):
         QtCore.QObject.__init__(self)
@@ -157,6 +196,8 @@ class FCurvesToolbarController(QtCore.QObject):
         self.refresh_pending = False
         self.started = False
         self._syncing_ui = False
+        self._last_positioned_layout = None
+        self._last_unattached_scan_at = 0.0
 
         self.feather_mode_combo = None
         self.feather_tangents_check = None
@@ -196,13 +237,17 @@ class FCurvesToolbarController(QtCore.QObject):
         self.retry_timer = QtCore.QTimer(self)
         self.retry_timer.setSingleShot(True)
         self.retry_timer.timeout.connect(self._refresh)
+        self.refresh_timer = QtCore.QTimer(self)
+        self.refresh_timer.setSingleShot(True)
+        self.refresh_timer.timeout.connect(self._refresh)
 
     def start(self):
         if self.started:
             return self
         self.started = True
+        self._last_unattached_scan_at = 0.0
         self.ui_context.add_event_observer(self._on_ui_event)
-        self._schedule_refresh()
+        self._schedule_refresh(immediate=True)
         return self
 
     def stop(self):
@@ -210,35 +255,159 @@ class FCurvesToolbarController(QtCore.QObject):
             return
         self.started = False
         self.refresh_pending = False
+        self._last_positioned_layout = None
+        self._last_unattached_scan_at = 0.0
         self.retry_timer.stop()
+        self.refresh_timer.stop()
         self.ui_context.remove_event_observer(self._on_ui_event)
         self._detach_controls()
         self.fcurve_host = None
 
     def refresh(self):
-        self._schedule_refresh()
+        self._schedule_refresh(immediate=True)
 
-    def _schedule_refresh(self):
-        if not self.started or self.refresh_pending:
+    def _schedule_refresh(self, immediate=False):
+        if not self.started:
+            return
+        if immediate:
+            if self.refresh_pending:
+                self.refresh_timer.stop()
+            self.refresh_pending = True
+            QtCore.QTimer.singleShot(0, self._refresh)
+            return
+        if self.refresh_pending:
             return
         self.refresh_pending = True
-        QtCore.QTimer.singleShot(0, self._refresh)
+        self.refresh_timer.start(REFRESH_DEBOUNCE_MS)
 
     def _schedule_retry(self):
         if not self.started or self.retry_timer.isActive():
             return
         self.retry_timer.start(RETRY_INTERVAL_MS)
 
+    def _is_own_widget(self, widget):
+        return widget is not None and widget in (
+            self.container,
+            self.settings_button,
+            self.settings_menu,
+        )
+
+    def _known_fcurve_host(self):
+        if _valid(self.container):
+            try:
+                host = self.container.parentWidget()
+            except Exception:
+                host = None
+            if _valid(host):
+                self.fcurve_host = host
+                return host
+        if _valid(self.fcurve_host):
+            return self.fcurve_host
+        self.fcurve_host = None
+        return None
+
     def _on_ui_event(self, watched, event):
-        del watched
+        if self._is_own_widget(watched):
+            return False
         try:
-            if event.type() in self.REFRESH_EVENTS:
-                self._schedule_refresh()
+            event_type = event.type()
         except Exception:
-            pass
+            return False
+        if event_type in self.HOST_LAYOUT_EVENTS:
+            host = self._known_fcurve_host()
+            if _valid(self.container) and host is not None:
+                if not _widget_relates_to_host(watched, host):
+                    return False
+            elif (
+                time.monotonic() - self._last_unattached_scan_at
+                < UNATTACHED_SCAN_COOLDOWN_S
+            ):
+                return False
+            self._schedule_refresh()
+        elif event_type in self.GLOBAL_STATE_EVENTS:
+            if (
+                not _valid(self.container)
+                and (
+                    time.monotonic() - self._last_unattached_scan_at
+                    < UNATTACHED_SCAN_COOLDOWN_S
+                )
+            ):
+                return False
+            self._schedule_refresh()
         return False
 
+    def _extract_toolbar_snapshot(self, row):
+        if not _visible(row):
+            return None
+        if _accessible_name(row).lower() != ROW_ACCESSIBLE_NAME.lower():
+            return None
+        children = _direct_widget_children(row)
+        names = set(_accessible_name(child).lower() for child in children)
+        if not REQUIRED_ROW_CONTROLS.issubset(names):
+            return None
+        try:
+            host = row.parentWidget()
+            if not _valid(host):
+                return None
+            if _accessible_name(host).lower() != HOST_ACCESSIBLE_NAME.lower():
+                return None
+            row_geo = row.geometry()
+            native_right = 0
+            for child in children:
+                if not _visible(child):
+                    continue
+                child_geo = child.geometry()
+                if child_geo.height() > row_geo.height() + 4:
+                    continue
+                native_right = max(
+                    native_right,
+                    int(child_geo.right()) + 1,
+                )
+            snapshot = {
+                "x": int(row_geo.x()),
+                "y": int(row_geo.y()),
+                "width": int(row_geo.width()),
+                "height": int(row_geo.height()),
+                "native_right": native_right,
+                "host_width": int(host.width()),
+            }
+            current_host = None
+            if _valid(self.container):
+                try:
+                    current_host = self.container.parentWidget()
+                except RuntimeError:
+                    current_host = None
+            if not _valid(self.container) or current_host is not host:
+                self._attach_controls(host, snapshot["height"])
+            self.fcurve_host = host
+            return snapshot
+        except RuntimeError:
+            self._detach_controls()
+            return None
+
+    def _find_toolbar_within_host(self, host):
+        if not _visible(host):
+            return None
+        direct_children = _direct_widget_children(host)
+        for child in direct_children:
+            snapshot = self._extract_toolbar_snapshot(child)
+            if snapshot is not None:
+                return snapshot
+        for candidate in (host,) + _widgets_below(host):
+            if candidate in direct_children:
+                continue
+            snapshot = self._extract_toolbar_snapshot(candidate)
+            if snapshot is not None:
+                return snapshot
+        return None
+
     def _find_fcurves_toolbar(self):
+        known_host = self._known_fcurve_host()
+        if known_host is not None:
+            snapshot = self._find_toolbar_within_host(known_host)
+            if snapshot is not None:
+                return snapshot
+
         app = self.ui_context.app
         if app is None:
             return None
@@ -248,54 +417,12 @@ class FCurvesToolbarController(QtCore.QObject):
             return None
 
         for top_level in top_levels:
+            if not _visible(top_level):
+                continue
             for row in (top_level,) + _widgets_below(top_level):
-                if not _visible(row):
-                    continue
-                if _accessible_name(row).lower() != ROW_ACCESSIBLE_NAME.lower():
-                    continue
-                children = _direct_widget_children(row)
-                names = set(
-                    _accessible_name(child).lower()
-                    for child in children
-                )
-                if not REQUIRED_ROW_CONTROLS.issubset(names):
-                    continue
-                try:
-                    host = row.parentWidget()
-                    if not _valid(host):
-                        continue
-                    if (
-                        _accessible_name(host).lower()
-                        != HOST_ACCESSIBLE_NAME.lower()
-                    ):
-                        continue
-                    row_geo = row.geometry()
-                    native_right = 0
-                    for child in children:
-                        if not _visible(child):
-                            continue
-                        child_geo = child.geometry()
-                        if child_geo.height() > row_geo.height() + 4:
-                            continue
-                        native_right = max(
-                            native_right,
-                            int(child_geo.right()) + 1,
-                        )
-                    snapshot = {
-                        "x": int(row_geo.x()),
-                        "y": int(row_geo.y()),
-                        "width": int(row_geo.width()),
-                        "height": int(row_geo.height()),
-                        "native_right": native_right,
-                        "host_width": int(host.width()),
-                    }
-                    if not _valid(self.container):
-                        self._attach_controls(host, snapshot["height"])
-                    self.fcurve_host = host
+                snapshot = self._extract_toolbar_snapshot(row)
+                if snapshot is not None:
                     return snapshot
-                except RuntimeError:
-                    self._detach_controls()
-                    continue
         return None
 
     def _detach_controls(self):
@@ -337,6 +464,7 @@ class FCurvesToolbarController(QtCore.QObject):
         self.limb_sculpt_sparse_combo = None
         self.limb_sculpt_hips_vert_check = None
         self.falloff_radius_input = None
+        self._last_positioned_layout = None
         if not _valid(container):
             return
         try:
@@ -1187,8 +1315,11 @@ class FCurvesToolbarController(QtCore.QObject):
             right_edge_x = max(0, host_width - container_width - 2)
             x_position = min(ideal_x, right_edge_x)
             y_position = max(0, int(snapshot["y"]))
-            container.move(x_position, y_position)
-            container.raise_()
+            layout_key = (x_position, y_position)
+            if self._last_positioned_layout != layout_key:
+                container.move(x_position, y_position)
+                container.raise_()
+                self._last_positioned_layout = layout_key
         except Exception:
             pass
 
@@ -1198,12 +1329,14 @@ class FCurvesToolbarController(QtCore.QObject):
             return
         snapshot = self._find_fcurves_toolbar()
         if snapshot is None:
+            self._last_unattached_scan_at = time.monotonic()
             self.fcurve_host = None
             self._detach_controls()
             return
         self._position_controls(snapshot)
         try:
-            self.container.setVisible(True)
-            self.container.raise_()
+            if not _visible(self.container):
+                self.container.setVisible(True)
+                self.container.raise_()
         except Exception:
             self._detach_controls()

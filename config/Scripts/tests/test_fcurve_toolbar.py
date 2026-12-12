@@ -496,6 +496,62 @@ class FCurvesToolbarTests(unittest.TestCase):
         finally:
             _restore_modules(saved)
 
+    def test_fcurves_toolbar_unrelated_layout_event_skips_refresh_and_uses_host_fast_path(self):
+        host = Widget(accessible="FCurvePropertyView", x=0, y=0, width=1300, height=400)
+        top_panel = Widget(parent=host, accessible="TopPanel", x=209, y=0, width=1091, height=20)
+        x_cursor = 1
+        for name in (
+            "PreviousKey",
+            "Key",
+            "NextKey",
+            "FrameAll",
+            "AutoTangent",
+            "UnifyTangent",
+        ):
+            Widget(parent=top_panel, accessible=name, x=x_cursor, y=1, width=30, height=18)
+            x_cursor += 32
+        unrelated = Widget(accessible="UnrelatedWindow", width=300, height=200)
+        top_calls = []
+
+        saved = _install_fake_qt([host, unrelated])
+        try:
+            import mobu_tools_manager.fcurves.toolbar as toolbar_mod
+
+            importlib.reload(toolbar_mod)
+            state = {}
+            manager = types.SimpleNamespace(
+                fcurves_settings=lambda: dict(state),
+                update_fcurves_settings=lambda values: state.update(values) or dict(state),
+                dispatch=lambda _fid: None,
+            )
+
+            def top_levels():
+                top_calls.append("topLevelWidgets")
+                return [host, unrelated]
+
+            ui_context = types.SimpleNamespace(
+                app=types.SimpleNamespace(topLevelWidgets=top_levels),
+                add_event_observer=lambda _cb: None,
+                remove_event_observer=lambda _cb: None,
+            )
+
+            controller = toolbar_mod.FCurvesToolbarController(manager, ui_context)
+            controller.start()
+            self.assertEqual(1, len(top_calls))
+
+            layout_ev = types.SimpleNamespace(type=lambda: 8)
+            controller._on_ui_event(unrelated, layout_ev)
+            self.assertFalse(controller.refresh_pending)
+
+            controller.refresh()
+            self.assertEqual(1, len(top_calls))
+
+            controller._on_ui_event(top_panel, layout_ev)
+            self.assertTrue(controller.refresh_pending)
+            controller.stop()
+        finally:
+            _restore_modules(saved)
+
 
 if __name__ == "__main__":
     unittest.main()

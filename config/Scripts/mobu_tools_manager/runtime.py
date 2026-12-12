@@ -387,6 +387,7 @@ class UIContextService(object):
         self.active_classification = "other"
         self.hovered_classification = "other"
         self._surface_cache = {}
+        self._surface_miss_times = {}
         self._surface_generations = {}
         self._surface_geometry = {}
         self._mouse_tracking = {}
@@ -396,13 +397,20 @@ class UIContextService(object):
         self.surface_enter_callback = None
         self.installed = False
         self._event_constants_cache = None
+        self._ignored_types_fast = None
         self._activation_cleanup_pending = False
         outer = self
 
         class EventFilter(QtCore.QObject):
             def eventFilter(self, watched, event):
                 try:
-                    if outer._is_ignored_event(event):
+                    ignored_types = outer._ignored_types_fast
+                    if ignored_types is None:
+                        constants = outer._event_constants()
+                        if constants:
+                            ignored_types = constants["ignored_types"]
+                            outer._ignored_types_fast = ignored_types
+                    if ignored_types is not None and event.type() in ignored_types:
                         return False
                 except Exception:
                     pass
@@ -519,9 +527,37 @@ class UIContextService(object):
         point = QtGui.QCursor.pos()
         return float(point.x()), float(point.y())
 
+    def _prune_dead_widget_caches(self):
+        self._mouse_tracking = {
+            key: value
+            for key, value in self._mouse_tracking.items()
+            if self._valid_widget(value[0])
+        }
+        self._surface_cache = {
+            key: value
+            for key, value in self._surface_cache.items()
+            if self._valid_widget(value)
+        }
+        if len(self._surface_generations) > 512:
+            keep_ids = set(id(surface) for surface in self._surface_cache.values())
+            for surface in (self.active_surface, self.hovered_surface):
+                if surface is not None and self._valid_widget(surface):
+                    keep_ids.add(id(surface))
+            self._surface_generations = {
+                key: gen
+                for key, gen in self._surface_generations.items()
+                if key in keep_ids
+            }
+
     def _enable_mouse_tracking(self, widget):
-        if widget is None or id(widget) in self._mouse_tracking:
+        if (
+            widget is None
+            or id(widget) in self._mouse_tracking
+            or not self._valid_widget(widget)
+        ):
             return
+        if len(self._mouse_tracking) >= 256:
+            self._prune_dead_widget_caches()
         try:
             original = bool(widget.hasMouseTracking())
             self._mouse_tracking[id(widget)] = (widget, original)
@@ -532,7 +568,7 @@ class UIContextService(object):
 
     def _canonical_surface(self, widget, classification, cursor=None):
         exact_names = self.SURFACE_NAMES.get(classification, ())
-        if widget is None or not exact_names:
+        if widget is None or not exact_names or not self._valid_widget(widget):
             return None
         cursor = cursor or self._cursor_position()
         current = widget
@@ -552,14 +588,25 @@ class UIContextService(object):
         root = self._root_widget(widget)
         cache_key = (classification, id(root))
         cached = self._surface_cache.get(cache_key)
-        if (
-            cached is not None
-            and self._accessible_name(cached) in exact_names
-            and self._contains_global(cached, cursor)
-        ):
-            self._enable_mouse_tracking(cached)
-            self._enable_mouse_tracking(widget)
-            return cached
+        if cached is not None:
+            if not self._valid_widget(cached):
+                self._surface_cache.pop(cache_key, None)
+            elif (
+                self._accessible_name(cached) in exact_names
+                and self._contains_global(cached, cursor)
+            ):
+                self._enable_mouse_tracking(cached)
+                self._enable_mouse_tracking(widget)
+                return cached
+
+        miss_times = getattr(self, "_surface_miss_times", None)
+        if miss_times is None:
+            miss_times = {}
+            self._surface_miss_times = miss_times
+        now = time.monotonic()
+        last_miss = miss_times.get(cache_key)
+        if last_miss is not None and (now - last_miss) < 0.2:
+            return None
 
         try:
             candidates = root.findChildren(self.QtWidgets.QWidget)
@@ -578,9 +625,14 @@ class UIContextService(object):
             matches.append((area, candidate))
         if not matches:
             self._surface_cache.pop(cache_key, None)
+            miss_times[cache_key] = now
+            if len(miss_times) > 64:
+                miss_times.clear()
+                miss_times[cache_key] = now
             return None
         matches.sort(key=lambda item: item[0])
         surface = matches[0][1]
+        miss_times.pop(cache_key, None)
         self._surface_cache[cache_key] = surface
         self._enable_mouse_tracking(surface)
         self._enable_mouse_tracking(widget)
@@ -737,6 +789,7 @@ class UIContextService(object):
                 pass
         self._mouse_tracking = {}
         self._surface_cache = {}
+        self._surface_miss_times = {}
         self._surface_generations = {}
         self._surface_geometry = {}
         self.active_widget = None
@@ -827,6 +880,7 @@ class UIContextService(object):
             "middle_button": middle_button,
         }
         self._event_constants_cache = (qt_core, constants)
+        self._ignored_types_fast = constants["ignored_types"]
         return constants
 
     def _is_ignored_event(self, event):
@@ -920,6 +974,9 @@ class UIContextService(object):
                     self.invalidation_callback(watched)
                 except Exception:
                     pass
+            miss_times = getattr(self, "_surface_miss_times", None)
+            if isinstance(miss_times, dict):
+                miss_times.clear()
             self._surface_cache = dict(
                 (key, value)
                 for key, value in self._surface_cache.items()
@@ -932,19 +989,17 @@ class UIContextService(object):
             )
             return False
 
-        needs_surface = (
-            event_type in generation_types
-            or event_type == mouse_move
-        )
-        surface = None
-        if needs_surface:
+        surface = self.hovered_surface if event_type == mouse_move else None
+        if event_type in generation_types:
+            miss_times = getattr(self, "_surface_miss_times", None)
+            if isinstance(miss_times, dict):
+                miss_times.clear()
             classification = self.classify(watched)
             surface = self._canonical_surface(
                 watched,
                 classification,
             )
             self._remember_surface_geometry(surface, classification)
-        if event_type in generation_types:
             self._bump_surface_generation(surface)
         if event_type == mouse_move and surface is not None:
             try:
@@ -984,6 +1039,7 @@ class UIContextService(object):
                 pass
         self.installed = False
         self._event_constants_cache = None
+        self._ignored_types_fast = None
         self._activation_cleanup_pending = False
         self.invalidate()
 

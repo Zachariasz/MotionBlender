@@ -3,6 +3,7 @@
 from __future__ import absolute_import
 
 import re
+import time
 
 try:
     from PySide6 import QtCore, QtWidgets
@@ -37,6 +38,8 @@ CONTAINER_WIDTH = (
     + EXPORT_SETTINGS_WIDTH
 )
 RETRY_INTERVAL_MS = 500
+REFRESH_DEBOUNCE_MS = 45
+UNATTACHED_SCAN_COOLDOWN_S = 0.5
 BUTTON_STYLE = (
     "QToolButton {"
     " background-color: #5c5c5c;"
@@ -146,6 +149,34 @@ def _first_labeled_widget(widgets, label):
     return None
 
 
+def _widget_relates_to_host(widget, host):
+    if widget is None or host is None:
+        return False
+    if widget is host:
+        return True
+    current = widget
+    for _ in range(16):
+        if current is host:
+            return True
+        try:
+            current = current.parentWidget()
+        except Exception:
+            current = None
+        if current is None:
+            break
+    current = host
+    for _ in range(6):
+        try:
+            current = current.parentWidget()
+        except Exception:
+            current = None
+        if current is None:
+            break
+        if current is widget:
+            return True
+    return False
+
+
 def _camera_aliases(camera_name):
     normalized = _normalized(camera_name)
     aliases = {normalized}
@@ -182,11 +213,9 @@ def _camera_name_from_viewer(host, camera_names):
 class ViewerToolbarController(QtCore.QObject):
     """Own reload-safe render/export controls beside native Renderer."""
 
-    REFRESH_EVENTS = tuple(
+    HOST_LAYOUT_EVENTS = tuple(
         value
         for value in (
-            _event_value("FocusIn"),
-            _event_value("WindowActivate"),
             _event_value("Show"),
             _event_value("Hide"),
             _event_value("Resize"),
@@ -196,6 +225,15 @@ class ViewerToolbarController(QtCore.QObject):
         )
         if value is not None
     )
+    GLOBAL_STATE_EVENTS = tuple(
+        value
+        for value in (
+            _event_value("FocusIn"),
+            _event_value("WindowActivate"),
+        )
+        if value is not None
+    )
+    REFRESH_EVENTS = HOST_LAYOUT_EVENTS + GLOBAL_STATE_EVENTS
 
     def __init__(self, manager, ui_context):
         QtCore.QObject.__init__(self)
@@ -209,16 +247,23 @@ class ViewerToolbarController(QtCore.QObject):
         self.viewer_host = None
         self.refresh_pending = False
         self.started = False
+        self._last_positioned_layout = None
+        self._last_enabled_state = None
+        self._last_unattached_scan_at = 0.0
         self.retry_timer = QtCore.QTimer(self)
         self.retry_timer.setSingleShot(True)
         self.retry_timer.timeout.connect(self._refresh)
+        self.refresh_timer = QtCore.QTimer(self)
+        self.refresh_timer.setSingleShot(True)
+        self.refresh_timer.timeout.connect(self._refresh)
 
     def start(self):
         if self.started:
             return self
         self.started = True
+        self._last_unattached_scan_at = 0.0
         self.ui_context.add_event_observer(self._on_ui_event)
-        self._schedule_refresh()
+        self._schedule_refresh(immediate=True)
         return self
 
     def stop(self):
@@ -226,35 +271,158 @@ class ViewerToolbarController(QtCore.QObject):
             return
         self.started = False
         self.refresh_pending = False
+        self._last_positioned_layout = None
+        self._last_enabled_state = None
+        self._last_unattached_scan_at = 0.0
         self.retry_timer.stop()
+        self.refresh_timer.stop()
         self.ui_context.remove_event_observer(self._on_ui_event)
         self._detach_controls()
         self.viewer_host = None
 
     def refresh(self):
-        self._schedule_refresh()
+        self._schedule_refresh(immediate=True)
 
-    def _schedule_refresh(self):
-        if not self.started or self.refresh_pending:
+    def _schedule_refresh(self, immediate=False):
+        if not self.started:
+            return
+        if immediate:
+            if self.refresh_pending:
+                self.refresh_timer.stop()
+            self.refresh_pending = True
+            QtCore.QTimer.singleShot(0, self._refresh)
+            return
+        if self.refresh_pending:
             return
         self.refresh_pending = True
-        QtCore.QTimer.singleShot(0, self._refresh)
+        self.refresh_timer.start(REFRESH_DEBOUNCE_MS)
 
     def _schedule_retry(self):
         if not self.started or self.retry_timer.isActive():
             return
         self.retry_timer.start(RETRY_INTERVAL_MS)
 
+    def _is_own_widget(self, widget):
+        return widget is not None and widget in (
+            self.container,
+            self.button,
+            self.export_single_button,
+            self.export_button,
+            self.export_settings_button,
+        )
+
+    def _known_viewer_host(self):
+        if _valid(self.container):
+            try:
+                host = self.container.parentWidget()
+            except Exception:
+                host = None
+            if _valid(host):
+                self.viewer_host = host
+                return host
+        if _valid(self.viewer_host):
+            return self.viewer_host
+        self.viewer_host = None
+        return None
+
     def _on_ui_event(self, watched, event):
-        del watched
+        if self._is_own_widget(watched):
+            return False
         try:
-            if event.type() in self.REFRESH_EVENTS:
-                self._schedule_refresh()
+            event_type = event.type()
         except Exception:
-            pass
+            return False
+        if event_type in self.HOST_LAYOUT_EVENTS:
+            host = self._known_viewer_host()
+            if _valid(self.container) and host is not None:
+                if not _widget_relates_to_host(watched, host):
+                    return False
+            elif (
+                time.monotonic() - self._last_unattached_scan_at
+                < UNATTACHED_SCAN_COOLDOWN_S
+            ):
+                return False
+            self._schedule_refresh()
+        elif event_type in self.GLOBAL_STATE_EVENTS:
+            if (
+                not _valid(self.container)
+                and (
+                    time.monotonic() - self._last_unattached_scan_at
+                    < UNATTACHED_SCAN_COOLDOWN_S
+                )
+            ):
+                return False
+            self._schedule_refresh()
         return False
 
+    def _extract_toolbar_snapshot(self, row):
+        if not _visible(row):
+            return None
+        if not _has_exact_label(row, ROW_ACCESSIBLE_NAME):
+            return None
+        children = _direct_widget_children(row)
+        view_control = _first_labeled_widget(children, "View")
+        display_control = _first_labeled_widget(children, "Display")
+        renderer_control = _first_labeled_widget(children, "Renderer")
+        if (
+            view_control is None
+            or display_control is None
+            or renderer_control is None
+        ):
+            return None
+        try:
+            host = row.parentWidget()
+            if not _valid(host):
+                return None
+            row_geometry = row.geometry()
+            renderer_geometry = renderer_control.geometry()
+            toolbar_snapshot = {
+                "x": int(row_geometry.x()),
+                "y": int(row_geometry.y()) + int(renderer_geometry.y()),
+                "renderer_right": int(renderer_geometry.right()) + 1,
+                "renderer_height": int(renderer_geometry.height()),
+                "host_width": int(host.width()),
+            }
+            current_host = None
+            if _valid(self.container):
+                try:
+                    current_host = self.container.parentWidget()
+                except RuntimeError:
+                    current_host = None
+            if not _valid(self.container) or current_host is not host:
+                self._attach_controls(
+                    host,
+                    toolbar_snapshot["renderer_height"],
+                )
+            self.viewer_host = host
+            return toolbar_snapshot
+        except RuntimeError:
+            self._detach_controls()
+            return None
+
+    def _find_toolbar_within_host(self, host):
+        if not _visible(host):
+            return None
+        direct_children = _direct_widget_children(host)
+        for child in direct_children:
+            snapshot = self._extract_toolbar_snapshot(child)
+            if snapshot is not None:
+                return snapshot
+        for candidate in (host,) + _widgets_below(host):
+            if candidate in direct_children:
+                continue
+            snapshot = self._extract_toolbar_snapshot(candidate)
+            if snapshot is not None:
+                return snapshot
+        return None
+
     def _find_viewer_toolbar(self):
+        known_host = self._known_viewer_host()
+        if known_host is not None:
+            snapshot = self._find_toolbar_within_host(known_host)
+            if snapshot is not None:
+                return snapshot
+
         app = self.ui_context.app
         if app is None:
             return None
@@ -263,44 +431,12 @@ class ViewerToolbarController(QtCore.QObject):
         except Exception:
             return None
         for top_level in top_levels:
+            if not _visible(top_level):
+                continue
             for row in (top_level,) + _widgets_below(top_level):
-                if not _visible(row):
-                    continue
-                if not _has_exact_label(row, ROW_ACCESSIBLE_NAME):
-                    continue
-                children = _direct_widget_children(row)
-                view_control = _first_labeled_widget(children, "View")
-                display_control = _first_labeled_widget(children, "Display")
-                renderer_control = _first_labeled_widget(children, "Renderer")
-                if (
-                    view_control is None
-                    or display_control is None
-                    or renderer_control is None
-                ):
-                    continue
-                try:
-                    host = row.parentWidget()
-                    if not _valid(host):
-                        continue
-                    row_geometry = row.geometry()
-                    renderer_geometry = renderer_control.geometry()
-                    toolbar_snapshot = {
-                        "x": int(row_geometry.x()),
-                        "y": int(row_geometry.y()) + int(renderer_geometry.y()),
-                        "renderer_right": int(renderer_geometry.right()) + 1,
-                        "renderer_height": int(renderer_geometry.height()),
-                        "host_width": int(host.width()),
-                    }
-                    if not _valid(self.container):
-                        self._attach_controls(
-                            host,
-                            toolbar_snapshot["renderer_height"],
-                        )
-                    self.viewer_host = host
-                except RuntimeError:
-                    self._detach_controls()
-                    continue
-                return toolbar_snapshot
+                snapshot = self._extract_toolbar_snapshot(row)
+                if snapshot is not None:
+                    return snapshot
         return None
 
     def _current_viewer_host(self):
@@ -335,6 +471,8 @@ class ViewerToolbarController(QtCore.QObject):
         self.export_single_button = None
         self.export_button = None
         self.export_settings_button = None
+        self._last_positioned_layout = None
+        self._last_enabled_state = None
         if not _valid(container):
             return
         try:
@@ -436,11 +574,13 @@ class ViewerToolbarController(QtCore.QObject):
                 - int(self.container.width())
                 - 2,
             )
-            self.container.move(
-                min(x_position, maximum_x),
-                int(toolbar_snapshot["y"]),
-            )
-            self.container.raise_()
+            target_x = min(x_position, maximum_x)
+            target_y = int(toolbar_snapshot["y"])
+            layout_key = (target_x, target_y)
+            if self._last_positioned_layout != layout_key:
+                self.container.move(target_x, target_y)
+                self.container.raise_()
+                self._last_positioned_layout = layout_key
         except Exception:
             pass
 
@@ -450,6 +590,7 @@ class ViewerToolbarController(QtCore.QObject):
             return
         toolbar_snapshot = self._find_viewer_toolbar()
         if toolbar_snapshot is None:
+            self._last_unattached_scan_at = time.monotonic()
             self.viewer_host = None
             self._detach_controls()
             self._schedule_retry()
@@ -466,13 +607,18 @@ class ViewerToolbarController(QtCore.QObject):
             self._schedule_retry()
             return
         try:
-            self.button.setEnabled(self.manager.is_enabled(FEATURE_ID))
-            export_enabled = self.manager.is_enabled(EXPORT_FEATURE_ID)
-            self.export_single_button.setEnabled(export_enabled)
-            self.export_button.setEnabled(export_enabled)
-            self.export_settings_button.setEnabled(export_enabled)
-            self.container.show()
-            self.container.raise_()
+            fast_enabled = bool(self.manager.is_enabled(FEATURE_ID))
+            export_enabled = bool(self.manager.is_enabled(EXPORT_FEATURE_ID))
+            enabled_state = (fast_enabled, export_enabled)
+            if self._last_enabled_state != enabled_state:
+                self.button.setEnabled(fast_enabled)
+                self.export_single_button.setEnabled(export_enabled)
+                self.export_button.setEnabled(export_enabled)
+                self.export_settings_button.setEnabled(export_enabled)
+                self._last_enabled_state = enabled_state
+            if not _visible(self.container):
+                self.container.show()
+                self.container.raise_()
         except RuntimeError:
             self._detach_controls()
             self._schedule_retry()
@@ -522,7 +668,8 @@ class ViewerToolbarController(QtCore.QObject):
                 invocation=invocation,
             )
         finally:
-            self._schedule_refresh()
+            self._last_enabled_state = None
+            self._schedule_refresh(immediate=True)
 
     def _dispatch_export(self, button, invocation=None):
         try:
@@ -538,7 +685,8 @@ class ViewerToolbarController(QtCore.QObject):
                     invocation=invocation,
                 )
         finally:
-            self._schedule_refresh()
+            self._last_enabled_state = None
+            self._schedule_refresh(immediate=True)
 
     def _run_export_single(self):
         self._dispatch_export(
@@ -554,4 +702,4 @@ class ViewerToolbarController(QtCore.QObject):
             EXPORT_FEATURE_ID,
             invocation={"show_settings": True},
         )
-        self._schedule_refresh()
+        self._schedule_refresh(immediate=True)

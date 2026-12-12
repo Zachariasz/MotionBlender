@@ -3,6 +3,7 @@
 from __future__ import absolute_import
 
 import ctypes
+import time
 
 try:
     from PySide6 import QtCore, QtGui, QtWidgets
@@ -24,6 +25,8 @@ INSERT_TAKE_ACTION_OBJECT_NAME = (
     "mobu_tools_manager_story_insert_current_take"
 )
 FRAME_AFTER_MENU_HIDE_MS = 75
+REFRESH_DEBOUNCE_MS = 45
+UNATTACHED_SCAN_COOLDOWN_S = 0.5
 VK_F = 0x46
 KEYEVENTF_KEYUP = 0x0002
 
@@ -51,6 +54,34 @@ def _native_pointer(widget):
         return int(_get_cpp_pointer(widget)[0])
     except Exception:
         return None
+
+
+def _widget_relates_to_host(widget, host):
+    if widget is None or host is None:
+        return False
+    if widget is host:
+        return True
+    current = widget
+    for _ in range(16):
+        if current is host:
+            return True
+        try:
+            current = current.parentWidget()
+        except Exception:
+            current = None
+        if current is None:
+            break
+    current = host
+    for _ in range(6):
+        try:
+            current = current.parentWidget()
+        except Exception:
+            current = None
+        if current is None:
+            break
+        if current is widget:
+            return True
+    return False
 
 
 def selected_story_clip_count():
@@ -97,13 +128,9 @@ def selected_story_clip_count():
 class StoryToolbarController(QtCore.QObject):
     """Own the native-Story toolbar additions and context-menu action."""
 
-    REFRESH_EVENTS = tuple(
+    HOST_LAYOUT_EVENTS = tuple(
         value
         for value in (
-            _event_value(QtCore, "MouseButtonRelease"),
-            _event_value(QtCore, "KeyRelease"),
-            _event_value(QtCore, "FocusIn"),
-            _event_value(QtCore, "WindowActivate"),
             _event_value(QtCore, "Show"),
             _event_value(QtCore, "Hide"),
             _event_value(QtCore, "Resize"),
@@ -112,6 +139,25 @@ class StoryToolbarController(QtCore.QObject):
             _event_value(QtCore, "LayoutRequest"),
         )
         if value is not None
+    )
+    GLOBAL_STATE_EVENTS = tuple(
+        value
+        for value in (
+            _event_value(QtCore, "FocusIn"),
+            _event_value(QtCore, "WindowActivate"),
+        )
+        if value is not None
+    )
+    STORY_INTERACTION_EVENTS = tuple(
+        value
+        for value in (
+            _event_value(QtCore, "MouseButtonRelease"),
+            _event_value(QtCore, "KeyRelease"),
+        )
+        if value is not None
+    )
+    REFRESH_EVENTS = (
+        HOST_LAYOUT_EVENTS + GLOBAL_STATE_EVENTS + STORY_INTERACTION_EVENTS
     )
 
     def __init__(self, manager, ui_context):
@@ -132,6 +178,9 @@ class StoryToolbarController(QtCore.QObject):
         self.frame_pending = False
         self.refresh_pending = False
         self.started = False
+        self._last_positioned_layout = None
+        self._last_clip_ui_state = None
+        self._last_unattached_scan_at = 0.0
         self.context_expiry_timer = QtCore.QTimer(self)
         self.context_expiry_timer.setSingleShot(True)
         self.context_expiry_timer.timeout.connect(
@@ -140,13 +189,17 @@ class StoryToolbarController(QtCore.QObject):
         self.frame_timer = QtCore.QTimer(self)
         self.frame_timer.setSingleShot(True)
         self.frame_timer.timeout.connect(self._press_story_frame_key)
+        self.refresh_timer = QtCore.QTimer(self)
+        self.refresh_timer.setSingleShot(True)
+        self.refresh_timer.timeout.connect(self._refresh)
 
     def start(self):
         if self.started:
             return self
         self.started = True
+        self._last_unattached_scan_at = 0.0
         self.ui_context.add_event_observer(self._on_ui_event)
-        self._schedule_refresh()
+        self._schedule_refresh(immediate=True)
         return self
 
     def stop(self):
@@ -156,14 +209,30 @@ class StoryToolbarController(QtCore.QObject):
         self.refresh_pending = False
         self.context_menu_pending = False
         self.frame_pending = False
+        self._last_positioned_layout = None
+        self._last_clip_ui_state = None
+        self._last_unattached_scan_at = 0.0
         self.context_expiry_timer.stop()
         self.frame_timer.stop()
+        self.refresh_timer.stop()
         self._release_context_menu(remove_actions=True)
         self.ui_context.remove_event_observer(self._on_ui_event)
         self._detach_controls()
         self.story_host = None
 
+    def _is_own_widget(self, widget):
+        return widget is not None and widget in (
+            self.container,
+            self.action_button,
+            self.start_zero_button,
+            self.settings_button,
+            self.settings_menu,
+            self.threshold_input,
+        )
+
     def _on_ui_event(self, watched, event):
+        if self._is_own_widget(watched):
+            return
         try:
             event_type = event.type()
         except Exception:
@@ -183,7 +252,7 @@ class StoryToolbarController(QtCore.QObject):
                 right_release = False
         if (
             (event_type == context_menu_event or right_release)
-            and self._is_story_widget(watched)
+            and self._is_story_widget(watched, allow_scan=False)
         ):
             self.context_menu_pending = True
             self.context_expiry_timer.start(500)
@@ -193,14 +262,45 @@ class StoryToolbarController(QtCore.QObject):
             and isinstance(watched, QtWidgets.QMenu)
         ):
             self._extend_story_context_menu(watched)
-        if event_type in self.REFRESH_EVENTS:
-            self._schedule_refresh()
 
-    def _schedule_refresh(self):
-        if not self.started or self.refresh_pending:
+        if event_type in self.HOST_LAYOUT_EVENTS:
+            host = self._current_story_host(allow_scan=False)
+            if self._valid(self.container) and host is not None:
+                if not _widget_relates_to_host(watched, host):
+                    return
+            elif (
+                time.monotonic() - self._last_unattached_scan_at
+                < UNATTACHED_SCAN_COOLDOWN_S
+            ):
+                return
+            self._schedule_refresh()
+        elif event_type in self.GLOBAL_STATE_EVENTS:
+            if (
+                not self._valid(self.container)
+                and (
+                    time.monotonic() - self._last_unattached_scan_at
+                    < UNATTACHED_SCAN_COOLDOWN_S
+                )
+            ):
+                return
+            self._schedule_refresh()
+        elif event_type in self.STORY_INTERACTION_EVENTS:
+            if self._current_story_host(allow_scan=False) is not None:
+                self._schedule_refresh()
+
+    def _schedule_refresh(self, immediate=False):
+        if not self.started:
+            return
+        if immediate:
+            if self.refresh_pending:
+                self.refresh_timer.stop()
+            self.refresh_pending = True
+            QtCore.QTimer.singleShot(0, self._refresh)
+            return
+        if self.refresh_pending:
             return
         self.refresh_pending = True
-        QtCore.QTimer.singleShot(0, self._refresh)
+        self.refresh_timer.start(REFRESH_DEBOUNCE_MS)
 
     def _schedule_retry(self):
         if not self.started:
@@ -220,7 +320,114 @@ class StoryToolbarController(QtCore.QObject):
             except Exception:
                 return False
 
+    def _visible(self, widget):
+        if not self._valid(widget):
+            return False
+        try:
+            return bool(widget.isVisible())
+        except Exception:
+            return False
+
+    def _extract_toolbar_snapshot(self, candidate):
+        if not self._visible(candidate):
+            return None
+        if _accessible_name(candidate).lower() != "toolbar":
+            return None
+        try:
+            direct_children = [
+                child
+                for child in candidate.children()
+                if isinstance(child, QtWidgets.QWidget)
+            ]
+        except Exception:
+            return None
+        names = set(
+            _accessible_name(child).lower()
+            for child in direct_children
+        )
+        if not {
+            "story",
+            "razor",
+            "summary clips",
+            "selection",
+        }.issubset(names):
+            return None
+        # MotionBuilder rebuilds the native toolbar itself and
+        # can leave readable zombie wrappers behind. Its parent
+        # Story pane is stable, so own our child there and place
+        # it over this toolbar row.
+        try:
+            host = candidate.parentWidget()
+            if not self._valid(host):
+                return None
+            geometry = candidate.geometry()
+            native_right = 0
+            for child in direct_children:
+                if not self._visible(child):
+                    continue
+                child_geometry = child.geometry()
+                if child_geometry.height() > geometry.height() + 4:
+                    continue
+                native_right = max(
+                    native_right,
+                    int(child_geometry.right()) + 1,
+                )
+            toolbar_snapshot = {
+                "x": int(geometry.x()),
+                "y": int(geometry.y()),
+                "width": int(geometry.width()),
+                "height": int(geometry.height()),
+                "native_right": native_right,
+                "host_width": int(host.width()),
+            }
+            current_host = None
+            if self._valid(self.container):
+                try:
+                    current_host = self.container.parentWidget()
+                except RuntimeError:
+                    current_host = None
+            if not self._valid(self.container) or current_host is not host:
+                self._attach_controls(host)
+            self.story_host = host
+            return toolbar_snapshot
+        except RuntimeError:
+            self._detach_controls()
+            return None
+
+    def _find_toolbar_within_host(self, host):
+        if not self._visible(host):
+            return None
+        try:
+            direct_children = [
+                child
+                for child in host.children()
+                if isinstance(child, QtWidgets.QWidget)
+            ]
+        except Exception:
+            direct_children = []
+        for child in direct_children:
+            snapshot = self._extract_toolbar_snapshot(child)
+            if snapshot is not None:
+                return snapshot
+        try:
+            descendants = list(host.findChildren(QtWidgets.QWidget))
+        except Exception:
+            descendants = []
+        for candidate in [host] + descendants:
+            if candidate in direct_children:
+                continue
+            snapshot = self._extract_toolbar_snapshot(candidate)
+            if snapshot is not None:
+                return snapshot
+        return None
+
     def _find_story_toolbar(self):
+        known_host = self._current_story_host(allow_scan=False)
+        if known_host is not None:
+            snapshot = self._find_toolbar_within_host(known_host)
+            if snapshot is not None:
+                return snapshot
+
         app = QtWidgets.QApplication.instance()
         if app is None:
             return None
@@ -229,69 +436,19 @@ class StoryToolbarController(QtCore.QObject):
         except Exception:
             return None
         for top_level in top_levels:
+            if not self._visible(top_level):
+                continue
             try:
                 candidates = top_level.findChildren(QtWidgets.QWidget)
             except Exception:
                 continue
             for candidate in candidates:
-                if _accessible_name(candidate).lower() != "toolbar":
-                    continue
-                try:
-                    direct_children = [
-                        child
-                        for child in candidate.children()
-                        if isinstance(child, QtWidgets.QWidget)
-                    ]
-                except Exception:
-                    continue
-                names = set(
-                    _accessible_name(child).lower()
-                    for child in direct_children
-                )
-                if {
-                    "story",
-                    "razor",
-                    "summary clips",
-                    "selection",
-                }.issubset(names):
-                    # MotionBuilder rebuilds the native toolbar itself and
-                    # can leave readable zombie wrappers behind. Its parent
-                    # Story pane is stable, so own our child there and place
-                    # it over this toolbar row.
-                    try:
-                        host = candidate.parentWidget()
-                        if host is None:
-                            continue
-                        geometry = candidate.geometry()
-                        native_right = 0
-                        for child in direct_children:
-                            if not child.isVisible():
-                                continue
-                            child_geometry = child.geometry()
-                            if child_geometry.height() > geometry.height() + 4:
-                                continue
-                            native_right = max(
-                                native_right,
-                                int(child_geometry.right()) + 1,
-                            )
-                        toolbar_snapshot = {
-                            "x": int(geometry.x()),
-                            "y": int(geometry.y()),
-                            "width": int(geometry.width()),
-                            "height": int(geometry.height()),
-                            "native_right": native_right,
-                            "host_width": int(host.width()),
-                        }
-                        if not self._valid(self.container):
-                            self._attach_controls(host)
-                        self.story_host = host
-                    except RuntimeError:
-                        self._detach_controls()
-                        continue
-                    return toolbar_snapshot
+                snapshot = self._extract_toolbar_snapshot(candidate)
+                if snapshot is not None:
+                    return snapshot
         return None
 
-    def _current_story_host(self):
+    def _current_story_host(self, allow_scan=True):
         # MotionBuilder can invalidate the wrapper cached while scanning its
         # native toolbar even though our child remains attached to the live
         # Story pane. Reacquire that pane from the owned child first.
@@ -309,6 +466,8 @@ class StoryToolbarController(QtCore.QObject):
             return host
 
         self.story_host = None
+        if not allow_scan:
+            return None
         self._find_story_toolbar()
         if self._valid(self.container):
             try:
@@ -320,9 +479,18 @@ class StoryToolbarController(QtCore.QObject):
                 return host
         return self.story_host if self._valid(self.story_host) else None
 
-    def _is_story_widget(self, widget):
-        host = self._current_story_host()
-        if not self._valid(host) or widget is None:
+    def _is_story_widget(self, widget, allow_scan=True):
+        if widget is None:
+            return False
+        host = self._current_story_host(allow_scan=allow_scan)
+        if not self._valid(host) and not allow_scan:
+            try:
+                classify = getattr(self.ui_context, "classify", None)
+                if callable(classify) and classify(widget) == "story":
+                    host = self._current_story_host(allow_scan=True)
+            except Exception:
+                host = None
+        if not self._valid(host):
             return False
         story_anchor = host
         current = host
@@ -479,6 +647,8 @@ class StoryToolbarController(QtCore.QObject):
         self.settings_button = None
         self.settings_menu = None
         self.threshold_input = None
+        self._last_positioned_layout = None
+        self._last_clip_ui_state = None
         if not self._valid(container):
             return
         try:
@@ -606,8 +776,12 @@ class StoryToolbarController(QtCore.QObject):
                 - 2,
             )
             x_position = min(x_position, maximum_x)
-            container.move(x_position, int(toolbar_snapshot["y"]))
-            container.raise_()
+            y_position = int(toolbar_snapshot["y"])
+            layout_key = (x_position, y_position)
+            if self._last_positioned_layout != layout_key:
+                container.move(x_position, y_position)
+                container.raise_()
+                self._last_positioned_layout = layout_key
         except Exception:
             pass
 
@@ -617,6 +791,7 @@ class StoryToolbarController(QtCore.QObject):
             return
         toolbar_snapshot = self._find_story_toolbar()
         if toolbar_snapshot is None:
+            self._last_unattached_scan_at = time.monotonic()
             self.story_host = None
             self._detach_controls()
             return
@@ -624,29 +799,32 @@ class StoryToolbarController(QtCore.QObject):
         selected_count = selected_story_clip_count()
         enabled = self.manager.is_enabled("story.reset_selected_clips")
         visible = bool(selected_count and enabled)
-        try:
-            self.action_button.setToolTip(
-                "Reset %d selected Story clip(s) to 0,0,0 and align the "
-                "root path or characterized facing direction to global +Z."
-                % selected_count
-            )
-            self.start_zero_button.setToolTip(
-                "Move %d selected Story clip(s) to frame 0 without changing "
-                "clip duration." % selected_count
-            )
-            self.container.setVisible(visible)
-            if visible:
-                self.container.raise_()
-        except Exception:
-            self._detach_controls()
+        clip_ui_state = (int(selected_count), visible)
+        if self._last_clip_ui_state != clip_ui_state:
+            try:
+                self.action_button.setToolTip(
+                    "Reset %d selected Story clip(s) to 0,0,0 and align the "
+                    "root path or characterized facing direction to global +Z."
+                    % selected_count
+                )
+                self.start_zero_button.setToolTip(
+                    "Move %d selected Story clip(s) to frame 0 without changing "
+                    "clip duration." % selected_count
+                )
+                self.container.setVisible(visible)
+                if visible:
+                    self.container.raise_()
+                self._last_clip_ui_state = clip_ui_state
+            except Exception:
+                self._detach_controls()
 
     def _run_command(self):
         self.manager.dispatch("story.reset_selected_clips")
-        self._schedule_refresh()
+        self._schedule_refresh(immediate=True)
 
     def _move_clips_to_zero(self):
         self.manager.dispatch("story.move_selected_clips_to_zero")
-        self._schedule_refresh()
+        self._schedule_refresh(immediate=True)
 
     def _refresh_threshold_input(self):
         if not self._valid(self.threshold_input):

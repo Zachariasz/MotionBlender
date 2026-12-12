@@ -51,7 +51,7 @@ MotionBuilder's Python (`mobupy.exe -m unittest discover -s tests`).
 | `test_dynamic_parenting.py` | Dynamic stepped `Weight` keying (`0 <-> 100`), forward and backwards (`<= now` zeroed, `next+` parented) unparenting, multi-parent 1f space switching, Smart HIK `Aux1` grab/release/re-grab reuse, active-`Aux1` pose sampling, non-base animation layer isolation, future-segment offset preservation, automatic dependency-cycle breaking, undo object-creation registration, `Alt+P` management menu, bake/delete, layer-aware native `prop.Key()` offset keying, and `G`/`R` `Offset T/R` editing without auto-keying (explicit `I`/`Tab` or menu keying only). |
 | `test_manager_shutdown.py` | Early file-exit registration, keyboard-profile refresh after startup, cleanup ordering, DeferredDelete-only flush, and explicit feature-stop state cleanup. |
 | `test_manager_ui.py` | Feature-row double-click shortcut editing and right-click actions: Run/Stop, Enable/Disable, Reload, and shortcut reset. |
-| `test_runtime_services.py` | Evaluation coalescing, UI observer, geometry snapshots, selected/displayed FCurve queries, caches, and `UndoTransaction`/`UndoHelper.transaction()` (nested joining, object create/destroy, transient wrapper retention). |
+| `test_runtime_services.py` | Evaluation coalescing, UI observer, geometry snapshots, selected/displayed FCurve queries, caches, dead-widget cache pruning, single-pass `MouseMove` surface tracking, and `UndoTransaction`/`UndoHelper.transaction()` (nested joining, object create/destroy, transient wrapper retention). |
 | `test_native_adapter.py` | Import-once native invocation, context passing, resource tracking/unload, and persistent-service running state. |
 | `test_legacy_adapter.py` | Compile-once legacy execution, retained entrypoints, cached-bytecode re-execution. |
 | `test_settings.py` | Settings recovery, profile bindings, Story and Quick Favorites validation. |
@@ -75,7 +75,7 @@ MotionBuilder's Python (`mobupy.exe -m unittest discover -s tests`).
 | `test_fcurve_feather.py` | Anchor-locked neighbor feathering (`Bridge Ease` / `Taubin Relax`), multi-island isolation, tangent restore, `FCurveFeatherStrategy` preview/cancel, dynamic Mouse Wheel range adjustment, and `InteractionSession` wheel routing. |
 | `test_fcurve_brush.py` | FCurve Smooth Brush 2D/1D falloff, `Lock Selected` protection, $\Delta t$ weighting, `MiddleButton`/`F`/`A` framing/edge-control zoom pass-through, span-change transform recapture, surface reacquisition on wrapper invalidation, and per-stroke undo. |
 | `test_fcurve_grab_brush.py` | FCurve Grab Brush falloff profiles (`Smooth`/`Sphere`/`Linear`/`Sharp`), stroke-start weight capture including endpoints, Free 2D dragging with live `X`/`Y` axis locks, `Shift` `0.25x` precision, two-pass monotonic dense-curve time clamp, collision-free directional `KeySetTime` with selection restore, `Esc`/`RMB` stroke cancel, `Tab`/`G`/`S` Grab↔Smooth handoff, pass-through, and surface reacquisition. |
-| `test_fcurve_toolbar.py` | Manager-owned FCurves `...` toolbar attachment on `FCurvePropertyView`, settings persistence, quick dispatch, and cleanup. |
+| `test_fcurve_toolbar.py` | Manager-owned FCurves `...` toolbar attachment on `FCurvePropertyView`, host-scoped refresh filtering, settings persistence, quick dispatch, and cleanup. |
 | `test_fcurve_flatten.py` | Bipolar `Shift+V` FCurve key flattening & `Tab`-switched `Match Edge` mode (`-100%` First Key to `+100%` Last Key), inner-tangent flattening & partial-tangent blending (`T`) with outer-handle preservation, Wheel tension control, lossless `0%`/cancel/switch restore, `InputRouter` context gating, and Blender Breakdown slider overlay rendering. |
 | `test_exact_layer_bake.py` | 4-point cubic Hermite derivative solver, stepped/constant detection, Euler unrolling, multi-layer merge/non-destructive bake, and player-state restoration. |
 | `test_selected_key_tangents_menu.py` | Selected key tangent/handle type menu UI and dispatch (requires PySide / `mobupy.exe`). |
@@ -134,7 +134,8 @@ zoom.
 | `test_save_options_templates.py` | FBX export save-options dialog templates and Qt UI controls (requires PySide / `mobupy.exe`). |
 | `test_fast_render_feature.py` | Catalog ID and invocation forwarding. |
 | `test_full_body_picker.py` | Current-transport bake period, `Unroll` default rotation filter, `Exact Bake Layers` button and `...` toggles, per-destination plot settings, selected character-extension scope, stable manager dispatch, picker catalog integration, RMB popup critical-path regressions, and coalesced slider evaluation lifecycle. |
-| `test_viewer_toolbar.py` | Viewer toolbar placement, delayed creation, rebuild, keyboard-focus safety, dispatch, cleanup. |
+| `test_viewer_toolbar.py` | Viewer toolbar placement, host-scoped refresh filtering, delayed creation, rebuild, keyboard-focus safety, dispatch, cleanup. |
+| `test_story_toolbar.py` | Story toolbar closed-panel right-click/key-release no-scan guard, host-scoped fast-path refresh, selection state updates, and cleanup. |
 | `test_motion_blender_menu.py` | Native top-bar MotionBlender menu registration via `FBMenuManager().InsertBefore(None, "Help", ...)` and cleanup. |
 | `test_codex_bridge.py` | Badge lifecycle, command execution/result, status stop, legacy retirement. |
 | `test_antigravity_bridge.py` | Antigravity badge lifecycle, main-thread execution, `stop()` command handling, viewport capture, scene introspection helpers, and client SDK integration. |
@@ -154,7 +155,7 @@ no dedicated focused offline behavior module:
 - Quick Favorites popup input/focus/dismiss lifecycle;
 - Quick Favorites editor behavior beyond settings normalization;
 - Save Options Templates UI attachment, menu lifecycle, and template actions;
-- Story toolbar/context-menu controller lifecycle.
+- Story context-menu popup lifecycle (Story toolbar attachment, closed-panel guard, and host fast-path are covered offline in `test_story_toolbar.py`).
 
 Do not describe these areas as fully offline-covered. When changing one, add
 focused tests or explicitly document why only live verification is possible.

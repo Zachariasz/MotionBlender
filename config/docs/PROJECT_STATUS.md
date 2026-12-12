@@ -126,7 +126,7 @@ No dedicated focused offline behavior test currently covers:
 - Quick Favorites popup/input lifecycle;
 - Quick Favorites editor UI behavior;
 - Save Options Templates UI/menu lifecycle;
-- Story toolbar/context-menu controller lifecycle;
+- Story context-menu popup lifecycle (toolbar attachment, closed-panel no-scan guard, and host fast-path are covered offline in `tests/test_story_toolbar.py`);
 - native TimeBar internal C++ marquee/range selection state (public SDK limitation in `selection.deselect_all`).
 
 These areas require live checks and should receive focused tests when modified.
@@ -232,6 +232,22 @@ These areas require live checks and should receive focused tests when modified.
   with 496/496 `py` tests, 67/67 `mobupy.exe` PySide6 tests (including new
   regressions in `tests/test_runtime_services.py`), and live MotionBuilder 2026
   `Shift+A` + rename + plot + undo + `FileNew` verification.
+- Toolbar & `UIContextService` lag-fix pass (2026-12-13): scoped
+  `ViewerToolbarController` (`viewer/toolbar.py`), `FCurvesToolbarController`
+  (`fcurves/toolbar.py`), and `StoryToolbarController` (`story/toolbar.py`)
+  event handling to related hosts with 45 ms debouncing, 0.5 s unattached scan
+  cooldowns, known-host fast-path scanning, layout/state memoization, and a
+  closed-panel Story right-click/key-release no-scan guard (eliminating ~70-85 ms
+  `topLevelWidgets()` scans per controller on unrelated UI events); updated
+  `UIContextService` (`runtime.py`) to avoid duplicate `classify()`/`_canonical_surface()`
+  calls on `MouseMove`, prune deleted `QWidget` wrappers from `_mouse_tracking`
+  and `_surface_cache`, add a 0.2 s `_canonical_surface` miss cooldown, and cache
+  `_ignored_types_fast` in `EventFilter`. Added `tests/test_story_toolbar.py`
+  and regression tests in `tests/test_viewer_toolbar.py`,
+  `tests/test_fcurve_toolbar.py`, and `tests/test_runtime_services.py`.
+  Verified via `compileall`, 652/652 `py` tests (32 PySide-only skipped), and
+  40/40 targeted PySide6 tests in `mobupy.exe` (live MotionBuilder verification
+  pending application restart).
 - Local documentation links must be verified after all edits.
 
 Do not infer that code tests passed from this documentation pass.
