@@ -14,7 +14,7 @@ STARTUP_ROOT = os.path.abspath(
 class CatalogTests(unittest.TestCase):
     def test_expected_coverage_and_unique_ids(self):
         files = [path for feature in FEATURES for path in feature.files]
-        self.assertEqual(83, len(FEATURES))
+        self.assertEqual(84, len(FEATURES))
         self.assertEqual(56, len(files))
         self.assertEqual(56, len(set(files)))
         self.assertEqual(38, sum(path.startswith("custom/") for path in files))
@@ -695,6 +695,21 @@ class CatalogTests(unittest.TestCase):
         self.assertIn(
             "mobu_tools_manager/motion_path/foot_pin_math.py",
             foot_pin.implementation_files,
+        )
+        rot_path = FEATURE_BY_ID["viewer.rotation_motion_path"]
+        self.assertTrue(rot_path.uses_native)
+        self.assertEqual("Transform", rot_path.category)
+        self.assertEqual("tool", rot_path.kind)
+        self.assertEqual("show", rot_path.entrypoint)
+        self.assertEqual("close", rot_path.stop_entrypoint)
+        self.assertIsNone(rot_path.action_slot)
+        self.assertIn(
+            "mobu_tools_manager/rotation_path/controller.py",
+            rot_path.implementation_files,
+        )
+        self.assertIn(
+            "mobu_tools_manager/rotation_path/math_ops.py",
+            rot_path.implementation_files,
         )
         mp_time_offset = FEATURE_BY_ID["viewer.motion_path_time_offset"]
         self.assertTrue(mp_time_offset.uses_native)

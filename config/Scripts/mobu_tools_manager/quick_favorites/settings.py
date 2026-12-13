@@ -31,11 +31,12 @@ VIEWER_MOTION_PATH_SMOOTH_BRUSH_FEATURE_ID = "viewer.motion_path_smooth_brush"
 VIEWER_MOTION_PATH_GRAB_BRUSH_FEATURE_ID = "viewer.motion_path_grab_brush"
 VIEWER_MOTION_PATH_TIME_OFFSET_FEATURE_ID = "viewer.motion_path_time_offset"
 VIEWER_FOOT_PIN_FEATURE_ID = "viewer.foot_pin"
+VIEWER_ROTATION_MOTION_PATH_FEATURE_ID = "viewer.rotation_motion_path"
 TIMELINE_MARKER_LABELS_FEATURE_ID = "animation.timeline_marker_labels"
 TIMELINE_ALT_RANGE_FEATURE_ID = "animation.timeline_toggle_alt_range"
 FIND_IN_HIERARCHY_FEATURE_ID = "objects.find_in_hierarchy"
 LEGACY_FCURVE_ADD_KEY_ACTION = "action.fcurve.insert_key"
-SETTINGS_VERSION = 13
+SETTINGS_VERSION = 14
 
 
 DEFAULT_CONTEXTS = {
@@ -91,6 +92,11 @@ DEFAULT_CONTEXTS = {
             "kind": "feature",
             "label": "3D Foot Pin",
             "target": VIEWER_FOOT_PIN_FEATURE_ID,
+        },
+        {
+            "kind": "feature",
+            "label": "Rotation Motion Path",
+            "target": VIEWER_ROTATION_MOTION_PATH_FEATURE_ID,
         },
     ],
     CONTEXT_FCURVES: [
@@ -180,6 +186,11 @@ DEFAULT_CONTEXTS = {
             "kind": "feature",
             "label": "3D Foot Pin",
             "target": VIEWER_FOOT_PIN_FEATURE_ID,
+        },
+        {
+            "kind": "feature",
+            "label": "Rotation Motion Path",
+            "target": VIEWER_ROTATION_MOTION_PATH_FEATURE_ID,
         },
     ],
     CONTEXT_TIMELINE: [
@@ -415,6 +426,18 @@ def _migrate_viewer_entries(entries, incoming_version=0):
                 "kind": "feature",
                 "label": "3D Foot Pin",
                 "target": VIEWER_FOOT_PIN_FEATURE_ID,
+            }
+        )
+    if incoming_version < 14 and not any(
+        entry.get("kind") == "feature"
+        and entry.get("target") == VIEWER_ROTATION_MOTION_PATH_FEATURE_ID
+        for entry in entries
+    ):
+        entries.append(
+            {
+                "kind": "feature",
+                "label": "Rotation Motion Path",
+                "target": VIEWER_ROTATION_MOTION_PATH_FEATURE_ID,
             }
         )
     return entries

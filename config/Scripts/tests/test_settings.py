@@ -296,6 +296,11 @@ class SettingsTests(unittest.TestCase):
                     "label": "3D Foot Pin",
                     "target": "viewer.foot_pin",
                 },
+                {
+                    "kind": "feature",
+                    "label": "Rotation Motion Path",
+                    "target": "viewer.rotation_motion_path",
+                },
             ],
             values["contexts"]["viewer"],
         )
@@ -395,7 +400,7 @@ class SettingsTests(unittest.TestCase):
             }
         )
         viewer = migrated["contexts"]["viewer"]
-        self.assertEqual(13, migrated["version"])
+        self.assertEqual(14, migrated["version"])
         self.assertEqual("objects.find_in_hierarchy", viewer[1]["target"])
         self.assertIn(
             "fcurves.contact_lock",
@@ -509,10 +514,18 @@ class SettingsTests(unittest.TestCase):
                 if entry["kind"] == "feature"
             ],
         )
+        self.assertIn(
+            "viewer.rotation_motion_path",
+            [
+                entry["target"]
+                for entry in viewer
+                if entry["kind"] == "feature"
+            ],
+        )
 
         removed = validate_quick_favorites_settings(
             {
-                "version": 13,
+                "version": 14,
                 "contexts": {
                     "viewer": viewer[:1],
                     "timeline": [],
@@ -532,7 +545,7 @@ class SettingsTests(unittest.TestCase):
             def __init__(self):
                 self.data = {
                     "quick_favorites": {
-                        "version": 13,
+                        "version": 14,
                         "contexts": {"viewer": []},
                     }
                 }
@@ -548,7 +561,7 @@ class SettingsTests(unittest.TestCase):
             {"contexts": {"viewer": []}}
         )
 
-        self.assertEqual(13, updated["version"])
+        self.assertEqual(14, updated["version"])
         self.assertEqual([], updated["contexts"]["viewer"])
         self.assertTrue(manager.settings.saved)
 

@@ -3634,6 +3634,10 @@ class CommandContext(object):
         return dict(self._runtime.motion_path_time_offset_settings)
 
     @property
+    def rotation_path_settings(self):
+        return dict(self._runtime.rotation_path_settings)
+
+    @property
     def interactions(self):
         return self._runtime.interactions
 
@@ -3706,6 +3710,7 @@ class RuntimeServices(object):
         fcurves_settings=None,
         motion_path_settings=None,
         motion_path_time_offset_settings=None,
+        rotation_path_settings=None,
     ):
         import pyfbsdk as sdk
         from .fcurves.settings import validate_fcurves_settings
@@ -3717,6 +3722,7 @@ class RuntimeServices(object):
             validate_motion_path_time_offset_settings,
         )
         from .object_transforms.hik import HIKIndex
+        from .rotation_path.settings import validate_rotation_path_settings
         from .story.settings import validate_story_settings
 
         self.sdk = sdk
@@ -3731,6 +3737,9 @@ class RuntimeServices(object):
             validate_motion_path_time_offset_settings(
                 motion_path_time_offset_settings
             )
+        )
+        self.rotation_path_settings = validate_rotation_path_settings(
+            rotation_path_settings
         )
         self.system = sdk.FBSystem()
         self.application = sdk.FBApplication()

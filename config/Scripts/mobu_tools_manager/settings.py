@@ -25,6 +25,10 @@ from .quick_favorites.settings import (
     DEFAULTS as QUICK_FAVORITES_DEFAULTS,
     validate_quick_favorites_settings,
 )
+from .rotation_path.settings import (
+    DEFAULTS as ROTATION_PATH_DEFAULTS,
+    validate_rotation_path_settings,
+)
 from .story.settings import DEFAULTS as STORY_DEFAULTS
 
 
@@ -52,6 +56,9 @@ class SettingsStore(object):
             "motion_path": validate_motion_path_settings(MOTION_PATH_DEFAULTS),
             "motion_path_time_offset": validate_motion_path_time_offset_settings(
                 MOTION_PATH_TIME_OFFSET_DEFAULTS
+            ),
+            "rotation_path": validate_rotation_path_settings(
+                ROTATION_PATH_DEFAULTS
             ),
             "quick_favorites": validate_quick_favorites_settings(
                 QUICK_FAVORITES_DEFAULTS
@@ -107,6 +114,14 @@ class SettingsStore(object):
                     validate_motion_path_time_offset_settings(
                         MOTION_PATH_TIME_OFFSET_DEFAULTS
                     )
+                )
+            try:
+                merged["rotation_path"] = validate_rotation_path_settings(
+                    merged.get("rotation_path")
+                )
+            except Exception:
+                merged["rotation_path"] = validate_rotation_path_settings(
+                    ROTATION_PATH_DEFAULTS
                 )
             merged["quick_favorites"] = validate_quick_favorites_settings(
                 merged.get("quick_favorites")

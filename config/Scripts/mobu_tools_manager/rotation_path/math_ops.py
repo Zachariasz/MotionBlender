@@ -1,0 +1,829 @@
+"""Pure 3D rotation path geometry, SO(3) orthonormalization, and heatmap math."""
+
+from __future__ import absolute_import
+
+import math
+
+
+EPSILON = 1e-8
+DEFAULT_BONE_LENGTH = 15.0
+MIN_BONE_LENGTH = 2.0
+DEFAULT_SPEED_MAX_DEG = 15.0
+
+IDENTITY_MAT3 = (
+    (1.0, 0.0, 0.0),
+    (0.0, 1.0, 0.0),
+    (0.0, 0.0, 1.0),
+)
+
+AXIS_VECTORS = {
+    "x": (1.0, 0.0, 0.0),
+    "y": (0.0, 1.0, 0.0),
+    "z": (0.0, 0.0, 1.0),
+    "-x": (-1.0, 0.0, 0.0),
+    "-y": (0.0, -1.0, 0.0),
+    "-z": (0.0, 0.0, -1.0),
+}
+
+TRACK_PALETTE = (
+    (80, 215, 255, 235),   # Cyan
+    (255, 165, 80, 235),   # Amber
+    (165, 140, 255, 235),  # Violet
+    (95, 235, 165, 235),   # Mint
+    (255, 130, 185, 235),  # Rose
+    (225, 215, 110, 235),  # Sand
+)
+
+
+def clamp(value, lo, hi):
+    if value < lo:
+        return lo
+    if value > hi:
+        return hi
+    return value
+
+
+def vec_add(a, b):
+    return (a[0] + b[0], a[1] + b[1], a[2] + b[2])
+
+
+def vec_sub(a, b):
+    return (a[0] - b[0], a[1] - b[1], a[2] - b[2])
+
+
+def vec_scale(v, scalar):
+    s = float(scalar)
+    return (v[0] * s, v[1] * s, v[2] * s)
+
+
+def vec_dot(a, b):
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+
+
+def vec_cross(a, b):
+    return (
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    )
+
+
+def vec_len(v):
+    return math.sqrt(max(0.0, vec_dot(v, v)))
+
+
+def vec_norm(v, fallback=(1.0, 0.0, 0.0)):
+    mag = vec_len(v)
+    if mag <= EPSILON:
+        return tuple(float(c) for c in fallback)
+    inv = 1.0 / mag
+    return (v[0] * inv, v[1] * inv, v[2] * inv)
+
+
+def mat3_mul_vec(m, v):
+    return (
+        m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
+        m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
+        m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2],
+    )
+
+
+def mat3_transpose(m):
+    return (
+        (m[0][0], m[1][0], m[2][0]),
+        (m[0][1], m[1][1], m[2][1]),
+        (m[0][2], m[1][2], m[2][2]),
+    )
+
+
+def mat3_mul(a, b):
+    return (
+        (
+            a[0][0] * b[0][0] + a[0][1] * b[1][0] + a[0][2] * b[2][0],
+            a[0][0] * b[0][1] + a[0][1] * b[1][1] + a[0][2] * b[2][1],
+            a[0][0] * b[0][2] + a[0][1] * b[1][2] + a[0][2] * b[2][2],
+        ),
+        (
+            a[1][0] * b[0][0] + a[1][1] * b[1][0] + a[1][2] * b[2][0],
+            a[1][0] * b[0][1] + a[1][1] * b[1][1] + a[1][2] * b[2][1],
+            a[1][0] * b[0][2] + a[1][1] * b[1][2] + a[1][2] * b[2][2],
+        ),
+        (
+            a[2][0] * b[0][0] + a[2][1] * b[1][0] + a[2][2] * b[2][0],
+            a[2][0] * b[0][1] + a[2][1] * b[1][1] + a[2][2] * b[2][1],
+            a[2][0] * b[0][2] + a[2][1] * b[1][2] + a[2][2] * b[2][2],
+        ),
+    )
+
+
+def orthonormalize_mat3(mat3):
+    """Extract a clean right-handed rotation matrix in SO(3) from a 3x3 matrix.
+
+    Columns correspond to local X, Y, Z axes in world space (matching
+    ``contact_lock._fbmatrix_to_mat3_and_pos``).
+    """
+    if mat3 is None:
+        return IDENTITY_MAT3
+    try:
+        col_x = (float(mat3[0][0]), float(mat3[1][0]), float(mat3[2][0]))
+        col_y = (float(mat3[0][1]), float(mat3[1][1]), float(mat3[2][1]))
+        col_z = (float(mat3[0][2]), float(mat3[1][2]), float(mat3[2][2]))
+    except (TypeError, ValueError, IndexError):
+        return IDENTITY_MAT3
+
+    if vec_len(col_x) <= EPSILON:
+        return IDENTITY_MAT3
+    ux = vec_norm(col_x, (1.0, 0.0, 0.0))
+
+    proj_y = vec_sub(col_y, vec_scale(ux, vec_dot(col_y, ux)))
+    if vec_len(proj_y) <= EPSILON:
+        # Degenerate Y column: choose a stable perpendicular vector.
+        ref = (0.0, 1.0, 0.0) if abs(ux[1]) < 0.9 else (0.0, 0.0, 1.0)
+        proj_y = vec_sub(ref, vec_scale(ux, vec_dot(ref, ux)))
+    uy = vec_norm(proj_y, (0.0, 1.0, 0.0))
+
+    uz = vec_norm(vec_cross(ux, uy), (0.0, 0.0, 1.0))
+    # Preserve right-handed SO(3) basis even if input had negative scale.
+    if vec_dot(uz, col_z) < 0.0:
+        # Flip uy instead of creating a reflection (det = +1).
+        uy = vec_scale(uy, -1.0)
+        uz = vec_scale(uz, -1.0)
+
+    return (
+        (ux[0], uy[0], uz[0]),
+        (ux[1], uy[1], uz[1]),
+        (ux[2], uy[2], uz[2]),
+    )
+
+
+def choose_perpendicular_axis(aim_vec):
+    """Return a clean unit vector perpendicular to ``aim_vec`` for ribbon wings."""
+    aim = vec_norm(aim_vec, (1.0, 0.0, 0.0))
+    # Pick the canonical basis axis most orthogonal to aim.
+    best_ref = (0.0, 1.0, 0.0)
+    best_abs_dot = 2.0
+    for candidate in ((0.0, 1.0, 0.0), (0.0, 0.0, 1.0), (1.0, 0.0, 0.0)):
+        d = abs(vec_dot(aim, candidate))
+        if d < best_abs_dot:
+            best_abs_dot = d
+            best_ref = candidate
+    perp = vec_sub(best_ref, vec_scale(aim, vec_dot(best_ref, aim)))
+    return vec_norm(perp, (0.0, 1.0, 0.0))
+
+
+def detect_bone_aim_and_up(
+    child_local_offset=None,
+    aim_axis="auto",
+    default_length=DEFAULT_BONE_LENGTH,
+):
+    """Determine ``(aim_unit, up_unit, base_length)`` in the bone's local space.
+
+    When ``aim_axis == 'auto'`` and a valid ``child_local_offset`` is provided,
+    uses the direction and distance to the child joint as the bone tip vector.
+    """
+    base_len = max(MIN_BONE_LENGTH, float(default_length))
+    normalized_setting = str(aim_axis or "auto").strip().lower()
+
+    child_len = 0.0
+    if child_local_offset is not None:
+        try:
+            offset = (
+                float(child_local_offset[0]),
+                float(child_local_offset[1]),
+                float(child_local_offset[2]),
+            )
+            child_len = vec_len(offset)
+        except (TypeError, ValueError, IndexError):
+            offset = None
+            child_len = 0.0
+    else:
+        offset = None
+
+    if child_len >= MIN_BONE_LENGTH:
+        base_len = child_len
+
+    if normalized_setting == "auto":
+        if offset is not None and child_len > EPSILON:
+            aim_unit = vec_norm(offset, (1.0, 0.0, 0.0))
+        else:
+            aim_unit = (1.0, 0.0, 0.0)
+    else:
+        aim_unit = AXIS_VECTORS.get(normalized_setting, (1.0, 0.0, 0.0))
+
+    up_unit = choose_perpendicular_axis(aim_unit)
+    return aim_unit, up_unit, float(base_len)
+
+
+def geodesic_angle_deg(r0, r1):
+    """Return shortest SO(3) rotation angle in degrees between two 3x3 rotations.
+
+    Immune to Euler angle wrapping and gimbal lock artifacts.
+    """
+    # trace(R0^T * R1) = Frobenius inner product sum_ij R0[i][j] * R1[i][j]
+    trace_val = (
+        r0[0][0] * r1[0][0] + r0[0][1] * r1[0][1] + r0[0][2] * r1[0][2]
+        + r0[1][0] * r1[1][0] + r0[1][1] * r1[1][1] + r0[1][2] * r1[1][2]
+        + r0[2][0] * r1[2][0] + r0[2][1] * r1[2][1] + r0[2][2] * r1[2][2]
+    )
+    cos_theta = clamp((trace_val - 1.0) * 0.5, -1.0, 1.0)
+    return math.degrees(math.acos(cos_theta))
+
+
+def angular_speed_color(speed_deg, max_ref_deg=DEFAULT_SPEED_MAX_DEG, alpha=235):
+    """Map angular speed (deg/frame) to a readable cyan -> gold -> red RGBA."""
+    ref = max(1.0, float(max_ref_deg))
+    t = clamp(float(speed_deg) / ref, 0.0, 1.0)
+    if t <= 0.5:
+        u = t * 2.0
+        # Cyan (70, 210, 255) -> Warm Yellow (255, 215, 70)
+        r = int(round(70 + (255 - 70) * u))
+        g = int(round(210 + (215 - 210) * u))
+        b = int(round(255 + (70 - 255) * u))
+    else:
+        u = (t - 0.5) * 2.0
+        # Warm Yellow (255, 215, 70) -> Pop Red (255, 55, 55)
+        r = 255
+        g = int(round(215 + (55 - 215) * u))
+        b = int(round(70 + (55 - 70) * u))
+    return (r, g, b, int(clamp(alpha, 0, 255)))
+
+
+def find_nearest_sample_index(sample_times, target_ticks):
+    """Return index in sorted ``sample_times`` closest to ``target_ticks``."""
+    if not sample_times:
+        return 0
+    if target_ticks is None:
+        return 0
+    t = int(target_ticks)
+    lo = 0
+    hi = len(sample_times) - 1
+    if t <= sample_times[0]:
+        return 0
+    if t >= sample_times[hi]:
+        return hi
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        mv = sample_times[mid]
+        if mv == t:
+            return mid
+        if mv < t:
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    # lo is first > t, hi is last < t
+    if abs(sample_times[lo] - t) < abs(t - sample_times[hi]):
+        return lo
+    return hi
+
+
+def compute_rotation_geometry(
+    world_positions,
+    world_rotations,
+    parent_rotations=None,
+    space_mode="world",
+    current_index=0,
+    aim_vec=(1.0, 0.0, 0.0),
+    up_vec=(0.0, 1.0, 0.0),
+    length=DEFAULT_BONE_LENGTH,
+    ribbon_width_ratio=0.22,
+    triad_scale=0.35,
+):
+    """Build 3D visualization primitives for a bone's sampled rotation track.
+
+    Args:
+        world_positions: sequence of ``(x, y, z)`` world pivot positions.
+        world_rotations: sequence of orthonormal 3x3 world rotation matrices.
+        parent_rotations: optional sequence of orthonormal 3x3 parent rotation
+            matrices (used when ``space_mode == 'local'``).
+        space_mode: ``'world'`` | ``'pivot'`` | ``'local'``.
+        current_index: sample index corresponding to the current playhead.
+        aim_vec: unit local vector pointing along the bone / tip arrow.
+        up_vec: unit local vector perpendicular to ``aim_vec`` for twist wings.
+        length: world-space length of the tip arm / sphere radius.
+        ribbon_width_ratio: half-width of the twist ribbon relative to ``length``.
+        triad_scale: length of mini-triad axes relative to ``length``.
+
+    Returns:
+        dict with keys:
+          ``anchors``, ``tip_points``, ``ribbon_left``, ``ribbon_right``,
+          ``triads`` (list of ``(origin, x_end, y_end, z_end)``),
+          ``axis_trails`` (``{"x": [...], "y": [...], "z": [...]}``),
+          ``angular_speeds_deg`` (per-sample geodesic delta in degrees),
+          ``effective_rotations``.
+    """
+    count = min(len(world_positions), len(world_rotations))
+    if count == 0:
+        return {
+            "anchors": (),
+            "tip_points": (),
+            "ribbon_left": (),
+            "ribbon_right": (),
+            "triads": (),
+            "axis_trails": {"x": (), "y": (), "z": ()},
+            "angular_speeds_deg": (),
+            "effective_rotations": (),
+        }
+
+    cur_idx = int(clamp(current_index, 0, count - 1))
+    mode = str(space_mode or "world").strip().lower()
+    arm_len = max(MIN_BONE_LENGTH * 0.25, float(length))
+    wing_half = max(0.25, arm_len * float(ribbon_width_ratio))
+    triad_len = max(0.5, arm_len * float(triad_scale))
+
+    anchor_now = tuple(float(c) for c in world_positions[cur_idx])
+    has_parents = (
+        parent_rotations is not None and len(parent_rotations) >= count
+    )
+    parent_now = (
+        parent_rotations[cur_idx]
+        if (has_parents and parent_rotations[cur_idx] is not None)
+        else IDENTITY_MAT3
+    )
+
+    anchors = []
+    effective_rots = []
+    tip_points = []
+    ribbon_left = []
+    ribbon_right = []
+    triads = []
+    trail_x = []
+    trail_y = []
+    trail_z = []
+
+    for i in range(count):
+        r_world = world_rotations[i]
+        if mode == "world":
+            anchor = tuple(float(c) for c in world_positions[i])
+            r_eff = r_world
+        elif mode == "pivot":
+            anchor = anchor_now
+            r_eff = r_world
+        elif mode == "local":
+            anchor = anchor_now
+            if has_parents and parent_rotations[i] is not None:
+                r_local = mat3_mul(mat3_transpose(parent_rotations[i]), r_world)
+                r_eff = mat3_mul(parent_now, r_local)
+            else:
+                r_eff = r_world
+        else:
+            anchor = tuple(float(c) for c in world_positions[i])
+            r_eff = r_world
+
+        anchors.append(anchor)
+        effective_rots.append(r_eff)
+
+        aim_w = mat3_mul_vec(r_eff, aim_vec)
+        up_w = mat3_mul_vec(r_eff, up_vec)
+
+        tip = vec_add(anchor, vec_scale(aim_w, arm_len))
+        wing_vec = vec_scale(up_w, wing_half)
+        tip_points.append(tip)
+        ribbon_left.append(vec_add(tip, wing_vec))
+        ribbon_right.append(vec_sub(tip, wing_vec))
+
+        ax_x = (r_eff[0][0], r_eff[1][0], r_eff[2][0])
+        ax_y = (r_eff[0][1], r_eff[1][1], r_eff[2][1])
+        ax_z = (r_eff[0][2], r_eff[1][2], r_eff[2][2])
+
+        # Mini-triad sits at tip in world mode (so it tracks along the arc) or
+        # at the anchor in pivot/local? Putting triads at the tip in ALL modes
+        # keeps every frame's orientation spatially separated along the arc!
+        triad_origin = tip
+        triads.append(
+            (
+                triad_origin,
+                vec_add(triad_origin, vec_scale(ax_x, triad_len)),
+                vec_add(triad_origin, vec_scale(ax_y, triad_len)),
+                vec_add(triad_origin, vec_scale(ax_z, triad_len)),
+            )
+        )
+
+        trail_x.append(vec_add(anchor, vec_scale(ax_x, arm_len)))
+        trail_y.append(vec_add(anchor, vec_scale(ax_y, arm_len)))
+        trail_z.append(vec_add(anchor, vec_scale(ax_z, arm_len)))
+
+    # Geodesic angular speed per segment (deg/sample, duplicated on final sample)
+    speeds = []
+    for i in range(count):
+        if i + 1 < count:
+            speeds.append(
+                geodesic_angle_deg(effective_rots[i], effective_rots[i + 1])
+            )
+        elif speeds:
+            speeds.append(speeds[-1])
+        else:
+            speeds.append(0.0)
+
+    return {
+        "anchors": tuple(anchors),
+        "tip_points": tuple(tip_points),
+        "ribbon_left": tuple(ribbon_left),
+        "ribbon_right": tuple(ribbon_right),
+        "triads": tuple(triads),
+        "axis_trails": {
+            "x": tuple(trail_x),
+            "y": tuple(trail_y),
+            "z": tuple(trail_z),
+        },
+        "angular_speeds_deg": tuple(speeds),
+        "effective_rotations": tuple(effective_rots),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Euler <-> SO(3), Quaternion SLERP, Swing/Twist deltas & Brush weights
+# ---------------------------------------------------------------------------
+
+EULER_ORDERS = ("XYZ", "XZY", "YXZ", "YZX", "ZXY", "ZYX")
+
+
+def _single_axis_rot(axis_char, rad):
+    c, s = math.cos(rad), math.sin(rad)
+    if axis_char == "X":
+        return (
+            (1.0, 0.0, 0.0),
+            (0.0, c, -s),
+            (0.0, s, c),
+        )
+    if axis_char == "Y":
+        return (
+            (c, 0.0, s),
+            (0.0, 1.0, 0.0),
+            (-s, 0.0, c),
+        )
+    return (
+        (c, -s, 0.0),
+        (s, c, 0.0),
+        (0.0, 0.0, 1.0),
+    )
+
+
+def normalize_rotation_order(order_value):
+    """Normalize MotionBuilder RotationOrder enum/string to 3-letter code."""
+    if order_value is None:
+        return "XYZ"
+    s = str(order_value).upper()
+    for code in EULER_ORDERS:
+        if s.endswith(code):
+            return code
+    return "XYZ"
+
+
+def euler_to_mat3(deg_xyz, order="XYZ"):
+    """Convert Euler angles (rx, ry, rz) in degrees to a 3x3 rotation matrix.
+
+    Matches MotionBuilder's column-vector extrinsic convention:
+    ``order = 'ABC'`` applies A first, then B, then C: ``R = R_C * R_B * R_A``.
+    """
+    code = normalize_rotation_order(order)
+    axis_idx = {"X": 0, "Y": 1, "Z": 2}
+    r_a = _single_axis_rot(code[0], math.radians(float(deg_xyz[axis_idx[code[0]]])))
+    r_b = _single_axis_rot(code[1], math.radians(float(deg_xyz[axis_idx[code[1]]])))
+    r_c = _single_axis_rot(code[2], math.radians(float(deg_xyz[axis_idx[code[2]]])))
+    return mat3_mul(r_c, mat3_mul(r_b, r_a))
+
+
+def unwrap_euler_deg(ref_deg, cur_deg):
+    """Shift ``cur_deg`` by multiples of 360 to lie within +-180 of ``ref_deg``."""
+    delta = (float(cur_deg) - float(ref_deg) + 180.0) % 360.0 - 180.0
+    return float(ref_deg) + delta
+
+
+def _mat3_to_euler_branches(m, code):
+    """Return the two equivalent (a, b, c) degree branches for extrinsic ``code``."""
+    # Extrinsic order ABC corresponds to intrinsic CBA.
+    # Use parity of permutation (A, B, C):
+    # Even permutations: XYZ, YZX, ZXY -> parity +1
+    # Odd permutations:  XZY, YXZ, ZYX -> parity -1
+    idx = {"X": 0, "Y": 1, "Z": 2}
+    i, j, k = idx[code[0]], idx[code[1]], idx[code[2]]
+    parity = 1 if code in ("XYZ", "YZX", "ZXY") else -1
+
+    # R = R_k(c) * R_j(b) * R_i(a)
+    # In column-vector form, element R[k][i] = -parity * sin(b)
+    sin_b = clamp(-parity * float(m[k][i]), -1.0, 1.0)
+    b1 = math.asin(sin_b)
+    cos_b = math.cos(b1)
+
+    if abs(cos_b) > 1e-6:
+        if parity > 0:
+            a1 = math.atan2(float(m[k][j]), float(m[k][k]))
+            c1 = math.atan2(float(m[j][i]), float(m[i][i]))
+        else:
+            a1 = math.atan2(-float(m[k][j]), float(m[k][k]))
+            c1 = math.atan2(-float(m[j][i]), float(m[i][i]))
+        b2 = math.pi - b1
+        a2 = a1 + math.pi
+        c2 = c1 + math.pi
+        branches = ((a1, b1, c1), (a2, b2, c2))
+    else:
+        # Gimbal lock: cos(b) ~ 0 -> combine a and c into a
+        b1 = (math.pi * 0.5) if sin_b > 0.0 else (-math.pi * 0.5)
+        if parity > 0:
+            if sin_b > 0.0:
+                a1 = math.atan2(float(m[i][j]), float(m[j][j]))
+            else:
+                a1 = math.atan2(-float(m[i][j]), float(m[j][j]))
+        else:
+            if sin_b > 0.0:
+                a1 = math.atan2(-float(m[i][j]), float(m[j][j]))
+            else:
+                a1 = math.atan2(float(m[i][j]), float(m[j][j]))
+        c1 = 0.0
+        branches = ((a1, b1, c1),)
+
+    out = []
+    for a, b, c in branches:
+        vec = [0.0, 0.0, 0.0]
+        vec[i] = math.degrees(a)
+        vec[j] = math.degrees(b)
+        vec[k] = math.degrees(c)
+        out.append((vec[0], vec[1], vec[2]))
+    return tuple(out)
+
+
+def mat3_to_euler(mat3, order="XYZ", reference_deg=None):
+    """Convert 3x3 rotation matrix to (rx, ry, rz) degrees with branch-continuous unwrap."""
+    code = normalize_rotation_order(order)
+    m = orthonormalize_mat3(mat3)
+    candidates = _mat3_to_euler_branches(m, code)
+    if reference_deg is None:
+        return candidates[0]
+
+    ref = (
+        float(reference_deg[0]),
+        float(reference_deg[1]),
+        float(reference_deg[2]),
+    )
+    best = None
+    best_cost = None
+    for cand in candidates:
+        unwrapped = (
+            unwrap_euler_deg(ref[0], cand[0]),
+            unwrap_euler_deg(ref[1], cand[1]),
+            unwrap_euler_deg(ref[2], cand[2]),
+        )
+        cost = (
+            abs(unwrapped[0] - ref[0])
+            + abs(unwrapped[1] - ref[1])
+            + abs(unwrapped[2] - ref[2])
+        )
+        if best is None or cost < best_cost:
+            best = unwrapped
+            best_cost = cost
+    return best
+
+
+def axis_angle_mat3(axis, angle_deg):
+    """Return 3x3 rotation matrix around ``axis`` by ``angle_deg`` degrees."""
+    ux, uy, uz = vec_norm(axis, (1.0, 0.0, 0.0))
+    rad = math.radians(float(angle_deg))
+    c = math.cos(rad)
+    s = math.sin(rad)
+    t = 1.0 - c
+    return (
+        (c + ux * ux * t, ux * uy * t - uz * s, ux * uz * t + uy * s),
+        (uy * ux * t + uz * s, c + uy * uy * t, uy * uz * t - ux * s),
+        (uz * ux * t - uy * s, uz * uy * t + ux * s, c + uz * uz * t),
+    )
+
+
+def swing_delta_mat3(from_vec, to_vec):
+    """Return shortest-arc 3x3 rotation matrix aligning ``from_vec`` to ``to_vec``."""
+    u = vec_norm(from_vec, (1.0, 0.0, 0.0))
+    v = vec_norm(to_vec, u)
+    d = clamp(vec_dot(u, v), -1.0, 1.0)
+    if d > 1.0 - 1e-7:
+        return IDENTITY_MAT3
+    if d < -1.0 + 1e-6:
+        perp = choose_perpendicular_axis(u)
+        return axis_angle_mat3(perp, 180.0)
+    axis = vec_cross(u, v)
+    angle_deg = math.degrees(math.acos(d))
+    return axis_angle_mat3(axis, angle_deg)
+
+
+def mat3_to_quat(m):
+    """Convert orthonormal 3x3 matrix to normalized (w, x, y, z) quaternion."""
+    trace = m[0][0] + m[1][1] + m[2][2]
+    if trace > 0.0:
+        s = math.sqrt(trace + 1.0) * 2.0
+        q = (
+            0.25 * s,
+            (m[2][1] - m[1][2]) / s,
+            (m[0][2] - m[2][0]) / s,
+            (m[1][0] - m[0][1]) / s,
+        )
+    elif m[0][0] >= m[1][1] and m[0][0] >= m[2][2]:
+        s = math.sqrt(max(EPSILON, 1.0 + m[0][0] - m[1][1] - m[2][2])) * 2.0
+        q = (
+            (m[2][1] - m[1][2]) / s,
+            0.25 * s,
+            (m[0][1] + m[1][0]) / s,
+            (m[0][2] + m[2][0]) / s,
+        )
+    elif m[1][1] >= m[2][2]:
+        s = math.sqrt(max(EPSILON, 1.0 + m[1][1] - m[0][0] - m[2][2])) * 2.0
+        q = (
+            (m[0][2] - m[2][0]) / s,
+            (m[0][1] + m[1][0]) / s,
+            0.25 * s,
+            (m[1][2] + m[2][1]) / s,
+        )
+    else:
+        s = math.sqrt(max(EPSILON, 1.0 + m[2][2] - m[0][0] - m[1][1])) * 2.0
+        q = (
+            (m[1][0] - m[0][1]) / s,
+            (m[0][2] + m[2][0]) / s,
+            (m[1][2] + m[2][1]) / s,
+            0.25 * s,
+        )
+    mag = math.sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3])
+    if mag <= EPSILON:
+        return (1.0, 0.0, 0.0, 0.0)
+    inv = 1.0 / mag
+    return (q[0] * inv, q[1] * inv, q[2] * inv, q[3] * inv)
+
+
+def quat_to_mat3(q):
+    """Convert unit (w, x, y, z) quaternion to 3x3 rotation matrix."""
+    w, x, y, z = q
+    xx, yy, zz = x * x, y * y, z * z
+    xy, xz, yz = x * y, x * z, y * z
+    wx, wy, wz = w * x, w * y, w * z
+    return (
+        (1.0 - 2.0 * (yy + zz), 2.0 * (xy - wz), 2.0 * (xz + wy)),
+        (2.0 * (xy + wz), 1.0 - 2.0 * (xx + zz), 2.0 * (yz - wx)),
+        (2.0 * (xz - wy), 2.0 * (yz + wx), 1.0 - 2.0 * (xx + yy)),
+    )
+
+
+def slerp_quat(q0, q1, alpha):
+    """Shortest-path spherical linear interpolation between two unit quaternions."""
+    t = clamp(float(alpha), 0.0, 1.0)
+    w0, x0, y0, z0 = q0
+    w1, x1, y1, z1 = q1
+    dot = w0 * w1 + x0 * x1 + y0 * y1 + z0 * z1
+    if dot < 0.0:
+        w1, x1, y1, z1 = -w1, -x1, -y1, -z1
+        dot = -dot
+    if dot > 0.9995:
+        out = (
+            w0 + t * (w1 - w0),
+            x0 + t * (x1 - x0),
+            y0 + t * (y1 - y0),
+            z0 + t * (z1 - z0),
+        )
+    else:
+        theta_0 = math.acos(clamp(dot, -1.0, 1.0))
+        theta = theta_0 * t
+        sin_theta = math.sin(theta)
+        sin_theta_0 = math.sin(theta_0)
+        s1 = sin_theta / max(EPSILON, sin_theta_0)
+        s0 = math.cos(theta) - dot * s1
+        out = (
+            s0 * w0 + s1 * w1,
+            s0 * x0 + s1 * x1,
+            s0 * y0 + s1 * y1,
+            s0 * z0 + s1 * z1,
+        )
+    mag = math.sqrt(out[0] * out[0] + out[1] * out[1] + out[2] * out[2] + out[3] * out[3])
+    if mag <= EPSILON:
+        return q0
+    inv = 1.0 / mag
+    return (out[0] * inv, out[1] * inv, out[2] * inv, out[3] * inv)
+
+
+def slerp_mat3(r0, r1, alpha):
+    """Spherical linear interpolation between two 3x3 rotation matrices."""
+    return quat_to_mat3(slerp_quat(mat3_to_quat(r0), mat3_to_quat(r1), alpha))
+
+
+def brush_falloff_weight(dist_px, radius_px, falloff="smooth"):
+    """Evaluate normalized [0, 1] brush falloff at screen distance ``dist_px``."""
+    r = float(radius_px)
+    if r <= 0.0 or dist_px > r:
+        return 0.0
+    u = clamp(float(dist_px) / r, 0.0, 1.0)
+    kind = str(falloff or "smooth").strip().lower()
+    if kind == "linear":
+        return 1.0 - u
+    if kind == "sphere":
+        return math.sqrt(max(0.0, 1.0 - u * u))
+    if kind == "sharp":
+        v = 1.0 - u
+        return v * v
+    # smooth (cosine / C1)
+    return 0.5 * (1.0 + math.cos(math.pi * u))
+
+
+def capture_ribbon_brush_weights(
+    tip_points_world,
+    screen_points,
+    sample_times,
+    locked_mask,
+    local_cursor,
+    radius_px,
+    strength=1.0,
+    falloff="smooth",
+    time_bounds=None,
+    pin_endpoints=False,
+):
+    """Collect per-index brush weights, screen highlights, and weighted 3D centroid."""
+    if local_cursor is None or not screen_points:
+        return {}, (), None
+    cx, cy = float(local_cursor[0]), float(local_cursor[1])
+    rad = float(radius_px)
+    rad_sq = rad * rad
+    count = min(len(tip_points_world), len(screen_points), len(sample_times))
+    weights = {}
+    highlights = []
+    centroid = [0.0, 0.0, 0.0]
+    w_sum = 0.0
+
+    for i in range(count):
+        if pin_endpoints and (i == 0 or i == count - 1):
+            continue
+        if locked_mask is not None and i < len(locked_mask) and locked_mask[i]:
+            continue
+        if time_bounds is not None:
+            t = int(sample_times[i])
+            if t < int(time_bounds[0]) or t > int(time_bounds[1]):
+                continue
+        sp = screen_points[i]
+        if sp is None:
+            continue
+        dx = float(sp[0]) - cx
+        dy = float(sp[1]) - cy
+        d_sq = dx * dx + dy * dy
+        if d_sq > rad_sq:
+            continue
+        w = brush_falloff_weight(math.sqrt(d_sq), rad, falloff=falloff) * float(
+            strength
+        )
+        if w <= 1e-4:
+            continue
+        weights[i] = w
+        highlights.append((float(sp[0]), float(sp[1])))
+        pt = tip_points_world[i]
+        centroid[0] += float(pt[0]) * w
+        centroid[1] += float(pt[1]) * w
+        centroid[2] += float(pt[2]) * w
+        w_sum += w
+
+    if w_sum <= EPSILON:
+        return {}, (), None
+    anchor_world = (
+        centroid[0] / w_sum,
+        centroid[1] / w_sum,
+        centroid[2] / w_sum,
+    )
+    return weights, tuple(highlights), anchor_world
+
+
+def compute_rotation_smooth_step(
+    world_rotations,
+    weights,
+    pin_endpoints=True,
+):
+    """Compute one geodesic quaternion-Laplacian smoothing pass over ``world_rotations``."""
+    count = len(world_rotations)
+    if count < 3 or not weights:
+        return ()
+    quats = [mat3_to_quat(r) for r in world_rotations]
+    updates = {}
+    for i, alpha in weights.items():
+        if pin_endpoints and (i <= 0 or i >= count - 1):
+            continue
+        if i <= 0 or i >= count - 1:
+            continue
+        q_prev = quats[i - 1]
+        q_next = quats[i + 1]
+        # Align hemisphere before averaging
+        if (
+            q_prev[0] * q_next[0]
+            + q_prev[1] * q_next[1]
+            + q_prev[2] * q_next[2]
+            + q_prev[3] * q_next[3]
+        ) < 0.0:
+            q_next = (-q_next[0], -q_next[1], -q_next[2], -q_next[3])
+        q_avg = (
+            q_prev[0] + q_next[0],
+            q_prev[1] + q_next[1],
+            q_prev[2] + q_next[2],
+            q_prev[3] + q_next[3],
+        )
+        mag = math.sqrt(
+            q_avg[0] * q_avg[0]
+            + q_avg[1] * q_avg[1]
+            + q_avg[2] * q_avg[2]
+            + q_avg[3] * q_avg[3]
+        )
+        if mag <= EPSILON:
+            continue
+        inv = 1.0 / mag
+        q_mid = (q_avg[0] * inv, q_avg[1] * inv, q_avg[2] * inv, q_avg[3] * inv)
+        q_new = slerp_quat(quats[i], q_mid, alpha)
+        updates[i] = quat_to_mat3(q_new)
+    return updates
+

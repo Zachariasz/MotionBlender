@@ -209,6 +209,7 @@ class MotionBuilderToolsManager(object):
             self.settings.data.get("fcurves"),
             self.settings.data.get("motion_path"),
             self.settings.data.get("motion_path_time_offset"),
+            self.settings.data.get("rotation_path"),
         )
         self.runtime.start()
         native_action_backups = os.path.join(
@@ -1189,6 +1190,34 @@ class MotionBuilderToolsManager(object):
         self._record(
             "motion_path_time_offset_settings_updated", values=validated
         )
+        self._refresh_ui()
+        return validated
+
+    def rotation_path_settings(self):
+        from .rotation_path.settings import validate_rotation_path_settings
+
+        if self.settings is None:
+            return validate_rotation_path_settings()
+        return validate_rotation_path_settings(
+            self.settings.data.get("rotation_path")
+        )
+
+    def update_rotation_path_settings(self, values):
+        from .rotation_path.settings import validate_rotation_path_settings
+
+        existing = (
+            dict(self.settings.data.get("rotation_path") or {})
+            if self.settings is not None
+            else {}
+        )
+        existing.update(dict(values or {}))
+        validated = validate_rotation_path_settings(existing)
+        if self.settings is not None:
+            self.settings.data["rotation_path"] = validated
+            self.settings.save()
+        if self.runtime is not None:
+            self.runtime.rotation_path_settings = dict(validated)
+        self._record("rotation_path_settings_updated", values=validated)
         self._refresh_ui()
         return validated
 
