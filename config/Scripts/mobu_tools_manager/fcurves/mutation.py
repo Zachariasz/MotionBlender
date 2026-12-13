@@ -33,6 +33,14 @@ class FCurveMutationService(object):
             self.unselected_times[curve] = times
 
     @staticmethod
+    def _values_match(a, b):
+        """Match values with float32 tolerance for MotionBuilder FBFCurve storage."""
+        a_val = float(a)
+        b_val = float(b)
+        tolerance = max(0.00001, max(abs(a_val), abs(b_val)) * 0.00001)
+        return abs(a_val - b_val) <= tolerance
+
+    @staticmethod
     def _key_accessible(key):
         try:
             key.Time.Get()
@@ -96,7 +104,7 @@ class FCurveMutationService(object):
                 if (
                     time_ticks == int(target_time)
                     and value is not None
-                    and abs(value - float(target_value)) <= 0.000001
+                    and self._values_match(value, target_value)
                 ):
                     snapshot.key = candidate
                     snapshot.current_index = index
@@ -117,24 +125,19 @@ class FCurveMutationService(object):
         )
         if 0 <= current_index < len(candidates):
             candidate = candidates[current_index]
+            current_val = self._curve_key_value(
+                snapshot.curve,
+                current_index,
+                candidate,
+            )
             if (
                 self._curve_key_time(
                     snapshot.curve,
                     current_index,
                     candidate,
                 ) == int(snapshot.current_time)
-                and self._curve_key_value(
-                    snapshot.curve,
-                    current_index,
-                    candidate,
-                ) is not None
-                and abs(
-                    self._curve_key_value(
-                        snapshot.curve,
-                        current_index,
-                        candidate,
-                    ) - float(snapshot.current_value)
-                ) <= 0.000001
+                and current_val is not None
+                and self._values_match(current_val, snapshot.current_value)
             ):
                 snapshot.key = candidate
                 return current_index
@@ -160,7 +163,7 @@ class FCurveMutationService(object):
             if (
                 time_ticks == int(snapshot.current_time)
                 and value is not None
-                and abs(value - float(snapshot.current_value)) <= 0.000001
+                and self._values_match(value, snapshot.current_value)
             ):
                 snapshot.key = candidate
                 snapshot.current_index = index
@@ -263,6 +266,52 @@ class FCurveMutationService(object):
         index = self.resolve_index(snapshot)
         snapshot.curve.KeySetValue(index, value)
 
+    def _time_edit_steps(self, time_changed_states, all_current_times, targets, moving_right):
+        """Order key retimes so no key lands on a currently occupied curve time."""
+        ordered = sorted(
+            time_changed_states,
+            key=lambda state: int(state.current_time),
+            reverse=moving_right,
+        )
+        occupied = set(int(t) for t in all_current_times)
+        current_for = dict(
+            (state, int(state.current_time)) for state in ordered
+        )
+        target_for = dict(
+            (state, int(targets[state][0])) for state in ordered
+        )
+        pending = list(ordered)
+        steps = []
+        used_temp = False
+        while pending:
+            progressed = False
+            for idx, state in enumerate(pending):
+                target_t = target_for[state]
+                if target_t not in occupied:
+                    cur_t = current_for[state]
+                    occupied.discard(cur_t)
+                    occupied.add(target_t)
+                    current_for[state] = target_t
+                    steps.append((state, target_t))
+                    pending.pop(idx)
+                    progressed = True
+                    break
+            if progressed:
+                continue
+            # Break a dependency cycle via an unoccupied temporary tick.
+            state = pending[0]
+            cur_t = current_for[state]
+            reserved = occupied | set(target_for.values())
+            temp_t = (max(reserved) if reserved else 0) + 1000000
+            while temp_t in reserved:
+                temp_t += 1
+            occupied.discard(cur_t)
+            occupied.add(temp_t)
+            current_for[state] = temp_t
+            steps.append((state, temp_t))
+            used_temp = True
+        return steps, used_temp
+
     def apply(self, target_times, target_values):
         from pyfbsdk import FBTime
 
@@ -341,11 +390,14 @@ class FCurveMutationService(object):
                 targets[state][0] - state.current_time
                 for state in time_changed_states
             ) > 0
-            ordered_time = sorted(
+            time_steps, used_temp = self._time_edit_steps(
                 time_changed_states,
-                key=lambda state: state.current_time,
-                reverse=moving_right,
+                all_current_times,
+                targets,
+                moving_right,
             )
+            if used_temp:
+                crossed = True
             indices = self._resolve_indices(curve, changed_states)
             began = False
             try:
@@ -371,14 +423,18 @@ class FCurveMutationService(object):
                         curve.KeySetValue(index, target_val)
                     except Exception:
                         curve.Keys[index].Value = target_val
-                    snapshot.current_value = target_val
-                for snapshot in ordered_time:
+                    stored_val = self._curve_key_value(curve, index)
+                    snapshot.current_value = (
+                        stored_val
+                        if stored_val is not None
+                        else float(target_val)
+                    )
+                for snapshot, target_time in time_steps:
                     index = (
                         self.resolve_index(snapshot)
                         if crossed
                         else indices[snapshot]
                     )
-                    target_time = targets[snapshot][0]
                     try:
                         curve.KeySetTime(
                             index,

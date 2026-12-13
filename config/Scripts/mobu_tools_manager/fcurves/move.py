@@ -2,7 +2,12 @@
 
 from __future__ import absolute_import
 
-from .discovery import CurveRecord, displayed_curve_records
+from .discovery import (
+    CurveRecord,
+    _valid_widget,
+    displayed_curve_records,
+    find_visible_fcurve_surface,
+)
 from .falloff import (
     adjust_falloff_radius,
     build_falloff_overlay_zones,
@@ -101,6 +106,17 @@ class FCurveMoveStrategy(object):
         if not self.snapshots:
             return False
         self.mutation = FCurveMutationService(self.snapshots)
+        try:
+            self._overlay_geometry = _widget_global_rect(self.widget)
+        except Exception:
+            fallback_geo = getattr(
+                self.context,
+                "current_ui_surface_geometry",
+                lambda _classification: None,
+            )("timeline" if self.timeline else "fcurve")
+            self._overlay_geometry = (
+                tuple(fallback_geo) if fallback_geo is not None else None
+            )
         if self.timeline:
             start = int(self.context.player_control.ZoomWindowStart.Get())
             stop = int(self.context.player_control.ZoomWindowStop.Get())
@@ -121,7 +137,8 @@ class FCurveMoveStrategy(object):
                 self.records,
                 self.selected_snapshots,
             )
-        self._overlay_geometry = _widget_global_rect(self.widget)
+        if self._overlay_geometry is None:
+            self._overlay_geometry = _widget_global_rect(self.widget)
         self.begin_segment(session)
         return True
 
@@ -338,6 +355,23 @@ class FCurveMoveStrategy(object):
             )
         return target_times, target_values
 
+    def _reacquire_widget(self):
+        if _valid_widget(self.widget):
+            return self.widget
+        if self.timeline:
+            return self.widget
+        reacquired = find_visible_fcurve_surface(self.context)
+        if _valid_widget(reacquired):
+            self.widget = reacquired
+        return self.widget
+
+    def _update_widget(self):
+        widget = self._reacquire_widget()
+        try:
+            widget.update()
+        except Exception:
+            pass
+
     def preview(self, session, payload):
         target_times, target_values = self._targets(session, payload)
         try:
@@ -350,10 +384,7 @@ class FCurveMoveStrategy(object):
         first = pool[0]
         self.last_time_delta = first.current_time - first.original_time
         self.last_value_delta = first.current_value - first.original_value
-        try:
-            self.widget.update()
-        except Exception:
-            pass
+        self._update_widget()
 
     def commit(self, session):
         del session
@@ -361,7 +392,7 @@ class FCurveMoveStrategy(object):
             persist_falloff_radius(self.falloff_radius)
             sync_native_falloff_radius(
                 self.falloff_radius,
-                surface=self.widget,
+                surface=self._reacquire_widget(),
             )
         return None
 
@@ -377,10 +408,7 @@ class FCurveMoveStrategy(object):
                 getattr(self, "initial_falloff_radius", 0.0)
             )
         self.context.evaluation.request()
-        try:
-            self.widget.update()
-        except Exception:
-            pass
+        self._update_widget()
 
     def close(self, session):
         return None

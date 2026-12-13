@@ -249,6 +249,19 @@ These areas require live checks and should receive focused tests when modified.
   Verified via `compileall`, 652/652 `py` tests (32 PySide-only skipped), and
   40/40 targeted PySide6 tests in `mobupy.exe` (live MotionBuilder verification
   pending application restart).
+- FCurve `G` (`transform.move_camera_plane`) stability fix (2026-12-13): fixed
+  `FCurveMutationService` (`fcurves/mutation.py`) so key resolution tolerates
+  MotionBuilder's 32-bit float `FBFCurve` quantization and `FBFCurveKey ==`
+  wrapper inequality during `crossed` retimes, reads back stored `KeyGetValue`
+  values after `KeySetValue`, and schedules mixed-direction/swap time edits
+  without intermediate key collisions; updated `FCurveMoveStrategy`
+  (`fcurves/move.py`) to capture overlay geometry before `widget.grab()` and
+  reacquire invalidated FCurve surface wrappers; added `find_visible_fcurve_surface`
+  fallback in `features/transform_move.py`. Added regression tests in
+  `tests/test_fcurve_mutation.py` and `tests/test_transform_runtime.py`.
+  Verified via `compileall`, 669/669 `py` offline tests (34 skipped), 76/76
+  targeted PySide6 tests in `mobupy.exe`, and standalone `FBFCurve()` + feature
+  reload in live MotionBuilder 2026.
 - Local documentation links must be verified after all edits.
 
 Do not infer that code tests passed from this documentation pass.

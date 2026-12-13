@@ -32,6 +32,10 @@ def execute(context, invocation=None):
                 or ui_context.get("surface")
             ),
         }
+    if classification == "fcurve" and surface is None:
+        from ..fcurves.discovery import find_visible_fcurve_surface
+
+        surface = find_visible_fcurve_surface(context)
     if classification == "fcurve" and surface is not None:
         strategy = FCurveMoveStrategy(context, surface, timeline=False)
     elif classification == "timeline" and surface is not None:
