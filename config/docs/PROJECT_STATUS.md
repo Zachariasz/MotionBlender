@@ -13,8 +13,8 @@ the source of truth.
 - Audited external/legacy/startup paths represented by the catalog: 56.
 - Manager-native catalog features: 61.
 - Legacy-adapted catalog features: 23.
-- Package Python files excluding `__pycache__`: 165.
-- Generated ActionScript wrappers within that count: 45.
+- Package Python files excluding `__pycache__`: 166.
+- Generated ActionScript wrappers within that count: 46.
 - Non-generated package Python modules: 120.
 - Offline `test_*.py` modules: 61.
 - Automated live integration suite: `Scripts/tests/run_live_mobu_tests.py` + `Scripts/tests/live_integration_suite.py`.

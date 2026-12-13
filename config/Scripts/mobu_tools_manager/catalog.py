@@ -905,7 +905,7 @@ FEATURES = [
         "mobu_tools_manager/features/rotation_motion_path.py",
         entrypoint="show",
         stop_entrypoint="close",
-        action_slot=None,
+        action_slot=58,
         default_shortcut="",
         context_requirements=("selection", "scene", "ui", "camera", "input", "evaluation", "undo"),
         autorun_on_load=False,

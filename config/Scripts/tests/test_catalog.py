@@ -702,7 +702,7 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual("tool", rot_path.kind)
         self.assertEqual("show", rot_path.entrypoint)
         self.assertEqual("close", rot_path.stop_entrypoint)
-        self.assertIsNone(rot_path.action_slot)
+        self.assertEqual(58, rot_path.action_slot)
         self.assertIn(
             "mobu_tools_manager/rotation_path/controller.py",
             rot_path.implementation_files,

@@ -1083,6 +1083,10 @@ class RotationPathController(object):
                     self._reproject(force=True)
                 return True
             if not self._stroking:
+                if payload.get("control") and not payload.get("alt") and key in ("Z", "Y"):
+                    if event_type == "key_press":
+                        self._schedule_resample(60)
+                    return True
                 if (
                     key in (" ", "SPACE")
                     and not payload.get("control")
@@ -1168,8 +1172,8 @@ class RotationPathController(object):
                 return True
 
         if event_type == "wheel":
-            if not payload.get("shift"):
-                self._schedule_tick(35)
+            if payload.get("control") or payload.get("alt") or not payload.get("shift"):
+                self._schedule_tick(24)
                 return True
         return False
 
@@ -1496,6 +1500,9 @@ class RotationPathController(object):
             self._cursor_global = cursor_pos
         self._shift_down = bool(payload.get("shift"))
 
+        if event_type == "context_menu":
+            return True
+
         if event_type == "mouse_press":
             if button == "left":
                 self._pending_right_exit = False
@@ -1552,73 +1559,65 @@ class RotationPathController(object):
                 if self._suppress_next_right_release:
                     self._suppress_next_right_release = False
                     self._pending_right_exit = False
+                    self._arm_right_guard()
                     return True
                 if self._pending_right_exit:
                     self._pending_right_exit = False
+                    self._arm_right_guard()
                     self._exit_edit_mode(commit=True)
                     return True
             return True
 
         if event_type == "wheel":
-            delta = float(payload.get("delta") or 0.0)
-            if delta != 0.0:
+            raw_delta = payload.get("wheel_delta")
+            if raw_delta is None:
+                raw_delta = payload.get("delta")
+            delta = float(raw_delta or 0.0)
+            if delta != 0.0 and self._shift_down:
                 step = BRUSH_RADIUS_STEP_PX if delta > 0 else -BRUSH_RADIUS_STEP_PX
                 cur = int(self.settings.get("brush_radius_px", 75))
                 self.settings["brush_radius_px"] = int(
                     clamp(cur + step, MIN_BRUSH_RADIUS_PX, MAX_BRUSH_RADIUS_PX)
                 )
                 self._persist_settings()
-                self._reproject(force=True)
+                self._update_brush_only()
             return True
 
         if event_type == "key_press":
             key = str(payload.get("key") or "").upper()
-            if key == "ESCAPE":
-                if self._stroking:
-                    self._end_stroke(commit=False)
-                else:
-                    self._exit_edit_mode(commit=True)
-                return True
-            if key == "TAB":
-                nxt = "smooth" if self.edit_mode == "grab" else "grab"
-                self.set_edit_mode(nxt)
-                return True
-            if key in ("M", "R") and self.edit_mode == "grab":
-                self.toggle_grab_mode()
-                if self._stroking:
-                    self._apply_grab_drag()
-                return True
-            if key in ("X", "Y", "Z") and self.edit_mode == "grab":
-                if self.axis_constraint.toggle(
-                    key.lower(), exclude=bool(payload.get("shift"))
-                ):
-                    if self._stroking:
-                        self._apply_grab_drag()
-                    self._reproject(force=True)
-                return True
+            auto_repeat = bool(payload.get("auto_repeat"))
+            alt_down = bool(payload.get("alt"))
+
+            # Repeatable adjustment keys
             if key in ("[", "91", "BRACKETLEFT"):
-                cur = int(self.settings.get("brush_radius_px", 75))
-                self.settings["brush_radius_px"] = int(
-                    clamp(
-                        cur - BRUSH_RADIUS_STEP_PX,
-                        MIN_BRUSH_RADIUS_PX,
-                        MAX_BRUSH_RADIUS_PX,
+                if alt_down:
+                    self.decrease_radius()
+                else:
+                    cur = int(self.settings.get("brush_radius_px", 75))
+                    self.settings["brush_radius_px"] = int(
+                        clamp(
+                            cur - BRUSH_RADIUS_STEP_PX,
+                            MIN_BRUSH_RADIUS_PX,
+                            MAX_BRUSH_RADIUS_PX,
+                        )
                     )
-                )
-                self._persist_settings()
-                self._reproject(force=True)
+                    self._persist_settings()
+                    self._update_brush_only()
                 return True
             if key in ("]", "93", "BRACKETRIGHT"):
-                cur = int(self.settings.get("brush_radius_px", 75))
-                self.settings["brush_radius_px"] = int(
-                    clamp(
-                        cur + BRUSH_RADIUS_STEP_PX,
-                        MIN_BRUSH_RADIUS_PX,
-                        MAX_BRUSH_RADIUS_PX,
+                if alt_down:
+                    self.increase_radius()
+                else:
+                    cur = int(self.settings.get("brush_radius_px", 75))
+                    self.settings["brush_radius_px"] = int(
+                        clamp(
+                            cur + BRUSH_RADIUS_STEP_PX,
+                            MIN_BRUSH_RADIUS_PX,
+                            MAX_BRUSH_RADIUS_PX,
+                        )
                     )
-                )
-                self._persist_settings()
-                self._reproject(force=True)
+                    self._persist_settings()
+                    self._update_brush_only()
                 return True
             if key in ("-", "45", "MINUS") and self.edit_mode == "smooth":
                 cur_s = float(self.settings.get("smooth_strength", 0.35))
@@ -1626,7 +1625,7 @@ class RotationPathController(object):
                     clamp(cur_s - STRENGTH_STEP, 0.05, 1.0), 3
                 )
                 self._persist_settings()
-                self._reproject(force=True)
+                self._update_brush_only()
                 return True
             if key in ("=", "+", "43", "61", "EQUAL") and self.edit_mode == "smooth":
                 cur_s = float(self.settings.get("smooth_strength", 0.35))
@@ -1634,42 +1633,7 @@ class RotationPathController(object):
                     clamp(cur_s + STRENGTH_STEP, 0.05, 1.0), 3
                 )
                 self._persist_settings()
-                self._reproject(force=True)
-                return True
-            if key == "F" and self.edit_mode == "grab":
-                cur_f = str(self.settings.get("grab_falloff", "smooth")).lower()
-                idx = (
-                    SUPPORTED_FALLOFFS.index(cur_f)
-                    if cur_f in SUPPORTED_FALLOFFS
-                    else 0
-                )
-                self.settings["grab_falloff"] = SUPPORTED_FALLOFFS[
-                    (idx + 1) % len(SUPPORTED_FALLOFFS)
-                ]
-                self._persist_settings()
-                self._reproject(force=True)
-                return True
-            if key == "L":
-                self.settings["lock_selected"] = not bool(
-                    self.settings.get("lock_selected", False)
-                )
-                self._persist_settings()
-                self._reproject(force=True)
-                return True
-            if key == "T":
-                self.settings["auto_tangents"] = not bool(
-                    self.settings.get("auto_tangents", True)
-                )
-                self._persist_settings()
-                self._reproject(force=True)
-                return True
-            if key == "W":
-                self.settings["window_enabled"] = not bool(
-                    self.settings.get("window_enabled", True)
-                )
-                self._persist_settings()
-                self._sync_control_bar()
-                self._reproject(force=True)
+                self._update_brush_only()
                 return True
             if key in (",", "44", "<", "COMMA"):
                 cur_w = int(self.settings.get("window_frames", 30))
@@ -1687,7 +1651,104 @@ class RotationPathController(object):
                 self._sync_control_bar()
                 self._reproject(force=True)
                 return True
+
+            # Ignore key auto-repeat for toggles and mode transitions
+            if auto_repeat:
+                return True
+
+            if key in ("ESCAPE", "ESC"):
+                if self._stroking:
+                    self._end_stroke(commit=False)
+                else:
+                    self._exit_edit_mode(commit=True)
+                return True
+            if key in ("ENTER", "RETURN"):
+                self._exit_edit_mode(commit=True)
+                return True
+            if key == "TAB":
+                nxt = "smooth" if self.edit_mode == "grab" else "grab"
+                self.set_edit_mode(nxt)
+                return True
+            if key == "G" and not self._stroking:
+                if self.edit_mode != "grab":
+                    self.set_edit_mode("grab")
+                return True
+            if key == "S" and not self._stroking:
+                if self.edit_mode != "smooth":
+                    self.set_edit_mode("smooth")
+                return True
+            if key in ("M", "R") and self.edit_mode == "grab":
+                self.toggle_grab_mode()
+                if self._stroking:
+                    self._apply_grab_drag()
+                return True
+            if key in ("X", "Y", "Z") and self.edit_mode == "grab":
+                if self.axis_constraint.toggle(
+                    key.lower(), exclude=bool(payload.get("shift"))
+                ):
+                    if self._stroking:
+                        self._apply_grab_drag()
+                    self._reproject(force=True)
+                return True
+            if key == "F" and self.edit_mode == "grab":
+                cur_f = str(self.settings.get("grab_falloff", "smooth")).lower()
+                idx = (
+                    SUPPORTED_FALLOFFS.index(cur_f)
+                    if cur_f in SUPPORTED_FALLOFFS
+                    else 0
+                )
+                self.settings["grab_falloff"] = SUPPORTED_FALLOFFS[
+                    (idx + 1) % len(SUPPORTED_FALLOFFS)
+                ]
+                self._persist_settings()
+                self._update_brush_only()
+                return True
+            if key == "L":
+                self.settings["lock_selected"] = not bool(
+                    self.settings.get("lock_selected", False)
+                )
+                self._persist_settings()
+                self._update_brush_only()
+                return True
+            if key == "T":
+                self.settings["auto_tangents"] = not bool(
+                    self.settings.get("auto_tangents", True)
+                )
+                self._persist_settings()
+                self._update_brush_only()
+                return True
+            if key == "W":
+                self.settings["window_enabled"] = not bool(
+                    self.settings.get("window_enabled", True)
+                )
+                self._persist_settings()
+                self._sync_control_bar()
+                self._reproject(force=True)
+                return True
+            if key == "P" and not self._stroking:
+                self.toggle_pin()
+                return True
+            if key == "V":
+                self.cycle_display_mode()
+                return True
+            if key == "C":
+                self.toggle_color_mode()
+                return True
+            if key == "B":
+                self.cycle_space_mode()
+                return True
+            if key == "N":
+                self.cycle_aim_axis()
+                return True
         return True
+
+    def _arm_right_guard(self):
+        try:
+            guard = getattr(self.context.input, "arm_terminal_guard", None)
+            if callable(guard):
+                guard("right")
+        except Exception:
+            pass
 
     def _build_brush_state(self, current_ticks):
         if self.edit_mode not in ("grab", "smooth") or self._overlay_rect is None:
@@ -1757,7 +1818,7 @@ class RotationPathController(object):
             )
             text = (
                 "Ribbon Grab [%s] | R:%dpx | %s | %s | Lock:%s | Tan:%s"
-                "  (Space:Play | M/R:Swing/Twist | X/Y/Z:Axis | F:Falloff | Tab:Smooth | Esc/RMB:View)"
+                "  (Space:Play | M/R:Twist | X/Y/Z:Axis | F:Falloff | Tab/S:Smooth | V/B/C/P/N | Enter/Esc/RMB:View)"
                 % (
                     "Twist" if grab_mode == "twist" else "Swing",
                     radius_px,
@@ -1777,7 +1838,7 @@ class RotationPathController(object):
             )
             text = (
                 "Ribbon Smooth | R:%dpx | Str:%d%% | Lock:%s | Tan:%s"
-                "  (Space:Play | [/] or Shift+Wheel:Size | -/=:Str | Tab:Grab | Esc/RMB:View)"
+                "  (Space:Play | [/] or Shift+Wheel:Size | -/=:Str | Tab/G:Grab | V/B/C/P/N | Enter/Esc/RMB:View)"
                 % (
                     radius_px,
                     eff_pct,

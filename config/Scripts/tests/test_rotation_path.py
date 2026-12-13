@@ -190,6 +190,7 @@ class _FakeInput(object):
         self.owner = None
         self.callback = None
         self.cancel_cb = None
+        self.guards = []
 
     def claim(self, owner, cb, cancel_cb, surface=None):
         del surface
@@ -202,6 +203,9 @@ class _FakeInput(object):
             self.owner = None
             self.callback = None
             self.cancel_cb = None
+
+    def arm_terminal_guard(self, button):
+        self.guards.append(button)
 
     def rebind_surface(self, owner, surface):
         del owner, surface
@@ -892,6 +896,103 @@ class RotationPathSamplingAndControllerTests(unittest.TestCase):
             self.assertTrue(ctrl.active)
             self.assertIsNone(ctx.input.owner)
             self.assertIsNone(ctx.overlays.cursor_owner)
+
+    def test_edit_hotkeys_parity_wheel_delta_guards_autorepeat_and_undo_passthrough(self):
+        arm = _FakeModel(
+            "ForeArm",
+            lambda t: (_rot_y(t * 1.5), (0.0, 0.0, 0.0)),
+        )
+        times = (0, 10, 20, 30, 40)
+        arm.Rotation = _FakeRotProp(
+            arm,
+            [(t, 0.0) for t in times],
+            [(t, t * 1.5) for t in times],
+            [(t, 0.0) for t in times],
+        )
+        ctx = _FakeContext([arm], start_ticks=0, stop_ticks=40, current_ticks=20)
+        vp = [
+            0.02, 0.0, 0.0, 0.0,
+            0.0, 0.02, 0.0, 0.0,
+            0.0, 0.0, 0.02, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        ]
+        with mock.patch(
+            "mobu_tools_manager.rotation_path.controller.resolve_viewer_surface_and_rect",
+            return_value=(None, (0, 0, 800, 600), None),
+        ), mock.patch(
+            "mobu_tools_manager.rotation_path.controller.capture_camera_state",
+            return_value=(None, (0, 0, 800, 600), vp, None, (0.0, 0.0, -1.0)),
+        ), mock.patch(
+            "mobu_tools_manager.rotation_path.controller.RotationPathOverlayWidget",
+            _FakeOverlay,
+        ), mock.patch(
+            "mobu_tools_manager.rotation_path.controller.RotationPathControlBar",
+            _FakeControlBar,
+        ), mock.patch(
+            "mobu_tools_manager.rotation_path.sampling._live_selected_models",
+            return_value=[arm],
+        ), mock.patch(
+            "mobu_tools_manager.rotation_path.sampling.frame_ticks_for_context",
+            return_value=10,
+        ):
+            ctrl = toggle_rotation_path(ctx)
+            ctrl.set_edit_mode("grab")
+
+            # Shift+Wheel uses 'wheel_delta' to resize brush
+            r0 = ctrl.settings["brush_radius_px"]
+            ctrl.handle_input({"type": "wheel", "wheel_delta": 120, "shift": True})
+            self.assertGreater(ctrl.settings["brush_radius_px"], r0)
+
+            # Ctrl+Z / Ctrl+Y and Ctrl+Wheel / Alt+Wheel pass through cleanly
+            self.assertTrue(
+                ctrl.should_pass_through({"type": "key_press", "key": "Z", "control": True, "alt": False, "shift": False})
+            )
+            self.assertTrue(
+                ctrl.should_pass_through({"type": "key_press", "key": "Y", "control": True, "alt": False, "shift": False})
+            )
+            self.assertTrue(
+                ctrl.should_pass_through({"type": "wheel", "wheel_delta": 120, "control": True, "alt": False, "shift": False})
+            )
+            self.assertTrue(
+                ctrl.should_pass_through({"type": "wheel", "wheel_delta": 120, "control": False, "alt": True, "shift": False})
+            )
+
+            # G / S direct brush switch & auto_repeat ignored for toggles
+            ctrl.handle_input({"type": "key_press", "key": "S", "auto_repeat": True})
+            self.assertEqual("grab", ctrl.edit_mode)
+            ctrl.handle_input({"type": "key_press", "key": "S", "auto_repeat": False})
+            self.assertEqual("smooth", ctrl.edit_mode)
+            ctrl.handle_input({"type": "key_press", "key": "G", "auto_repeat": False})
+            self.assertEqual("grab", ctrl.edit_mode)
+
+            # Rotation Path specific hotkeys: V, B, N, C, P, Alt+[/]
+            ctrl.handle_input({"type": "key_press", "key": "V", "auto_repeat": False})
+            self.assertEqual("triads", ctrl.settings["display_mode"])
+            ctrl.handle_input({"type": "key_press", "key": "B", "auto_repeat": False})
+            self.assertEqual("pivot", ctrl.settings["space_mode"])
+            ctrl.handle_input({"type": "key_press", "key": "N", "auto_repeat": False})
+            self.assertEqual("x", ctrl.settings["aim_axis"])
+            ctrl.handle_input({"type": "key_press", "key": "C", "auto_repeat": False})
+            self.assertEqual("angular_speed", ctrl.settings["color_mode"])
+            ctrl.handle_input({"type": "key_press", "key": "P", "auto_repeat": False})
+            self.assertTrue(ctrl.pinned)
+            rad0 = ctrl.settings["radius_scale"]
+            ctrl.handle_input({"type": "key_press", "key": "]", "alt": True})
+            self.assertGreater(ctrl.settings["radius_scale"], rad0)
+            ctrl.handle_input({"type": "key_press", "key": "[", "alt": True})
+            self.assertAlmostEqual(rad0, ctrl.settings["radius_scale"], places=4)
+
+            # context_menu consumed & RMB idle arms terminal guard and exits to View
+            self.assertTrue(ctrl.handle_input({"type": "context_menu"}))
+            ctrl.handle_input({"type": "mouse_press", "button": "right"})
+            ctrl.handle_input({"type": "mouse_release", "button": "right"})
+            self.assertEqual("view", ctrl.edit_mode)
+            self.assertIn("right", ctx.input.guards)
+
+            # Re-enter Grab and exit via Enter
+            ctrl.set_edit_mode("grab")
+            ctrl.handle_input({"type": "key_press", "key": "ENTER", "auto_repeat": False})
+            self.assertEqual("view", ctrl.edit_mode)
 
 
 if __name__ == "__main__":
