@@ -1,6 +1,6 @@
 # Project Status
 
-Snapshot date: **2026-12-13**
+Snapshot date: **2026-12-14**
 
 This file is a dated orientation aid. Code, the live catalog, and tests remain
 the source of truth.
@@ -9,14 +9,14 @@ the source of truth.
 
 - Primary package: `Scripts/mobu_tools_manager`.
 - Active startup: `PythonStartup/000_MobuToolsManagerBootstrap.py`.
-- Catalog: 84 features.
+- Catalog: 86 features.
 - Audited external/legacy/startup paths represented by the catalog: 56.
-- Manager-native catalog features: 61.
+- Manager-native catalog features: 63.
 - Legacy-adapted catalog features: 23.
-- Package Python files excluding `__pycache__`: 166.
+- Package Python files excluding `__pycache__`: 171.
 - Generated ActionScript wrappers within that count: 46.
-- Non-generated package Python modules: 120.
-- Offline `test_*.py` modules: 61.
+- Non-generated package Python modules: 125.
+- Offline `test_*.py` modules: 62.
 - Automated live integration suite: `Scripts/tests/run_live_mobu_tests.py` + `Scripts/tests/live_integration_suite.py`.
 - Active Codex Bridge: manager-native, on-demand, local file queue.
 - Active Antigravity Bridge: manager-native, main-thread execution queue and viewport capture.
@@ -37,6 +37,7 @@ the package filesystem. Update this section when any of those change.
 - `fcurves.sync_loop_tangents`
 - `fcurves.feather_neighbors`
 - `fcurves.smooth_keys`
+- `fcurves.brush`
 - `fcurves.smooth_brush`
 - `fcurves.grab_brush`
 - `fcurves.flatten_keys`
@@ -77,6 +78,7 @@ the package filesystem. Update this section when any of those change.
 - `selection.deselect_all`
 - `viewer.toggle_global_local_reference`
 - `viewer.display_mode_menu`
+- `viewer.motion_path_brush`
 - `viewer.foot_pin`
 - `viewer.rotation_motion_path`
 - `animation.playback_frame_mode_menu`

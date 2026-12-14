@@ -321,10 +321,11 @@ class SmoothBrushTests(unittest.TestCase):
         controller.handle_input({"type": "mouse_press", "button": "right"})
         controller.handle_input({"type": "mouse_release", "button": "right"})
         self.assertFalse(controller.active)
+        self.assertFalse(controller._cursor_claimed)
         self.assertIn("guard:right", releases)
         self.assertIn("input", releases)
         self.assertIn("overlay", releases)
-        self.assertIn("cursor", releases)
+        self.assertNotIn("cursor", releases)
 
     def test_should_pass_through_allows_zoom_controls_and_modifiers(self):
         states = [KeyState(100, 0.0, False), KeyState(120, 10.0, False)]

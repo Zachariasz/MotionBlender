@@ -14,7 +14,7 @@ STARTUP_ROOT = os.path.abspath(
 class CatalogTests(unittest.TestCase):
     def test_expected_coverage_and_unique_ids(self):
         files = [path for feature in FEATURES for path in feature.files]
-        self.assertEqual(84, len(FEATURES))
+        self.assertEqual(86, len(FEATURES))
         self.assertEqual(56, len(files))
         self.assertEqual(56, len(set(files)))
         self.assertEqual(38, sum(path.startswith("custom/") for path in files))
@@ -33,6 +33,20 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual("mobu_tools_manager.features.antigravity_bridge", ag_bridge.module)
         self.assertEqual("start", ag_bridge.entrypoint)
         self.assertEqual("stop", ag_bridge.stop_entrypoint)
+        self.assertIn("viewer.motion_path_brush", FEATURE_BY_ID)
+        mp_brush = FEATURE_BY_ID["viewer.motion_path_brush"]
+        self.assertEqual("mobu_tools_manager.features.motion_path_brush", mp_brush.module)
+        self.assertEqual("show", mp_brush.entrypoint)
+        self.assertEqual("close", mp_brush.stop_entrypoint)
+        self.assertIn("mobu_tools_manager/motion_path/toolbar.py", mp_brush.implementation_files)
+        self.assertIn("mobu_tools_manager/interactions/floating_toolbar.py", mp_brush.implementation_files)
+        self.assertIn("fcurves.brush", FEATURE_BY_ID)
+        fc_brush = FEATURE_BY_ID["fcurves.brush"]
+        self.assertEqual("mobu_tools_manager.features.fcurve_brush", fc_brush.module)
+        self.assertEqual("show", fc_brush.entrypoint)
+        self.assertEqual("close", fc_brush.stop_entrypoint)
+        self.assertIn("mobu_tools_manager/fcurves/brush_toolbar.py", fc_brush.implementation_files)
+        self.assertIn("mobu_tools_manager/interactions/floating_toolbar.py", fc_brush.implementation_files)
         move = FEATURE_BY_ID["transform.move_camera_plane"]
         self.assertEqual("mobu_tools_manager.features.transform_move", move.module)
         self.assertEqual(

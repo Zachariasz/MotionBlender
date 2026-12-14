@@ -28,6 +28,7 @@ from ..fcurves.contact_lock import (
 )
 from ..fcurves.feather import frame_ticks_for_context
 from ..fcurves.flatten import _begin_curve_edit, _end_curve_edit
+from ..interactions.floating_toolbar import qt_application_instance
 from ..interactions.numeric_input import NumericInput
 from ..object_transforms.targets import (
     GLOBAL_AXES,
@@ -48,6 +49,7 @@ from .foot_pin_math import (
     sample_floor_ring_world,
 )
 from .math_ops import clamp
+from .toolbar import FootPinControlBar, sweep_stale_motion_path_toolbars
 from .trajectory import (
     AXIS_INDEX,
     AXIS_ORDER,
@@ -71,11 +73,14 @@ from .trajectory import (
 MIN_RADIUS_PX = 10
 MAX_RADIUS_PX = 300
 RADIUS_STEP_PX = 5
+RADIUS_PRESETS_PX = (30, 55, 90, 140)
 MIN_FALLOFF_FRAMES = 0
 MAX_FALLOFF_FRAMES = 60
+FALLOFF_PRESETS_FRAMES = (0, 2, 4, 8, 12)
 MIN_SNAP_RANGE = 0.0
 MAX_SNAP_RANGE = 500.0
 SNAP_RANGE_STEP = 1.0
+SNAP_RANGE_PRESETS = (5.0, 15.0, 30.0, 60.0)
 FLOOR_Y_STEP = 1.0
 FLOOR_Y_FINE_STEP = 0.1
 FLOOR_RING_RADIUS_CM = 10.0
@@ -1087,15 +1092,317 @@ class FootPinController(MotionPathBrushBase):
         return (tuple(int(v) for v in self._overlay_rect),)
 
     def _on_overlay_rect_changed(self):
+        super(FootPinController, self)._on_overlay_rect_changed()
         self._sync_wheel_ownership()
 
     def _on_surface_visibility_changed(self, visible):
+        super(FootPinController, self)._on_surface_visibility_changed(visible)
         if not visible and self._overlay is not None:
             try:
                 self._overlay.hide()
             except Exception:
                 pass
         self._sync_wheel_ownership()
+
+    def _create_control_bar(self):
+        if qt_application_instance() is None:
+            return None
+        sweep_stale_motion_path_toolbars()
+        bar = FootPinControlBar(
+            callbacks={
+                "toggle_mode": self._toolbar_toggle_mode,
+                "radius_down": self._toolbar_radius_down,
+                "cycle_radius": self._toolbar_cycle_radius,
+                "radius_up": self._toolbar_radius_up,
+                "snap_down": self._toolbar_snap_down,
+                "cycle_snap": self._toolbar_cycle_snap,
+                "snap_up": self._toolbar_snap_up,
+                "snap_under_foot": self._toolbar_snap_under_foot,
+                "flip_side": self._toolbar_flip_side,
+                "range_down": self._toolbar_range_down,
+                "range_up": self._toolbar_range_up,
+                "axis_x": self._toolbar_axis_x,
+                "axis_y": self._toolbar_axis_y,
+                "axis_z": self._toolbar_axis_z,
+                "floor_down": self._toolbar_floor_down,
+                "floor_up": self._toolbar_floor_up,
+                "floor_pick": self._toolbar_floor_pick,
+                "floor_zero": self._toolbar_floor_zero,
+                "falloff_down": self._toolbar_falloff_down,
+                "cycle_falloff": self._toolbar_cycle_falloff,
+                "falloff_up": self._toolbar_falloff_up,
+                "toggle_rot": self._toolbar_toggle_rotation,
+                "toggle_tan": self._toolbar_toggle_tangents,
+                "apply_staged": self._toolbar_apply_staged,
+                "cancel_staged": self._toolbar_cancel_staged,
+                "close": self.stop,
+            },
+            parent_window=self._control_bar_parent_window(),
+        )
+        self._control_bar = bar
+        return bar
+
+    def _sync_control_bar(self):
+        bar = self._control_bar
+        if bar is None:
+            return
+        bar.update_state(
+            mode=self.mode,
+            staged=self.staged,
+            radius_px=self.radius_px,
+            floor_y=self.floor_y,
+            floor_snap_range=self.floor_snap_range,
+            falloff_frames=self.falloff_frames,
+            lock_rotation=self.lock_rotation,
+            auto_tangents=self.auto_tangents,
+            bwd_frames=self._bwd_frames,
+            fwd_frames=self._fwd_frames,
+            active_range_side=self._active_range_side,
+            axis_move_axis=self._axis_move_axis,
+        )
+        if self._overlay_rect is not None:
+            bar.position_in_rect(self._overlay_rect)
+
+    def _toolbar_finish_axis_move_if_active(self):
+        if self._axis_move_axis is not None:
+            self._confirm_axis_move()
+
+    def _toolbar_toggle_mode(self):
+        self._switch_mode()
+        self._update_overlay()
+
+    def _toolbar_radius_down(self):
+        self._toolbar_finish_axis_move_if_active()
+        self.radius_px = int(
+            clamp(self.radius_px - RADIUS_STEP_PX, MIN_RADIUS_PX, MAX_RADIUS_PX)
+        )
+        self._save_settings()
+        self._update_overlay()
+
+    def _toolbar_radius_up(self):
+        self._toolbar_finish_axis_move_if_active()
+        self.radius_px = int(
+            clamp(self.radius_px + RADIUS_STEP_PX, MIN_RADIUS_PX, MAX_RADIUS_PX)
+        )
+        self._save_settings()
+        self._update_overlay()
+
+    def _toolbar_cycle_radius(self):
+        self._toolbar_finish_axis_move_if_active()
+        nxt = RADIUS_PRESETS_PX[0]
+        for preset in RADIUS_PRESETS_PX:
+            if preset > int(self.radius_px):
+                nxt = preset
+                break
+        self.radius_px = int(clamp(nxt, MIN_RADIUS_PX, MAX_RADIUS_PX))
+        self._save_settings()
+        self._update_overlay()
+
+    def _toolbar_snap_down(self):
+        self._toolbar_finish_axis_move_if_active()
+        step = 0.5 if self._shift_down else SNAP_RANGE_STEP
+        self.floor_snap_range = float(
+            clamp(self.floor_snap_range - step, MIN_SNAP_RANGE, MAX_SNAP_RANGE)
+        )
+        self._save_settings()
+        if self.staged:
+            self._recompute_staged_preview()
+        self._update_overlay()
+
+    def _toolbar_snap_up(self):
+        self._toolbar_finish_axis_move_if_active()
+        step = 0.5 if self._shift_down else SNAP_RANGE_STEP
+        self.floor_snap_range = float(
+            clamp(self.floor_snap_range + step, MIN_SNAP_RANGE, MAX_SNAP_RANGE)
+        )
+        self._save_settings()
+        if self.staged:
+            self._recompute_staged_preview()
+        self._update_overlay()
+
+    def _toolbar_cycle_snap(self):
+        self._toolbar_finish_axis_move_if_active()
+        nxt = SNAP_RANGE_PRESETS[0]
+        for preset in SNAP_RANGE_PRESETS:
+            if preset > float(self.floor_snap_range) + 1e-4:
+                nxt = preset
+                break
+        self.floor_snap_range = float(clamp(nxt, MIN_SNAP_RANGE, MAX_SNAP_RANGE))
+        self._save_settings()
+        if self.staged:
+            self._recompute_staged_preview()
+        self._update_overlay()
+
+    def _toolbar_snap_under_foot(self):
+        self._toolbar_finish_axis_move_if_active()
+        if self.mode == "click_range" and not self.staged:
+            self._stage_click_under_foot()
+            self._update_overlay()
+
+    def _toolbar_flip_side(self):
+        self._toolbar_finish_axis_move_if_active()
+        self._flip_range_side()
+
+    def _toolbar_adjust_range(self, step):
+        self._toolbar_finish_axis_move_if_active()
+        if self.mode != "click_range" or not self.staged or self._click_anchor_ticks is None:
+            return
+        self._cancel_range_settle_timer()
+        frame_ticks = max(1, int(frame_ticks_for_context(self.context)))
+        if self._active_range_side == "backward":
+            self._bwd_frames = max(0, int(self._bwd_frames) + int(step))
+            edge_ticks = int(self._click_anchor_ticks) - int(self._bwd_frames) * frame_ticks
+        else:
+            self._fwd_frames = max(0, int(self._fwd_frames) + int(step))
+            edge_ticks = int(self._click_anchor_ticks) + int(self._fwd_frames) * frame_ticks
+        self._active_direction = self._active_range_side
+        self._range_unpinned_preview = False
+        self._recompute_staged_preview()
+        self._goto_ticks(edge_ticks)
+        self._sync_camera_and_projection()
+        self._update_overlay()
+
+    def _toolbar_range_down(self):
+        self._toolbar_adjust_range(-1)
+
+    def _toolbar_range_up(self):
+        self._toolbar_adjust_range(1)
+
+    def _toolbar_toggle_axis(self, axis):
+        axis = str(axis or "").lower()
+        if not self._axis_allowed(axis):
+            return
+        self._cancel_range_settle_timer()
+        if self._axis_move_axis == axis:
+            self._confirm_axis_move()
+        elif self._axis_move_axis is not None:
+            self._switch_axis_move(axis)
+        else:
+            self._start_axis_move(axis, from_drag=False)
+        self._update_overlay()
+
+    def _toolbar_axis_x(self):
+        self._toolbar_toggle_axis("x")
+
+    def _toolbar_axis_y(self):
+        self._toolbar_toggle_axis("y")
+
+    def _toolbar_axis_z(self):
+        self._toolbar_toggle_axis("z")
+
+    def _toolbar_floor_down(self):
+        self._toolbar_finish_axis_move_if_active()
+        self._cancel_range_settle_timer()
+        self._active_direction = (
+            self._active_range_side
+            if (self.mode == "click_range" and self.staged)
+            else None
+        )
+        delta = FLOOR_Y_FINE_STEP if self._shift_down else FLOOR_Y_STEP
+        self._set_floor_y(self.floor_y - delta)
+        self._update_overlay()
+
+    def _toolbar_floor_up(self):
+        self._toolbar_finish_axis_move_if_active()
+        self._cancel_range_settle_timer()
+        self._active_direction = (
+            self._active_range_side
+            if (self.mode == "click_range" and self.staged)
+            else None
+        )
+        delta = FLOOR_Y_FINE_STEP if self._shift_down else FLOOR_Y_STEP
+        self._set_floor_y(self.floor_y + delta)
+        self._update_overlay()
+
+    def _toolbar_floor_pick(self):
+        self._toolbar_finish_axis_move_if_active()
+        self._cancel_range_settle_timer()
+        self._active_direction = (
+            self._active_range_side
+            if (self.mode == "click_range" and self.staged)
+            else None
+        )
+        self._pick_floor_y_from_target()
+        self._update_overlay()
+
+    def _toolbar_floor_zero(self):
+        self._toolbar_finish_axis_move_if_active()
+        self._cancel_range_settle_timer()
+        self._active_direction = (
+            self._active_range_side
+            if (self.mode == "click_range" and self.staged)
+            else None
+        )
+        self._set_floor_y(0.0)
+        self._update_overlay()
+
+    def _toolbar_set_falloff(self, new_frames):
+        self._toolbar_finish_axis_move_if_active()
+        self._cancel_range_settle_timer()
+        clamped = int(clamp(new_frames, MIN_FALLOFF_FRAMES, MAX_FALLOFF_FRAMES))
+        need_repin = bool(self._range_unpinned_preview)
+        self._range_unpinned_preview = False
+        if self.mode == "click_range" and self.staged:
+            self._active_direction = self._active_range_side
+        if clamped != self.falloff_frames:
+            self.falloff_frames = clamped
+            self._save_settings()
+            need_repin = True
+        if self.staged and need_repin:
+            self._recompute_staged_preview()
+        self._update_overlay()
+
+    def _toolbar_falloff_down(self):
+        self._toolbar_set_falloff(self.falloff_frames - 1)
+
+    def _toolbar_falloff_up(self):
+        self._toolbar_set_falloff(self.falloff_frames + 1)
+
+    def _toolbar_cycle_falloff(self):
+        nxt = FALLOFF_PRESETS_FRAMES[0]
+        for preset in FALLOFF_PRESETS_FRAMES:
+            if preset > int(self.falloff_frames):
+                nxt = preset
+                break
+        self._toolbar_set_falloff(nxt)
+
+    def _toolbar_toggle_rotation(self):
+        self._toolbar_finish_axis_move_if_active()
+        self._cancel_range_settle_timer()
+        self.lock_rotation = not self.lock_rotation
+        self._save_settings()
+        if self.staged:
+            self._range_unpinned_preview = False
+            self._active_direction = (
+                self._active_range_side if self.mode == "click_range" else None
+            )
+            self._recompute_staged_preview()
+        self._update_overlay()
+
+    def _toolbar_toggle_tangents(self):
+        self._toolbar_finish_axis_move_if_active()
+        self._cancel_range_settle_timer()
+        self.auto_tangents = not self.auto_tangents
+        self._save_settings()
+        if self.staged:
+            self._range_unpinned_preview = False
+            self._active_direction = (
+                self._active_range_side if self.mode == "click_range" else None
+            )
+            self._recompute_staged_preview()
+        self._update_overlay()
+
+    def _toolbar_apply_staged(self):
+        self._toolbar_finish_axis_move_if_active()
+        if self.staged:
+            self._commit_staged()
+            self._update_overlay()
+
+    def _toolbar_cancel_staged(self):
+        self._toolbar_finish_axis_move_if_active()
+        if self.staged:
+            self._cancel_staged()
+            self._update_overlay()
 
     def _on_ui_event(self, watched, event):
         super(FootPinController, self)._on_ui_event(watched, event)
@@ -2050,6 +2357,8 @@ class FootPinController(MotionPathBrushBase):
                 self._overlay.hide()
             except Exception:
                 pass
+            if self._control_bar is not None:
+                self._control_bar.hide()
             return
         local_x, local_y = local_cursor_in_rect(
             self._cursor_global,
@@ -2159,8 +2468,14 @@ class FootPinController(MotionPathBrushBase):
             status["axis"] = self._axis_move_axis
             status["axis_line"] = axis_line
         self._brush_circle_visible = False
-        if self.mode == "brush" and (
-            self.painting or self._cursor_in_viewer(self._cursor_global)
+        over_bar = (
+            not self.painting
+            and self._cursor_over_control_bar(self._cursor_global)
+        )
+        if (
+            self.mode == "brush"
+            and not over_bar
+            and (self.painting or self._cursor_in_viewer(self._cursor_global))
         ):
             color = PAINT_COLOR if self.painting else HOVER_COLOR
             status["brush_circle"] = (
@@ -2176,15 +2491,33 @@ class FootPinController(MotionPathBrushBase):
             self._overlay.show()
             if repaint_immediately:
                 self._overlay.repaint()
+        self._sync_control_bar()
 
     def should_pass_through(self, payload):
-        if self._axis_move_axis is not None or self._dragging_timeline_handle is not None:
-            return False
         event_type = payload.get("type")
         button = payload.get("button")
         cursor = payload.get("cursor")
         if cursor is None:
             cursor = self._cursor_global
+
+        if (
+            not (
+                self.painting
+                or self.dragging_click
+                or self._dragging_timeline_handle is not None
+            )
+            and event_type
+            in ("mouse_press", "mouse_move", "mouse_release", "context_menu")
+            and self._cursor_over_control_bar(cursor)
+        ):
+            if event_type == "mouse_move" and cursor is not None:
+                self._cursor_global = (float(cursor[0]), float(cursor[1]))
+                if self.mode == "brush" and self._brush_circle_visible:
+                    self._update_overlay()
+            return True
+
+        if self._axis_move_axis is not None or self._dragging_timeline_handle is not None:
+            return False
 
         if self.pending_right_exit and event_type == "mouse_release" and button == "right":
             return False

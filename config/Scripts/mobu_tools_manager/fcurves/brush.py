@@ -6,6 +6,15 @@ import bisect
 import math
 import time
 
+from ..interactions.floating_toolbar import (
+    is_application_active,
+    parent_window_for_surface,
+    qt_application_instance,
+)
+from .brush_toolbar import (
+    FCurveBrushControlBar,
+    sweep_stale_fcurve_brush_toolbars,
+)
 from .discovery import displayed_curve_records, find_visible_fcurve_surface
 from .snapshots import _key_selected, _key_value
 from .view_sync import (
@@ -39,6 +48,9 @@ def _valid_widget(widget):
 MIN_RADIUS_PX = 10
 MAX_RADIUS_PX = 250
 RADIUS_STEP_PX = 5
+RADIUS_PRESETS_PX = (25, 45, 80, 130)
+STRENGTH_STEP = 0.05
+STRENGTH_PRESETS = (0.15, 0.35, 0.60, 0.85)
 MIN_STEP_DISTANCE_PX = 2.0
 MIN_STEP_INTERVAL_S = 0.016
 HOLD_STEP_INTERVAL_S = 0.030
@@ -232,6 +244,8 @@ class FCurveSmoothBrushController(object):
         self._transform_dirty = False
         self._overlay_rect = None
         self._overlay = None
+        self._control_bar = None
+        self._app_active = True
         self._cursor_claimed = False
         self._stroke_undo = None
         self._stroke_dirty_eval = False
@@ -278,20 +292,24 @@ class FCurveSmoothBrushController(object):
             camera_sync if camera_sync in SUPPORTED_CAMERA_SYNC_MODES else "auto"
         )
 
-    def _save_settings(self):
+    def _persist_fcurves_settings(self, updates):
         if self.manager is not None and hasattr(
             self.manager, "update_fcurves_settings"
         ):
             try:
-                self.manager.update_fcurves_settings(
-                    {
-                        "brush_radius_px": int(self.radius_px),
-                        "brush_lock_selected": bool(self.lock_selected),
-                        "brush_mode": str(self.mode),
-                    }
-                )
+                self.manager.update_fcurves_settings(dict(updates))
             except Exception:
                 pass
+
+    def _save_settings(self):
+        self._persist_fcurves_settings(
+            {
+                "brush_radius_px": int(self.radius_px),
+                "brush_strength": float(self.strength),
+                "brush_lock_selected": bool(self.lock_selected),
+                "brush_mode": str(self.mode),
+            }
+        )
 
     def _ensure_surface(self):
         if _valid_widget(self.surface):
@@ -340,16 +358,8 @@ class FCurveSmoothBrushController(object):
                         previous_digest=prev_digest,
                     )
         self._overlay = self.context.overlays.claim(self, self._overlay_rect)
-        try:
-            self._cursor_claimed = bool(
-                self.context.overlays.claim_cursor(
-                    self,
-                    self.surface,
-                    "brush",
-                )
-            )
-        except Exception:
-            self._cursor_claimed = False
+        # Keep the normal OS pointer visible so the user can click the floating toolbar.
+        self._cursor_claimed = False
         self.context.input.claim(
             self,
             self.handle_input,
@@ -365,13 +375,21 @@ class FCurveSmoothBrushController(object):
             except Exception:
                 pass
         self.active = True
+        self._app_active = is_application_active()
+        self._create_control_bar()
+        self._persist_fcurves_settings({"brush_last_mode": "smooth"})
         self._refresh_curve_cache()
         self._update_overlay(repaint_immediately=True)
+        if self._control_bar is not None:
+            self._control_bar.position_in_rect(self._overlay_rect)
+            if self._app_active:
+                self._control_bar.show()
         return True
 
     def stop(self):
         global _ACTIVE_BRUSH
         if not self.active:
+            self._destroy_control_bar()
             if _ACTIVE_BRUSH is self:
                 _ACTIVE_BRUSH = None
             return
@@ -380,6 +398,7 @@ class FCurveSmoothBrushController(object):
         self.pending_right_exit = False
         self._native_drag_active = False
         self._middle_drag_active = False
+        self._destroy_control_bar()
         if self._observer_attached:
             ui_ctx = getattr(self.context, "ui_context", None)
             rem_obs = getattr(ui_ctx, "remove_event_observer", None)
@@ -428,6 +447,77 @@ class FCurveSmoothBrushController(object):
             keep_navigating=keep_navigating,
         )
 
+    def _create_control_bar(self):
+        if qt_application_instance() is None:
+            return None
+        sweep_stale_fcurve_brush_toolbars()
+        bar = FCurveBrushControlBar(
+            callbacks={
+                "switch_mode": self._switch_to_grab_brush,
+                "radius_down": self._toolbar_radius_down,
+                "cycle_radius": self._toolbar_cycle_radius,
+                "radius_up": self._toolbar_radius_up,
+                "strength_down": self._toolbar_strength_down,
+                "cycle_strength": self._toolbar_cycle_strength,
+                "strength_up": self._toolbar_strength_up,
+                "toggle_shape": self._toolbar_toggle_shape,
+                "toggle_lock": self._toolbar_toggle_lock,
+                "sync_view": self._snap_and_resync_camera,
+                "close": self.stop,
+            },
+            parent_window=parent_window_for_surface(self.surface),
+        )
+        self._control_bar = bar
+        return bar
+
+    def _sync_control_bar(self):
+        bar = self._control_bar
+        if bar is None:
+            return
+        desynced = bool(
+            self.transform is not None and not transform_is_synced(self.transform)
+        )
+        bar.update_state(
+            tool_mode="smooth",
+            radius_px=self.radius_px,
+            strength=self.strength,
+            reach_mode=self.mode,
+            lock_selected=self.lock_selected,
+            desynced=desynced,
+            shift_down=self._shift_down,
+        )
+        if self._overlay_rect is not None:
+            bar.position_in_rect(self._overlay_rect)
+
+    def _destroy_control_bar(self):
+        bar = self._control_bar
+        self._control_bar = None
+        if bar is not None:
+            try:
+                bar.destroy()
+            except Exception:
+                pass
+
+    def _cursor_over_control_bar(self, global_pos):
+        bar = self._control_bar
+        if bar is None or global_pos is None:
+            return False
+        try:
+            return bool(bar.contains_global_point(global_pos))
+        except Exception:
+            return False
+
+    def _sync_app_visibility(self):
+        active_now = is_application_active()
+        if active_now != self._app_active:
+            self._app_active = active_now
+            if self._control_bar is not None:
+                if active_now:
+                    self._control_bar.show()
+                else:
+                    self._control_bar.hide()
+        return self._app_active
+
     def _on_ui_event(self, watched, event):
         if not self.active or self._capturing_snapshot or self.painting:
             return False
@@ -436,7 +526,10 @@ class FCurveSmoothBrushController(object):
             ename = str(getattr(etype, "name", etype))
         except Exception:
             return False
-        if ename not in ("Wheel", "MouseButtonRelease", "Resize"):
+        if ename in ("ApplicationActivate", "ApplicationDeactivate"):
+            self._sync_app_visibility()
+            return False
+        if ename not in ("Wheel", "MouseButtonRelease", "Resize", "Move"):
             return False
         try:
             cls_name = ""
@@ -500,6 +593,15 @@ class FCurveSmoothBrushController(object):
     def should_pass_through(self, payload):
         event_type = payload.get("type")
         button = payload.get("button")
+        cursor = payload.get("cursor") or payload.get("global_pos") or self._cursor_global
+        if not self.painting and event_type in (
+            "mouse_press",
+            "mouse_move",
+            "mouse_release",
+            "context_menu",
+        ):
+            if self._cursor_over_control_bar(cursor):
+                return True
         prev_digest = getattr(self.transform, "snapshot_digest", None)
         if event_type in ("key_press", "key_release"):
             key = str(payload.get("key") or "").upper()
@@ -624,6 +726,8 @@ class FCurveSmoothBrushController(object):
                 self._overlay_rect = _widget_global_rect(self.surface)
                 if self._overlay is not None:
                     self._overlay.set_rect(self._overlay_rect)
+                if self._control_bar is not None:
+                    self._control_bar.position_in_rect(self._overlay_rect)
             except Exception:
                 pass
             surface_before = self.surface
@@ -869,10 +973,14 @@ class FCurveSmoothBrushController(object):
         elif self.transform is not None and not transform_is_synced(self.transform):
             sync_tag = " | [Desync - C: Snap]"
 
+        over_bar = (
+            not self.painting
+            and self._cursor_over_control_bar(self._cursor_global)
+        )
         status = {
             "text": (
                 "Smooth Brush | R: %dpx | Str: %d%% | Lock Sel: %s | Mode: %s%s"
-                "  ([/]: Size | L: Lock | X: 1D/2D | C: Sync | Tab/G: Grab | Esc/RMB: Exit)"
+                "  ([/]: Size | -/=: Str | L: Lock | X: 1D/2D | C: Sync | Tab/G: Grab | Esc/RMB: Exit)"
                 % (
                     int(self.radius_px),
                     int(round(self.strength * (25.0 if self._shift_down else 100.0))),
@@ -881,29 +989,31 @@ class FCurveSmoothBrushController(object):
                     sync_tag,
                 )
             ),
-            "highlight_points": resolved_highlights,
+            "highlight_points": () if over_bar else resolved_highlights,
         }
-        if self.mode == "1d_time" and self.transform is not None:
-            _pl, plot_top, _pr, plot_bottom = self.transform.plot_rect
-            status["brush_band"] = (
-                float(local_x) - float(self.radius_px),
-                float(plot_top),
-                float(local_x) + float(self.radius_px),
-                float(plot_bottom),
-                color,
-            )
-        else:
-            status["brush_circle"] = (
-                float(local_x),
-                float(local_y),
-                float(self.radius_px),
-                color,
-            )
+        if not over_bar:
+            if self.mode == "1d_time" and self.transform is not None:
+                _pl, plot_top, _pr, plot_bottom = self.transform.plot_rect
+                status["brush_band"] = (
+                    float(local_x) - float(self.radius_px),
+                    float(plot_top),
+                    float(local_x) + float(self.radius_px),
+                    float(plot_bottom),
+                    color,
+                )
+            else:
+                status["brush_circle"] = (
+                    float(local_x),
+                    float(local_y),
+                    float(self.radius_px),
+                    color,
+                )
         self._overlay.update(status)
         if not self._overlay.widget.isVisible():
             self._overlay.show()
             if repaint_immediately:
                 self._overlay.repaint()
+        self._sync_control_bar()
 
     def _adjust_radius(self, delta_px):
         new_radius = int(
@@ -912,6 +1022,58 @@ class FCurveSmoothBrushController(object):
         if new_radius != self.radius_px:
             self.radius_px = new_radius
             self._save_settings()
+
+    def _adjust_strength(self, delta):
+        new_strength = round(float(_clamp(self.strength + delta, 0.05, 1.0)), 2)
+        if abs(new_strength - self.strength) > 1e-6:
+            self.strength = new_strength
+            self._save_settings()
+
+    def _toolbar_radius_down(self):
+        self._adjust_radius(-RADIUS_STEP_PX)
+        self._update_overlay()
+
+    def _toolbar_radius_up(self):
+        self._adjust_radius(RADIUS_STEP_PX)
+        self._update_overlay()
+
+    def _toolbar_cycle_radius(self):
+        nxt = RADIUS_PRESETS_PX[0]
+        for preset in RADIUS_PRESETS_PX:
+            if preset > int(self.radius_px):
+                nxt = preset
+                break
+        self.radius_px = int(_clamp(nxt, MIN_RADIUS_PX, MAX_RADIUS_PX))
+        self._save_settings()
+        self._update_overlay()
+
+    def _toolbar_strength_down(self):
+        self._adjust_strength(-STRENGTH_STEP)
+        self._update_overlay()
+
+    def _toolbar_strength_up(self):
+        self._adjust_strength(STRENGTH_STEP)
+        self._update_overlay()
+
+    def _toolbar_cycle_strength(self):
+        nxt = STRENGTH_PRESETS[0]
+        for preset in STRENGTH_PRESETS:
+            if preset > float(self.strength) + 1e-4:
+                nxt = preset
+                break
+        self.strength = round(float(_clamp(nxt, 0.05, 1.0)), 2)
+        self._save_settings()
+        self._update_overlay()
+
+    def _toolbar_toggle_shape(self):
+        self.mode = "1d_time" if self.mode == "2d" else "2d"
+        self._save_settings()
+        self._update_overlay()
+
+    def _toolbar_toggle_lock(self):
+        self.lock_selected = not self.lock_selected
+        self._save_settings()
+        self._update_overlay()
 
     def _switch_to_grab_brush(self):
         from .grab_brush import toggle_grab_brush
@@ -969,6 +1131,10 @@ class FCurveSmoothBrushController(object):
                 self._adjust_radius(-RADIUS_STEP_PX)
             elif key in ("]", "93"):
                 self._adjust_radius(RADIUS_STEP_PX)
+            elif key in ("-", "45", "MINUS"):
+                self._adjust_strength(-STRENGTH_STEP)
+            elif key in ("=", "+", "61", "43"):
+                self._adjust_strength(STRENGTH_STEP)
             elif key == "L":
                 self.lock_selected = not self.lock_selected
                 self._save_settings()

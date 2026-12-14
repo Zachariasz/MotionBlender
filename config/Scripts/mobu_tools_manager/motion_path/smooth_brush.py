@@ -5,15 +5,19 @@ from __future__ import absolute_import
 import math
 import time
 
+from ..interactions.floating_toolbar import qt_application_instance
 from ._base import MotionPathBrushBase
 from .math_ops import clamp, compute_3d_smooth_step_updates
+from .toolbar import MotionPathBrushControlBar, sweep_stale_motion_path_toolbars
 from .trajectory import SMOOTH_PALETTE, local_cursor_in_rect
 
 
 MIN_RADIUS_PX = 10
 MAX_RADIUS_PX = 300
 RADIUS_STEP_PX = 5
+RADIUS_PRESETS_PX = (30, 55, 90, 140)
 STRENGTH_STEP = 0.05
+STRENGTH_PRESETS = (0.15, 0.35, 0.60, 0.85)
 MIN_STEP_DISTANCE_PX = 2.0
 MIN_STEP_INTERVAL_S = 0.025
 
@@ -64,6 +68,59 @@ class MotionPathSmoothBrushController(MotionPathBrushBase):
                 "window_frames": int(self.window_frames),
             }
         )
+
+    def start(self):
+        started = super(MotionPathSmoothBrushController, self).start()
+        if started:
+            self._persist_settings({"brush_last_mode": "smooth"})
+        return started
+
+    def _create_control_bar(self):
+        if qt_application_instance() is None:
+            return None
+        sweep_stale_motion_path_toolbars()
+        bar = MotionPathBrushControlBar(
+            callbacks={
+                "switch_mode": self._switch_to_grab_brush,
+                "radius_down": self._toolbar_radius_down,
+                "cycle_radius": self._toolbar_cycle_radius,
+                "radius_up": self._toolbar_radius_up,
+                "strength_down": self._toolbar_strength_down,
+                "cycle_strength": self._toolbar_cycle_strength,
+                "strength_up": self._toolbar_strength_up,
+                "cycle_axis": self._cycle_axis_preset,
+                "cycle_window": self._cycle_window_preset,
+                "toggle_lock": self._toggle_lock_selected,
+                "toggle_tangents": self._toggle_auto_tangents,
+                "toggle_loop_pin": self._toggle_loop_pin,
+                "close": self.stop,
+            },
+            parent_window=self._control_bar_parent_window(),
+        )
+        self._control_bar = bar
+        return bar
+
+    def _sync_control_bar(self):
+        bar = self._control_bar
+        if bar is None:
+            return
+        bar.update_state(
+            mode="smooth",
+            target_labels=self._target_labels(),
+            radius_px=self.radius_px,
+            strength=self.strength,
+            axis_label=self.axis_constraint.label,
+            window_enabled=self.window_enabled,
+            window_frames=self.window_frames,
+            lock_selected=self.lock_selected,
+            locked_count=self._locked_key_count(),
+            auto_tangents=self.auto_tangents,
+            has_loop=self._any_target_looped(),
+            loop_pin_endpoints=self.loop_pin_endpoints,
+            shift_down=self._shift_down,
+        )
+        if self._overlay_rect is not None:
+            bar.position_in_rect(self._overlay_rect)
 
     def stop(self):
         global _ACTIVE_MOTION_PATH_SMOOTH_BRUSH
@@ -228,15 +285,13 @@ class MotionPathSmoothBrushController(MotionPathBrushBase):
         eff_pct = int(
             round(self.strength * (25.0 if self._shift_down else 100.0))
         )
+        over_bar = (
+            not self.painting
+            and self._cursor_over_control_bar(self._cursor_global)
+        )
         status = {
             "motion_paths": self._build_overlay_motion_paths(),
-            "highlight_points": highlights,
-            "brush_circle": (
-                float(local_x),
-                float(local_y),
-                float(self.radius_px),
-                color,
-            ),
+            "highlight_points": () if over_bar else highlights,
             "text": (
                 "3D Smooth Brush | R: %dpx | Str: %d%% | %s | Win: %s | Lock: %s | AutoTan: %s%s"
                 "  ([/]: Size | -/=: Str | X/Y/Z: Axis | W: Win | ,/.: +/-f | L: Lock | T: Tan%s | Tab/G: Grab | Esc/RMB: Exit)"
@@ -252,11 +307,19 @@ class MotionPathSmoothBrushController(MotionPathBrushBase):
                 )
             ),
         }
+        if not over_bar:
+            status["brush_circle"] = (
+                float(local_x),
+                float(local_y),
+                float(self.radius_px),
+                color,
+            )
         self._overlay.update(status)
         if not self._overlay.widget.isVisible():
             self._overlay.show()
             if repaint_immediately:
                 self._overlay.repaint()
+        self._sync_control_bar()
 
     def _adjust_radius(self, delta_px):
         new_radius = int(clamp(self.radius_px + delta_px, MIN_RADIUS_PX, MAX_RADIUS_PX))
@@ -269,6 +332,42 @@ class MotionPathSmoothBrushController(MotionPathBrushBase):
         if abs(new_strength - self.strength) > 1e-6:
             self.strength = new_strength
             self._save_settings()
+
+    def _toolbar_radius_down(self):
+        self._adjust_radius(-RADIUS_STEP_PX)
+        self._update_overlay()
+
+    def _toolbar_radius_up(self):
+        self._adjust_radius(RADIUS_STEP_PX)
+        self._update_overlay()
+
+    def _toolbar_cycle_radius(self):
+        nxt = RADIUS_PRESETS_PX[0]
+        for preset in RADIUS_PRESETS_PX:
+            if preset > int(self.radius_px):
+                nxt = preset
+                break
+        self.radius_px = int(clamp(nxt, MIN_RADIUS_PX, MAX_RADIUS_PX))
+        self._save_settings()
+        self._update_overlay()
+
+    def _toolbar_strength_down(self):
+        self._adjust_strength(-STRENGTH_STEP)
+        self._update_overlay()
+
+    def _toolbar_strength_up(self):
+        self._adjust_strength(STRENGTH_STEP)
+        self._update_overlay()
+
+    def _toolbar_cycle_strength(self):
+        nxt = STRENGTH_PRESETS[0]
+        for preset in STRENGTH_PRESETS:
+            if preset > float(self.strength) + 1e-4:
+                nxt = preset
+                break
+        self.strength = round(float(clamp(nxt, 0.05, 1.0)), 2)
+        self._save_settings()
+        self._update_overlay()
 
     def _switch_to_grab_brush(self):
         from .grab_brush import toggle_motion_path_grab_brush

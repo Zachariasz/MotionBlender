@@ -6,6 +6,7 @@ from __future__ import absolute_import
 SUPPORTED_FEATHER_MODES = ("bridge", "relax")
 SUPPORTED_SMOOTH_KEYS_MODES = ("hermite", "linear")
 SUPPORTED_BRUSH_MODES = ("2d", "1d_time")
+SUPPORTED_BRUSH_LAST_MODES = ("smooth", "grab")
 SUPPORTED_BRUSH_CAMERA_SYNC_MODES = ("auto", "always_frame", "off")
 SUPPORTED_GRAB_FALLOFFS = ("smooth", "sphere", "linear", "sharp")
 SUPPORTED_WARP_INTERPOLATIONS = ("pchip", "catmull_rom", "linear")
@@ -31,6 +32,7 @@ DEFAULTS = {
     "smooth_keys_tension": 1.0,
     "smooth_keys_auto_tangents": True,
     "flatten_edge_tension": 0.65,
+    "brush_last_mode": "smooth",
     "brush_radius_px": 45,
     "brush_strength": 0.35,
     "brush_lock_selected": True,
@@ -152,6 +154,12 @@ def validate_fcurves_settings(values=None):
         raise ValueError("Flatten edge tension must be a number.")
     if flatten_edge_tension < 0.0 or flatten_edge_tension > 1.0:
         raise ValueError("Flatten edge tension must be between 0.0 and 1.0.")
+
+    brush_last_mode = str(
+        incoming.get("brush_last_mode", DEFAULTS["brush_last_mode"]) or ""
+    ).strip().lower()
+    if brush_last_mode not in SUPPORTED_BRUSH_LAST_MODES:
+        raise ValueError("Brush last mode must be 'smooth' or 'grab'.")
 
     try:
         brush_radius_px = int(
@@ -504,6 +512,7 @@ def validate_fcurves_settings(values=None):
         "smooth_keys_tension": round(smooth_keys_tension, 4),
         "smooth_keys_auto_tangents": smooth_keys_auto_tangents,
         "flatten_edge_tension": round(flatten_edge_tension, 4),
+        "brush_last_mode": brush_last_mode,
         "brush_radius_px": brush_radius_px,
         "brush_strength": round(brush_strength, 4),
         "brush_lock_selected": brush_lock_selected,

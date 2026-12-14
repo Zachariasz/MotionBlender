@@ -3,6 +3,11 @@
 from __future__ import absolute_import
 
 from ..fcurves.feather import frame_ticks_for_context
+from ..interactions.floating_toolbar import (
+    is_application_active,
+    parent_window_for_surface,
+    qt_application_instance,
+)
 from .math_ops import (
     ALL_AXES,
     MotionPathAxisConstraint,
@@ -25,6 +30,16 @@ from .trajectory import (
 MIN_WINDOW_FRAMES = 3
 MAX_WINDOW_FRAMES = 240
 WINDOW_STEP_FRAMES = 5
+WINDOW_CYCLE_PRESETS = (None, 15, 30, 60)
+AXIS_CYCLE_PRESETS = (
+    ALL_AXES,
+    frozenset(("x",)),
+    frozenset(("y",)),
+    frozenset(("z",)),
+    frozenset(("y", "z")),
+    frozenset(("x", "z")),
+    frozenset(("x", "y")),
+)
 
 
 class MotionPathBrushBase(object):
@@ -33,7 +48,7 @@ class MotionPathBrushBase(object):
     handles_wheel = True
     wheel_requires_shift = True
     pass_through_space = True
-    claim_blank_cursor = True
+    claim_blank_cursor = False
     operation_name = "motion_path_brush"
     undo_label = "3D Motion Path Brush"
     palette = SMOOTH_PALETTE
@@ -86,6 +101,8 @@ class MotionPathBrushBase(object):
 
         self._overlay = None
         self._overlay_rect = None
+        self._control_bar = None
+        self._app_active = True
         self._cursor_claimed = False
         self._cursor_global = (
             (float(initial_cursor[0]), float(initial_cursor[1]))
@@ -281,20 +298,28 @@ class MotionPathBrushBase(object):
             except Exception:
                 pass
         self.active = True
+        self._app_active = is_application_active()
+        self._create_control_bar()
         self._sync_camera_and_projection(force=True)
         self._update_overlay(repaint_immediately=True)
+        if self._control_bar is not None:
+            self._control_bar.position_in_rect(self._overlay_rect)
+            if self._app_active:
+                self._control_bar.show()
         if self._is_playing():
             self._schedule_projection_refresh(33)
         return True
 
     def stop(self):
         if not self.active:
+            self._destroy_control_bar()
             return
         self.active = False
         self.pending_right_exit = False
         self._suppress_next_right_release = False
         self._native_drag_active = False
         self._native_drag_button = None
+        self._destroy_control_bar()
         if self._observer_attached:
             rem_obs = getattr(self.context, "remove_ui_event_observer", None)
             if not callable(rem_obs):
@@ -381,11 +406,80 @@ class MotionPathBrushBase(object):
         except Exception:
             pass
 
+    def _create_control_bar(self):
+        return None
+
+    def _sync_control_bar(self):
+        if self._control_bar is not None and self._overlay_rect is not None:
+            self._control_bar.position_in_rect(self._overlay_rect)
+
+    def _destroy_control_bar(self):
+        bar = self._control_bar
+        self._control_bar = None
+        if bar is not None:
+            try:
+                bar.destroy()
+            except Exception:
+                pass
+
+    def _control_bar_parent_window(self):
+        if qt_application_instance() is None:
+            return None
+        return parent_window_for_surface(self.surface)
+
+    def _payload_cursor(self, payload):
+        pos = payload.get("cursor")
+        if pos is None:
+            pos = payload.get("global_pos")
+        if pos is None:
+            return self._cursor_global
+        return (float(pos[0]), float(pos[1]))
+
+    def _cursor_over_control_bar(self, global_pos):
+        bar = self._control_bar
+        if bar is None or global_pos is None:
+            return False
+        try:
+            return bool(bar.contains_global_point(global_pos))
+        except Exception:
+            return False
+
+    def _sync_app_visibility(self):
+        active_now = is_application_active()
+        if active_now != self._app_active:
+            self._app_active = active_now
+            if self._control_bar is not None:
+                if active_now:
+                    self._control_bar.show()
+                else:
+                    self._control_bar.hide()
+        return self._app_active
+
+    def _target_labels(self):
+        labels = []
+        for target in self.targets:
+            model = getattr(target, "model", None)
+            name = ""
+            if model is not None:
+                try:
+                    name = str(getattr(model, "Name", "") or "")
+                except Exception:
+                    name = ""
+            if name:
+                labels.append(name)
+        return tuple(labels)
+
     def _on_overlay_rect_changed(self):
+        if self._control_bar is not None and self._overlay_rect is not None:
+            self._control_bar.position_in_rect(self._overlay_rect)
         return None
 
     def _on_surface_visibility_changed(self, visible):
-        del visible
+        if self._control_bar is not None:
+            if visible and self._app_active:
+                self._control_bar.show()
+            else:
+                self._control_bar.hide()
         return None
 
     def _on_ui_event(self, watched, event):
@@ -395,6 +489,9 @@ class MotionPathBrushBase(object):
             etype = event.type()
             ename = str(getattr(etype, "name", etype))
         except Exception:
+            return False
+        if ename in ("ApplicationActivate", "ApplicationDeactivate"):
+            self._sync_app_visibility()
             return False
         if ename not in (
             "Wheel",
@@ -466,6 +563,14 @@ class MotionPathBrushBase(object):
     def should_pass_through(self, payload):
         event_type = payload.get("type")
         button = payload.get("button")
+        if not self._is_stroking() and event_type in (
+            "mouse_press",
+            "mouse_move",
+            "mouse_release",
+            "context_menu",
+        ):
+            if self._cursor_over_control_bar(self._payload_cursor(payload)):
+                return True
         if event_type in ("key_press", "key_release"):
             key = str(payload.get("key") or "").upper()
             if key in ("SHIFT", "CONTROL", "ALT"):
@@ -715,3 +820,44 @@ class MotionPathBrushBase(object):
             self.loop_pin_endpoints = not self.loop_pin_endpoints
             return "handled"
         return None
+
+    def _cycle_axis_preset(self):
+        cur = frozenset(self.axis_constraint.active_axes)
+        try:
+            idx = AXIS_CYCLE_PRESETS.index(cur)
+        except ValueError:
+            idx = -1
+        nxt = AXIS_CYCLE_PRESETS[(idx + 1) % len(AXIS_CYCLE_PRESETS)]
+        self.axis_constraint.active_axes = frozenset(nxt)
+        self._update_overlay()
+
+    def _cycle_window_preset(self):
+        cur_key = int(self.window_frames) if self.window_enabled else None
+        if cur_key in WINDOW_CYCLE_PRESETS:
+            nxt = WINDOW_CYCLE_PRESETS[
+                (WINDOW_CYCLE_PRESETS.index(cur_key) + 1)
+                % len(WINDOW_CYCLE_PRESETS)
+            ]
+        else:
+            nxt = WINDOW_CYCLE_PRESETS[0]
+        if nxt is None:
+            self.window_enabled = False
+        else:
+            self.window_enabled = True
+            self.window_frames = int(nxt)
+        self._save_settings()
+        self._update_overlay()
+
+    def _toggle_lock_selected(self):
+        self.lock_selected = not self.lock_selected
+        self._save_settings()
+        self._update_overlay()
+
+    def _toggle_auto_tangents(self):
+        self.auto_tangents = not self.auto_tangents
+        self._save_settings()
+        self._update_overlay()
+
+    def _toggle_loop_pin(self):
+        self.loop_pin_endpoints = not self.loop_pin_endpoints
+        self._update_overlay()

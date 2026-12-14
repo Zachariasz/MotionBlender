@@ -277,13 +277,8 @@ class SettingsTests(unittest.TestCase):
                 },
                 {
                     "kind": "feature",
-                    "label": "Motion Path Smooth Brush",
-                    "target": "viewer.motion_path_smooth_brush",
-                },
-                {
-                    "kind": "feature",
-                    "label": "Motion Path Grab Brush",
-                    "target": "viewer.motion_path_grab_brush",
+                    "label": "Motion Path Brush",
+                    "target": "viewer.motion_path_brush",
                 },
                 {
                     "kind": "feature",
@@ -352,8 +347,8 @@ class SettingsTests(unittest.TestCase):
                 },
                 {
                     "kind": "feature",
-                    "label": "Smooth Brush",
-                    "target": "fcurves.smooth_brush",
+                    "label": "Curve Brush",
+                    "target": "fcurves.brush",
                 },
                 {
                     "kind": "feature",
@@ -369,11 +364,6 @@ class SettingsTests(unittest.TestCase):
                     "kind": "feature",
                     "label": "Soften Knee Pops",
                     "target": "fcurves.knee_pop_soften",
-                },
-                {
-                    "kind": "feature",
-                    "label": "Grab Brush",
-                    "target": "fcurves.grab_brush",
                 },
                 {
                     "kind": "feature",
@@ -404,7 +394,7 @@ class SettingsTests(unittest.TestCase):
             }
         )
         viewer = migrated["contexts"]["viewer"]
-        self.assertEqual(14, migrated["version"])
+        self.assertEqual(15, migrated["version"])
         self.assertEqual("objects.find_in_hierarchy", viewer[1]["target"])
         self.assertIn(
             "fcurves.contact_lock",
@@ -423,6 +413,14 @@ class SettingsTests(unittest.TestCase):
             ],
         )
         self.assertIn(
+            "viewer.motion_path_brush",
+            [
+                entry["target"]
+                for entry in viewer
+                if entry["kind"] == "feature"
+            ],
+        )
+        self.assertNotIn(
             "viewer.motion_path_smooth_brush",
             [
                 entry["target"]
@@ -430,7 +428,7 @@ class SettingsTests(unittest.TestCase):
                 if entry["kind"] == "feature"
             ],
         )
-        self.assertIn(
+        self.assertNotIn(
             "viewer.motion_path_grab_brush",
             [
                 entry["target"]
@@ -487,6 +485,22 @@ class SettingsTests(unittest.TestCase):
             ],
         )
         self.assertIn(
+            "fcurves.brush",
+            [
+                entry["target"]
+                for entry in migrated["contexts"]["fcurves"]
+                if entry["kind"] == "feature"
+            ],
+        )
+        self.assertNotIn(
+            "fcurves.smooth_brush",
+            [
+                entry["target"]
+                for entry in migrated["contexts"]["fcurves"]
+                if entry["kind"] == "feature"
+            ],
+        )
+        self.assertNotIn(
             "fcurves.grab_brush",
             [
                 entry["target"]
@@ -529,7 +543,7 @@ class SettingsTests(unittest.TestCase):
 
         removed = validate_quick_favorites_settings(
             {
-                "version": 14,
+                "version": 15,
                 "contexts": {
                     "viewer": viewer[:1],
                     "timeline": [],
@@ -544,12 +558,68 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual([], removed["contexts"]["timeline"])
         self.assertEqual([], removed["contexts"]["fcurves"])
 
+    def test_quick_favorites_v14_to_v15_consolidates_smooth_and_grab_pairs(self):
+        v14 = {
+            "version": 14,
+            "contexts": {
+                "viewer": [
+                    {
+                        "kind": "feature",
+                        "label": "Motion Path Smooth Brush",
+                        "target": "viewer.motion_path_smooth_brush",
+                    },
+                    {
+                        "kind": "feature",
+                        "label": "Motion Path Grab Brush",
+                        "target": "viewer.motion_path_grab_brush",
+                    },
+                    {
+                        "kind": "feature",
+                        "label": "3D Foot Pin",
+                        "target": "viewer.foot_pin",
+                    },
+                ],
+                "fcurves": [
+                    {
+                        "kind": "feature",
+                        "label": "Smooth Brush",
+                        "target": "fcurves.smooth_brush",
+                    },
+                    {
+                        "kind": "feature",
+                        "label": "Grab Brush",
+                        "target": "fcurves.grab_brush",
+                    },
+                    {
+                        "kind": "feature",
+                        "label": "Motion Path Smooth Brush",
+                        "target": "viewer.motion_path_smooth_brush",
+                    },
+                    {
+                        "kind": "feature",
+                        "label": "Motion Path Grab Brush",
+                        "target": "viewer.motion_path_grab_brush",
+                    },
+                ],
+            },
+        }
+        migrated = validate_quick_favorites_settings(v14)
+        self.assertEqual(15, migrated["version"])
+        self.assertEqual(
+            ["viewer.motion_path_brush", "viewer.foot_pin"],
+            [e["target"] for e in migrated["contexts"]["viewer"]],
+        )
+        self.assertEqual(
+            ["fcurves.brush", "viewer.motion_path_brush"],
+            [e["target"] for e in migrated["contexts"]["fcurves"]],
+        )
+
     def test_manager_preserves_quick_favorites_migration_version_on_save(self):
         class FakeSettings(object):
             def __init__(self):
                 self.data = {
                     "quick_favorites": {
-                        "version": 14,
+                        "version": 15,
                         "contexts": {"viewer": []},
                     }
                 }
@@ -565,7 +635,7 @@ class SettingsTests(unittest.TestCase):
             {"contexts": {"viewer": []}}
         )
 
-        self.assertEqual(14, updated["version"])
+        self.assertEqual(15, updated["version"])
         self.assertEqual([], updated["contexts"]["viewer"])
         self.assertTrue(manager.settings.saved)
 

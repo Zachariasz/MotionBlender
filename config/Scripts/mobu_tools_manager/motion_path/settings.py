@@ -5,8 +5,10 @@ from __future__ import absolute_import
 
 SUPPORTED_GRAB_FALLOFFS = ("smooth", "sphere", "linear", "sharp")
 SUPPORTED_FOOT_PIN_MODES = ("brush", "click_range")
+SUPPORTED_BRUSH_LAST_MODES = ("smooth", "grab")
 
 DEFAULTS = {
+    "brush_last_mode": "smooth",
     "smooth_radius_px": 55,
     "smooth_strength": 0.35,
     "smooth_lock_selected": False,
@@ -45,6 +47,15 @@ def _coerce_bool(value, default):
 def validate_motion_path_settings(values=None):
     """Validate and normalize 3D Motion Path brush tool settings."""
     incoming = values if isinstance(values, dict) else {}
+
+    brush_last_mode = str(
+        incoming.get("brush_last_mode", DEFAULTS["brush_last_mode"]) or ""
+    ).strip().lower()
+    if brush_last_mode not in SUPPORTED_BRUSH_LAST_MODES:
+        raise ValueError(
+            "Motion Path brush last mode must be one of: %s."
+            % ", ".join(SUPPORTED_BRUSH_LAST_MODES)
+        )
 
     try:
         smooth_radius_px = int(
@@ -179,6 +190,7 @@ def validate_motion_path_settings(values=None):
     )
 
     return {
+        "brush_last_mode": str(brush_last_mode),
         "smooth_radius_px": int(smooth_radius_px),
         "smooth_strength": float(smooth_strength),
         "smooth_lock_selected": bool(smooth_lock_selected),

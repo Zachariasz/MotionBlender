@@ -21,12 +21,14 @@ FCURVE_ADD_KEY_FEATURE_ID = "fcurves.add_key"
 FCURVE_SYNC_LOOP_FEATURE_ID = "fcurves.sync_loop_tangents"
 FCURVE_FEATHER_FEATURE_ID = "fcurves.feather_neighbors"
 FCURVE_SMOOTH_KEYS_FEATURE_ID = "fcurves.smooth_keys"
+FCURVE_UNIFIED_BRUSH_FEATURE_ID = "fcurves.brush"
 FCURVE_BRUSH_FEATURE_ID = "fcurves.smooth_brush"
 FCURVE_GRAB_BRUSH_FEATURE_ID = "fcurves.grab_brush"
 FCURVE_WARP_FEATURE_ID = "fcurves.warp_curve"
 FCURVE_CONTACT_LOCK_FEATURE_ID = "fcurves.contact_lock"
 FCURVE_KNEE_POP_FEATURE_ID = "fcurves.knee_pop_soften"
 FCURVE_LIMB_POP_SCULPT_FEATURE_ID = "fcurves.limb_pop_sculpt"
+VIEWER_MOTION_PATH_BRUSH_FEATURE_ID = "viewer.motion_path_brush"
 VIEWER_MOTION_PATH_SMOOTH_BRUSH_FEATURE_ID = "viewer.motion_path_smooth_brush"
 VIEWER_MOTION_PATH_GRAB_BRUSH_FEATURE_ID = "viewer.motion_path_grab_brush"
 VIEWER_MOTION_PATH_TIME_OFFSET_FEATURE_ID = "viewer.motion_path_time_offset"
@@ -36,7 +38,7 @@ TIMELINE_MARKER_LABELS_FEATURE_ID = "animation.timeline_marker_labels"
 TIMELINE_ALT_RANGE_FEATURE_ID = "animation.timeline_toggle_alt_range"
 FIND_IN_HIERARCHY_FEATURE_ID = "objects.find_in_hierarchy"
 LEGACY_FCURVE_ADD_KEY_ACTION = "action.fcurve.insert_key"
-SETTINGS_VERSION = 14
+SETTINGS_VERSION = 15
 
 
 DEFAULT_CONTEXTS = {
@@ -75,13 +77,8 @@ DEFAULT_CONTEXTS = {
         },
         {
             "kind": "feature",
-            "label": "Motion Path Smooth Brush",
-            "target": VIEWER_MOTION_PATH_SMOOTH_BRUSH_FEATURE_ID,
-        },
-        {
-            "kind": "feature",
-            "label": "Motion Path Grab Brush",
-            "target": VIEWER_MOTION_PATH_GRAB_BRUSH_FEATURE_ID,
+            "label": "Motion Path Brush",
+            "target": VIEWER_MOTION_PATH_BRUSH_FEATURE_ID,
         },
         {
             "kind": "feature",
@@ -139,13 +136,8 @@ DEFAULT_CONTEXTS = {
         },
         {
             "kind": "feature",
-            "label": "Smooth Brush",
-            "target": FCURVE_BRUSH_FEATURE_ID,
-        },
-        {
-            "kind": "feature",
-            "label": "Grab Brush",
-            "target": FCURVE_GRAB_BRUSH_FEATURE_ID,
+            "label": "Curve Brush",
+            "target": FCURVE_UNIFIED_BRUSH_FEATURE_ID,
         },
         {
             "kind": "feature",
@@ -169,13 +161,8 @@ DEFAULT_CONTEXTS = {
         },
         {
             "kind": "feature",
-            "label": "Motion Path Smooth Brush",
-            "target": VIEWER_MOTION_PATH_SMOOTH_BRUSH_FEATURE_ID,
-        },
-        {
-            "kind": "feature",
-            "label": "Motion Path Grab Brush",
-            "target": VIEWER_MOTION_PATH_GRAB_BRUSH_FEATURE_ID,
+            "label": "Motion Path Brush",
+            "target": VIEWER_MOTION_PATH_BRUSH_FEATURE_ID,
         },
         {
             "kind": "feature",
@@ -322,6 +309,30 @@ def _normalize_entries(entries):
     return normalized
 
 
+def _consolidate_feature_pair(entries, old_targets, unified_label, unified_target):
+    old_set = set(old_targets)
+    has_unified = any(
+        entry.get("kind") == "feature" and entry.get("target") == unified_target
+        for entry in entries
+    )
+    out = []
+    emitted = has_unified
+    for entry in entries:
+        if entry.get("kind") == "feature" and entry.get("target") in old_set:
+            if not emitted:
+                out.append(
+                    {
+                        "kind": "feature",
+                        "label": unified_label,
+                        "target": unified_target,
+                    }
+                )
+                emitted = True
+            continue
+        out.append(entry)
+    return out
+
+
 def _migrate_viewer_entries(entries, incoming_version=0):
     if incoming_version < 3 and not any(
         entry.get("kind") == "feature"
@@ -370,26 +381,19 @@ def _migrate_viewer_entries(entries, incoming_version=0):
     if incoming_version < 10:
         if not any(
             entry.get("kind") == "feature"
-            and entry.get("target") == VIEWER_MOTION_PATH_SMOOTH_BRUSH_FEATURE_ID
-            for entry in entries
-        ):
-            entries.append(
-                {
-                    "kind": "feature",
-                    "label": "Motion Path Smooth Brush",
-                    "target": VIEWER_MOTION_PATH_SMOOTH_BRUSH_FEATURE_ID,
-                }
+            and entry.get("target")
+            in (
+                VIEWER_MOTION_PATH_BRUSH_FEATURE_ID,
+                VIEWER_MOTION_PATH_SMOOTH_BRUSH_FEATURE_ID,
+                VIEWER_MOTION_PATH_GRAB_BRUSH_FEATURE_ID,
             )
-        if not any(
-            entry.get("kind") == "feature"
-            and entry.get("target") == VIEWER_MOTION_PATH_GRAB_BRUSH_FEATURE_ID
             for entry in entries
         ):
             entries.append(
                 {
                     "kind": "feature",
-                    "label": "Motion Path Grab Brush",
-                    "target": VIEWER_MOTION_PATH_GRAB_BRUSH_FEATURE_ID,
+                    "label": "Motion Path Brush",
+                    "target": VIEWER_MOTION_PATH_BRUSH_FEATURE_ID,
                 }
             )
     if incoming_version < 11 and not any(
@@ -440,6 +444,16 @@ def _migrate_viewer_entries(entries, incoming_version=0):
                 "target": VIEWER_ROTATION_MOTION_PATH_FEATURE_ID,
             }
         )
+    if incoming_version < 15:
+        entries = _consolidate_feature_pair(
+            entries,
+            (
+                VIEWER_MOTION_PATH_SMOOTH_BRUSH_FEATURE_ID,
+                VIEWER_MOTION_PATH_GRAB_BRUSH_FEATURE_ID,
+            ),
+            "Motion Path Brush",
+            VIEWER_MOTION_PATH_BRUSH_FEATURE_ID,
+        )
     return entries
 
 
@@ -476,14 +490,22 @@ def _migrate_fcurves_entries(entries, incoming_version=0):
                     "target": FCURVE_FEATHER_FEATURE_ID,
                 }
             )
-        if FCURVE_BRUSH_FEATURE_ID not in existing_targets:
+        if not (
+            {
+                FCURVE_UNIFIED_BRUSH_FEATURE_ID,
+                FCURVE_BRUSH_FEATURE_ID,
+                FCURVE_GRAB_BRUSH_FEATURE_ID,
+            }
+            & existing_targets
+        ):
             additions.append(
                 {
                     "kind": "feature",
-                    "label": "Smooth Brush",
-                    "target": FCURVE_BRUSH_FEATURE_ID,
+                    "label": "Curve Brush",
+                    "target": FCURVE_UNIFIED_BRUSH_FEATURE_ID,
                 }
             )
+            existing_targets.add(FCURVE_UNIFIED_BRUSH_FEATURE_ID)
     if incoming_version < 5:
         if FCURVE_WARP_FEATURE_ID not in existing_targets:
             additions.append(
@@ -512,14 +534,22 @@ def _migrate_fcurves_entries(entries, incoming_version=0):
                 }
             )
     if incoming_version < 8:
-        if FCURVE_GRAB_BRUSH_FEATURE_ID not in existing_targets:
+        if not (
+            {
+                FCURVE_UNIFIED_BRUSH_FEATURE_ID,
+                FCURVE_BRUSH_FEATURE_ID,
+                FCURVE_GRAB_BRUSH_FEATURE_ID,
+            }
+            & existing_targets
+        ):
             additions.append(
                 {
                     "kind": "feature",
-                    "label": "Grab Brush",
-                    "target": FCURVE_GRAB_BRUSH_FEATURE_ID,
+                    "label": "Curve Brush",
+                    "target": FCURVE_UNIFIED_BRUSH_FEATURE_ID,
                 }
             )
+            existing_targets.add(FCURVE_UNIFIED_BRUSH_FEATURE_ID)
     if incoming_version < 9:
         if FCURVE_SMOOTH_KEYS_FEATURE_ID not in existing_targets:
             additions.append(
@@ -542,6 +572,22 @@ def _migrate_fcurves_entries(entries, incoming_version=0):
         if entries and entries[-1].get("kind") != "separator":
             entries.append({"kind": "separator"})
         entries.extend(additions)
+    if incoming_version < 15:
+        entries = _consolidate_feature_pair(
+            entries,
+            (FCURVE_BRUSH_FEATURE_ID, FCURVE_GRAB_BRUSH_FEATURE_ID),
+            "Curve Brush",
+            FCURVE_UNIFIED_BRUSH_FEATURE_ID,
+        )
+        entries = _consolidate_feature_pair(
+            entries,
+            (
+                VIEWER_MOTION_PATH_SMOOTH_BRUSH_FEATURE_ID,
+                VIEWER_MOTION_PATH_GRAB_BRUSH_FEATURE_ID,
+            ),
+            "Motion Path Brush",
+            VIEWER_MOTION_PATH_BRUSH_FEATURE_ID,
+        )
     return entries
 
 
