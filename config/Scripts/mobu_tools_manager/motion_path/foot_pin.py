@@ -57,7 +57,9 @@ from .trajectory import (
     _capture_axis_tangent_state,
     _evaluate_curve_at,
     _fb_time_class,
+    _is_active_override_layer_safe,
     _populate_world_space,
+    _resolve_take_and_layer,
     _restore_axis_tangent_state,
     _tangent_mode_enum,
     current_local_time_ticks,
@@ -267,6 +269,7 @@ class FootPinTarget(TrajectoryTarget):
         rotation_curves=None,
         fallback_rot=(0.0, 0.0, 0.0),
         parent_animated=False,
+        is_additive_layer=False,
     ):
         super(FootPinTarget, self).__init__(
             model,
@@ -281,11 +284,61 @@ class FootPinTarget(TrajectoryTarget):
         self.rotation_property = rotation_prop
         self.rotation_curves = dict(rotation_curves or {})
         self.fallback_rot = tuple(float(v) for v in (fallback_rot or (0.0, 0.0, 0.0))[:3])
-        self.parent_animated = bool(parent_animated)
+        self.is_additive_layer = bool(is_additive_layer)
+        self.parent_animated = bool(parent_animated or self.is_additive_layer)
         self.floor_y_offset = 0.0
+        if self.is_additive_layer and self.range_end >= self.range_start:
+            dense_grid = _build_display_times(
+                self.range_start,
+                self.range_end,
+                self.grid_times,
+                self.frame_ticks,
+            )
+            if dense_grid and tuple(dense_grid) != tuple(self.grid_times):
+                self._rebuild_grid_arrays(dense_grid)
         self.orig_rotations = self._compute_rotations()
         self._preview_inserted_times = {}
         self._extra_transforms = {}
+
+    def _rebuild_grid_arrays(self, grid_times):
+        self.grid_times = tuple(sorted(set(int(t) for t in grid_times)))
+        self.grid_index_by_time = {t: idx for idx, t in enumerate(self.grid_times)}
+        self.display_times = _build_display_times(
+            self.range_start,
+            self.range_end,
+            self.grid_times,
+            self.frame_ticks,
+        )
+        self.display_index_by_time = {t: idx for idx, t in enumerate(self.display_times)}
+        self.key_index_map = {}
+        self.axis_key_values = {}
+        for axis in AXIS_ORDER:
+            captured = self.translation_curves.get(axis)
+            pos_to_key = {}
+            if captured is not None:
+                self.axis_key_values[axis] = [float(v) for v in captured.values]
+                for key_idx, t_ticks in enumerate(captured.times):
+                    g_pos = self.grid_index_by_time.get(t_ticks)
+                    if g_pos is not None:
+                        pos_to_key[int(g_pos)] = int(key_idx)
+            else:
+                self.axis_key_values[axis] = []
+            self.key_index_map[axis] = pos_to_key
+        selected_flags = []
+        for g_pos in range(len(self.grid_times)):
+            is_sel = False
+            for axis in AXIS_ORDER:
+                captured = self.translation_curves.get(axis)
+                key_idx = self.key_index_map[axis].get(g_pos)
+                if captured is not None and key_idx is not None:
+                    if captured.keys[key_idx].original_selected:
+                        is_sel = True
+                        break
+            selected_flags.append(is_sel)
+        self.selected_mask = tuple(selected_flags)
+        self.local_positions = self._compute_local_positions()
+        self.world_positions = [list(p) for p in self.local_positions]
+        self.recompute_display_world_positions()
 
     def _sample_rot_axis_linear(self, axis, time_ticks):
         captured = self.rotation_curves.get(axis)
@@ -529,6 +582,8 @@ class FootPinTarget(TrajectoryTarget):
         insert_times = set(plan.anchor_preserve_times) | set(
             plan.pinned_world_by_time.keys()
         )
+        if self.is_additive_layer:
+            insert_times |= set(plan.falloff_world_by_time.keys())
         write_times = set(plan.pinned_world_by_time.keys()) | set(
             plan.falloff_world_by_time.keys()
         )
@@ -587,6 +642,8 @@ class FootPinTarget(TrajectoryTarget):
             rot_insert_times = set(plan.anchor_preserve_times) | set(
                 pinned_rot.keys()
             )
+            if self.is_additive_layer:
+                rot_insert_times |= set(falloff_rot.keys())
             rot_write_times = set(pinned_rot.keys()) | set(falloff_rot.keys())
             rot_falloff_only = set(falloff_rot.keys()) - set(pinned_rot.keys())
             target_rot_by_t = {}
@@ -700,26 +757,33 @@ class FootPinTarget(TrajectoryTarget):
         self.orig_rotations = self._compute_rotations()
 
 
-def _capture_single_or_multi_curves(context, prop, channel_kind, layer, is_override):
-    """Capture animated XYZ FCurves, allowing 1-key curves for Mode 2 floor clicks."""
+def _capture_single_or_multi_curves(
+    context,
+    prop,
+    channel_kind,
+    layer,
+    is_override,
+    allow_empty=False,
+):
+    """Capture animated XYZ FCurves, allowing 1-key or empty additive layer curves."""
     captured = _capture_vector_property(
         context, prop, channel_kind, layer, is_override
     )
-    if captured:
+    if captured and not allow_empty:
         return captured
     if prop is None or is_override:
-        return {}
+        return captured or {}
     try:
         is_anim = getattr(prop, "IsAnimated", None)
         if callable(is_anim) and not bool(is_anim()):
-            return {}
+            return captured or {}
         root = prop.GetAnimationNode()
         children = tuple(root.Nodes) if root is not None else ()
     except Exception:
-        return {}
-    out = {}
+        return captured or {}
+    out = dict(captured or {})
     for axis, idx in (("x", 0), ("y", 1), ("z", 2)):
-        if idx >= len(children):
+        if axis in out or idx >= len(children):
             continue
         subnode = children[idx]
         curve = None
@@ -736,9 +800,10 @@ def _capture_single_or_multi_curves(context, prop, channel_kind, layer, is_overr
         if curve is None:
             continue
         try:
-            if len(curve.Keys) < 1:
-                continue
+            key_count = len(curve.Keys)
         except Exception:
+            continue
+        if key_count < 1 and not allow_empty:
             continue
         out[axis] = CapturedAxisCurve(prop, subnode, curve, channel_kind, axis)
     return out
@@ -750,8 +815,12 @@ def capture_foot_pin_targets(context):
     if not models:
         return ()
 
-    layer = getattr(context, "animation_layer", None)
-    is_override = _is_active_override_layer(context)
+    _take, layer_idx, layer_obj = _resolve_take_and_layer(context)
+    layer = layer_obj if layer_obj is not None else getattr(context, "animation_layer", None)
+    is_override = bool(
+        _is_active_override_layer_safe(context) or _is_active_override_layer(context)
+    )
+    is_additive_layer = bool(layer_idx > 0 and not is_override)
     frame_ticks = frame_ticks_for_context(context)
     scene = getattr(context, "scene", None)
     targets = []
@@ -759,21 +828,48 @@ def capture_foot_pin_targets(context):
     for model in models:
         trans_prop = getattr(model, "Translation", None)
         translation_curves = _capture_single_or_multi_curves(
-            context, trans_prop, "translation", layer, is_override
+            context,
+            trans_prop,
+            "translation",
+            layer,
+            is_override,
+            allow_empty=is_additive_layer,
         )
         if not translation_curves:
             continue
         rot_prop = getattr(model, "Rotation", None)
         rotation_curves = _capture_single_or_multi_curves(
-            context, rot_prop, "rotation", layer, is_override
+            context,
+            rot_prop,
+            "rotation",
+            layer,
+            is_override,
+            allow_empty=is_additive_layer,
         )
-        range_start, range_end, _scoped = _resolve_model_time_range(
+        has_any_keys = any(
+            bool(c.times)
+            for c in (
+                list(translation_curves.values()) + list(rotation_curves.values())
+            )
+        )
+        range_start, range_end, scoped = _resolve_model_time_range(
             context, translation_curves, rotation_curves
         )
+        transport = _transport_range_ticks(context)
+        if not has_any_keys:
+            if transport is not None and transport[1] > transport[0]:
+                range_start = int(transport[0])
+                range_end = int(transport[1])
+            else:
+                cur_t = current_local_time_ticks(context) or 0
+                range_start = int(cur_t)
+                range_end = int(cur_t) + frame_ticks
+        elif is_additive_layer and not scoped and transport is not None and transport[1] > transport[0]:
+            range_start = min(int(range_start), int(transport[0]))
+            range_end = max(int(range_end), int(transport[1]))
         if range_end < range_start:
             continue
         if range_end == range_start:
-            transport = _transport_range_ticks(context)
             if transport is not None and transport[1] > transport[0]:
                 range_start = min(range_start, int(transport[0]))
                 range_end = max(range_end, int(transport[1]))
@@ -782,11 +878,16 @@ def capture_foot_pin_targets(context):
 
         chain = _ancestor_chain(model, scene)
         parent_animated = bool(
-            _has_non_zero_pivots(model)
+            is_additive_layer
+            or _has_non_zero_pivots(model)
             or any(_model_has_animated_trs(p) for p in chain)
         )
-        fallback_local = _vec3_from_prop(model, "Translation")
-        fallback_rot = _vec3_from_prop(model, "Rotation")
+        if is_additive_layer:
+            fallback_local = (0.0, 0.0, 0.0)
+            fallback_rot = (0.0, 0.0, 0.0)
+        else:
+            fallback_local = _vec3_from_prop(model, "Translation")
+            fallback_rot = _vec3_from_prop(model, "Rotation")
         target = FootPinTarget(
             model,
             trans_prop,
@@ -799,6 +900,7 @@ def capture_foot_pin_targets(context):
             rotation_curves=rotation_curves,
             fallback_rot=fallback_rot,
             parent_animated=parent_animated,
+            is_additive_layer=is_additive_layer,
         )
         if len(target.grid_times) >= 1:
             targets.append(target)
@@ -824,6 +926,7 @@ class FootPinController(MotionPathBrushBase):
     undo_label = "3D Foot Pin"
     palette = FOOT_PIN_PALETTE
     pin_endpoints = False
+    pass_through_space = False
 
     def __init__(self, *args, **kwargs):
         super(FootPinController, self).__init__(*args, **kwargs)
@@ -972,21 +1075,23 @@ class FootPinController(MotionPathBrushBase):
 
     def stop(self):
         global _ACTIVE_FOOT_PIN
-        if self.active:
-            self._cancel_staged()
-        if self._timeline_overlay is not None:
-            self._timeline_overlay.destroy()
-            self._timeline_overlay = None
-        self._cancel_range_settle_timer()
-        self._dragging_timeline_handle = None
-        self._hovered_timeline_handle = None
-        self._clear_axis_move_state()
-        self.handles_wheel = False
-        self.wheel_requires_shift = False
-        self.wheel_exclusive = False
-        super(FootPinController, self).stop()
-        if _ACTIVE_FOOT_PIN is self:
-            _ACTIVE_FOOT_PIN = None
+        try:
+            if self.active:
+                self._cancel_staged()
+            if self._timeline_overlay is not None:
+                self._timeline_overlay.destroy()
+                self._timeline_overlay = None
+            self._cancel_range_settle_timer()
+            self._dragging_timeline_handle = None
+            self._hovered_timeline_handle = None
+            self._clear_axis_move_state()
+            self.handles_wheel = False
+            self.wheel_requires_shift = False
+            self.wheel_exclusive = False
+            super(FootPinController, self).stop()
+        finally:
+            if _ACTIVE_FOOT_PIN is self:
+                _ACTIVE_FOOT_PIN = None
 
     def _begin_staged(self):
         self._commit_staged()
@@ -2470,8 +2575,14 @@ def toggle_foot_pin(context, surface=None, manager=None):
     global _ACTIVE_FOOT_PIN
     if _ACTIVE_FOOT_PIN is not None:
         previous = _ACTIVE_FOOT_PIN
-        previous.stop()
-        return None
+        _ACTIVE_FOOT_PIN = None
+        was_active = bool(getattr(previous, "active", False))
+        try:
+            previous.stop()
+        except Exception:
+            pass
+        if was_active:
+            return None
     controller = FootPinController(
         context,
         surface=surface,

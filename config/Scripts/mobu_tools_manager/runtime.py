@@ -1432,6 +1432,7 @@ class InputRouter(object):
     KEY_NAMES = {
         0x01000000: "ESCAPE",
         0x01000001: "TAB",
+        0x01000002: "BACKTAB",
         0x01000003: "BACKSPACE",
         0x01000004: "RETURN",
         0x01000005: "ENTER",
@@ -1614,6 +1615,9 @@ class InputRouter(object):
             )
             owner_mode = self._owner_wheel_mode
             owner_exclusive = bool(getattr(self, "_owner_wheel_exclusive", False))
+        shift_down = bool(self.virtual_keys_are_down((0x10, 0xA0, 0xA1)))
+        ctrl_down = bool(self.virtual_keys_are_down((0x11, 0xA2, 0xA3)))
+        alt_down = bool(self.virtual_keys_are_down((0x12, 0xA4, 0xA5)))
         matched = []
         if not owner_exclusive:
             for token, virtual_keys in registrations:
@@ -1622,7 +1626,7 @@ class InputRouter(object):
         owner_matched = False
         if owner_mode == "all":
             owner_matched = True
-        elif owner_mode == "shift" and self.virtual_keys_are_down((0x10,)):
+        elif owner_mode == "shift" and shift_down:
             owner_matched = True
         if not owner_exclusive and not owner_matched and not matched:
             return False
@@ -1638,23 +1642,38 @@ class InputRouter(object):
                     if token in self._native_wheel_observers:
                         self._native_wheel_queue.append((token, delta))
             if owner_matched and self._owner_wheel_mode is not None:
-                self._native_wheel_queue.append(("_owner", delta))
+                self._last_owner_native_wheel_time = time.perf_counter()
+                self._native_wheel_queue.append(
+                    ("_owner", delta, (shift_down, ctrl_down, alt_down))
+                )
         return True
 
-    def _owner_wheel_payload(self, delta):
-        try:
-            modifiers = self.QtWidgets.QApplication.keyboardModifiers()
-            shift = self._modifier_down(modifiers, "ShiftModifier")
-            control = self._modifier_down(modifiers, "ControlModifier")
-            alt = self._modifier_down(modifiers, "AltModifier")
-            meta = self._modifier_down(modifiers, "MetaModifier")
-            keypad = self._modifier_down(modifiers, "KeypadModifier")
-        except Exception:
-            shift = self.is_key_down("SHIFT")
-            control = self.is_key_down("CONTROL")
-            alt = False
+    def _owner_wheel_payload(self, delta, captured_mods=None):
+        if captured_mods is not None:
+            shift = bool(captured_mods[0])
+            control = bool(captured_mods[1])
+            alt = bool(captured_mods[2])
             meta = False
             keypad = False
+        else:
+            try:
+                app_cls = self.QtWidgets.QApplication
+                query = getattr(app_cls, "queryKeyboardModifiers", None)
+                modifiers = query() if callable(query) else app_cls.keyboardModifiers()
+                shift = self._modifier_down(modifiers, "ShiftModifier")
+                control = self._modifier_down(modifiers, "ControlModifier")
+                alt = self._modifier_down(modifiers, "AltModifier")
+                meta = self._modifier_down(modifiers, "MetaModifier")
+                keypad = self._modifier_down(modifiers, "KeypadModifier")
+            except Exception:
+                shift = False
+                control = False
+                alt = False
+                meta = False
+                keypad = False
+            shift = bool(shift or self.virtual_keys_are_down((0x10, 0xA0, 0xA1)))
+            control = bool(control or self.virtual_keys_are_down((0x11, 0xA2, 0xA3)))
+            alt = bool(alt or self.virtual_keys_are_down((0x12, 0xA4, 0xA5)))
         try:
             cursor = self.cursor_position()
         except Exception:
@@ -1677,12 +1696,19 @@ class InputRouter(object):
     def _drain_native_wheel_queue(self):
         with self._native_wheel_lock:
             queue, self._native_wheel_queue = self._native_wheel_queue, []
-        for token, delta in queue:
+        for item in queue:
+            if len(item) >= 3:
+                token, delta, captured_mods = item[0], item[1], item[2]
+            else:
+                token, delta = item[0], item[1]
+                captured_mods = None
             if token == "_owner":
                 callback = self.callback
                 if callable(callback) and self._owner_wheel_mode is not None:
                     self._last_owner_native_wheel_time = time.perf_counter()
-                    payload = self._owner_wheel_payload(delta)
+                    payload = self._owner_wheel_payload(
+                        delta, captured_mods=captured_mods
+                    )
                     try:
                         pass_through = getattr(
                             self.owner,
@@ -1847,6 +1873,9 @@ class InputRouter(object):
 
     def owner_claims_exclusive_wheel(self):
         return bool(self.owner is not None and getattr(self, "_owner_wheel_exclusive", False))
+
+    def has_active_owner(self):
+        return bool(self.owner is not None and self.callback is not None)
 
     def claim(self, owner, callback, cancel_callback, surface=None):
         if self.owner is not None and self.owner is not owner:
@@ -2023,7 +2052,16 @@ class InputRouter(object):
         return str(key_value)
 
     def _payload(self, event_type, event):
-        modifiers = self.QtWidgets.QApplication.keyboardModifiers()
+        modifiers = None
+        if event_type == "wheel":
+            ev_mods = getattr(event, "modifiers", None)
+            if callable(ev_mods):
+                try:
+                    modifiers = ev_mods()
+                except Exception:
+                    modifiers = None
+        if modifiers is None:
+            modifiers = self.QtWidgets.QApplication.keyboardModifiers()
         payload = {
             "type": event_type,
             "cursor": self.cursor_position(),

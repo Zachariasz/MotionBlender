@@ -79,6 +79,18 @@ class BlockAltMenuFocusService(object):
         self.running = False
         self._record("block_alt_menu_focus_stopped")
 
+    def _has_active_input_owner(self):
+        input_router = getattr(self.context, "input", None)
+        if input_router is None:
+            return False
+        checker = getattr(input_router, "has_active_owner", None)
+        if callable(checker):
+            return bool(checker())
+        return bool(
+            getattr(input_router, "owner", None) is not None
+            or getattr(input_router, "callback", None) is not None
+        )
+
     def _observe_ui_event(self, watched, event):
         if not self.running:
             return False
@@ -100,6 +112,10 @@ class BlockAltMenuFocusService(object):
                 and event.key() == self._key_tab
                 and event.modifiers() == self._no_modifier
             ):
+                if self._has_active_input_owner():
+                    # Active modal tools (e.g. 3D Foot Pin, FCurve/Motion Path
+                    # brushes) own InputRouter and consume Tab themselves.
+                    return False
                 # Qt traverses focus on the plain Tab key-down. The Blender
                 # map binds plain Tab to TAB*UP, which is left untouched;
                 # key-up and modified Tab (including Shift+Tab) pass through.

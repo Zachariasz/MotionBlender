@@ -412,13 +412,20 @@ class ContactZone(object):
 def _is_active_override_layer(context):
     """Return True when current layer is an unmuted non-additive layer > 0."""
     try:
-        take = getattr(context, "current_take", None)
+        take = getattr(context, "take", None) or getattr(context, "current_take", None)
+        if take is None:
+            system = getattr(context, "system", None)
+            take = getattr(system, "CurrentTake", None) if system is not None else None
         if take is None:
             return False
         layer_idx = int(take.GetCurrentLayer())
         if layer_idx <= 0:
             return False
-        layer = getattr(context, "animation_layer", None)
+        raw_layer = getattr(context, "animation_layer", None)
+        if isinstance(raw_layer, int) and not isinstance(raw_layer, bool):
+            layer = take.GetLayer(int(raw_layer))
+        else:
+            layer = raw_layer if raw_layer is not None else take.GetLayer(layer_idx)
         if layer is None or bool(getattr(layer, "Mute", False)):
             return False
         try:
