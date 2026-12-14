@@ -635,6 +635,8 @@ class RotationPathControlBar(object):
         self.btn_edit = self._make_btn("View", "Cycle interaction mode: View / Grab / Smooth (Tab / G / S)", "cycle_edit", no_focus)
         self.btn_edit.setProperty("edit", "true")
         self.btn_grab_mode = self._make_btn("Swing", "Toggle Grab mode: Swing vs Twist (M / R)", "toggle_grab_mode", no_focus)
+        self.btn_loop_pin = self._make_btn("Ends:Pin", "Toggle loop start/end key pinning (P)", "toggle_loop_pin", no_focus)
+        self.btn_loop_pin.setVisible(False)
         self.btn_mode = self._make_btn("Ribbon", "Cycle display mode: Ribbon / Triads / XYZ (V)", "cycle_mode", no_focus)
         self.btn_space = self._make_btn("World", "Cycle reference space: World / Pivot / Local (B)", "cycle_space", no_focus)
         self.btn_aim = self._make_btn("Auto", "Cycle bone aim axis: Auto / +-X / +-Y / +-Z (N)", "cycle_aim", no_focus)
@@ -644,7 +646,7 @@ class RotationPathControlBar(object):
         self.btn_window = self._make_btn("+-30f", "Cycle time window (W toggle, ,/. resize)", "cycle_window", no_focus)
         self.btn_radius_down = self._make_btn("-", "Decrease arm radius (Alt+[)", "radius_down", no_focus)
         self.btn_radius_up = self._make_btn("+", "Increase arm radius (Alt+])", "radius_up", no_focus)
-        self.btn_pin = self._make_btn("Pin", "Pin current bones while editing parents (P)", "toggle_pin", no_focus)
+        self.btn_pin = self._make_btn("Pin", "Pin current bones while editing parents (Shift+P)", "toggle_pin", no_focus)
         self.btn_refresh = self._make_btn("R", "Re-sample animation", "refresh", no_focus)
         self.btn_close = self._make_btn("x", "Hide Rotation Motion Path", "close", no_focus)
         self.btn_close.setObjectName("CloseBtn")
@@ -652,6 +654,7 @@ class RotationPathControlBar(object):
         for btn in (
             self.btn_edit,
             self.btn_grab_mode,
+            self.btn_loop_pin,
             self.btn_mode,
             self.btn_space,
             self.btn_aim,
@@ -677,7 +680,15 @@ class RotationPathControlBar(object):
             btn.clicked.connect(cb)
         return btn
 
-    def update_state(self, settings, track_labels=(), pinned=False, edit_mode="view"):
+    def update_state(
+        self,
+        settings,
+        track_labels=(),
+        pinned=False,
+        edit_mode="view",
+        has_loop=False,
+        loop_pin_endpoints=True,
+    ):
         if not valid_widget(self.widget):
             return
         if not track_labels:
@@ -699,6 +710,11 @@ class RotationPathControlBar(object):
         self.btn_grab_mode.setText(GRAB_MODE_LABELS.get(gm, "Swing"))
         self.btn_grab_mode.setVisible(em == "grab")
         self._set_active_prop(self.btn_grab_mode, gm == "twist")
+
+        show_loop_pin = bool(has_loop) and em in ("grab", "smooth")
+        self.btn_loop_pin.setText("Ends:Pin" if loop_pin_endpoints else "Ends:Free")
+        self.btn_loop_pin.setVisible(show_loop_pin)
+        self._set_active_prop(self.btn_loop_pin, bool(loop_pin_endpoints))
 
         self.btn_mode.setText(
             DISPLAY_MODE_LABELS.get(settings.get("display_mode"), "Ribbon")

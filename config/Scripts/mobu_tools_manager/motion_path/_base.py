@@ -49,6 +49,7 @@ class MotionPathBrushBase(object):
         initial_axis_constraint=None,
         initial_window_enabled=None,
         initial_window_frames=None,
+        initial_loop_pin_endpoints=None,
     ):
         self.context = context
         self.surface = surface
@@ -77,6 +78,11 @@ class MotionPathBrushBase(object):
         self.strength = 0.35
         self.lock_selected = False
         self.auto_tangents = True
+        self.loop_pin_endpoints = (
+            True
+            if initial_loop_pin_endpoints is None
+            else bool(initial_loop_pin_endpoints)
+        )
 
         self._overlay = None
         self._overlay_rect = None
@@ -632,6 +638,24 @@ class MotionPathBrushBase(object):
         locked_count = self._locked_key_count()
         return "ON(%d)" % locked_count if locked_count > 0 else "ON"
 
+    def _any_target_looped(self):
+        return any(bool(getattr(target, "has_loop", False)) for target in self.targets)
+
+    def _effective_pin_endpoints(self, target):
+        if bool(getattr(target, "has_loop", False)):
+            return bool(self.loop_pin_endpoints)
+        return bool(self.pin_endpoints)
+
+    def _loop_hud_segment(self):
+        if not self._any_target_looped():
+            return ""
+        return " | Loop: %s" % ("Pin" if self.loop_pin_endpoints else "Free")
+
+    def _loop_hint_segment(self):
+        if not self._any_target_looped():
+            return ""
+        return " | P: PinEnds"
+
     def _build_overlay_motion_paths(self):
         return build_motion_path_overlay_payload(
             self.targets,
@@ -641,7 +665,7 @@ class MotionPathBrushBase(object):
             ),
             time_bounds=self._active_time_bounds(),
             lock_selected=self.lock_selected,
-            pin_endpoints=self.pin_endpoints,
+            pin_endpoints=self._effective_pin_endpoints,
             current_ticks=self._last_local_time,
             palette=self.palette,
             display_screen_by_target=self._display_screen_points,
@@ -686,5 +710,8 @@ class MotionPathBrushBase(object):
         if key == "T":
             self.auto_tangents = not self.auto_tangents
             self._save_settings()
+            return "handled"
+        if key == "P" and not shift_down:
+            self.loop_pin_endpoints = not self.loop_pin_endpoints
             return "handled"
         return None

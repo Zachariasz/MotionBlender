@@ -13,6 +13,7 @@ from ..fcurves.contact_lock import (
     _transport_range_ticks,
 )
 from ..fcurves.feather import frame_ticks_for_context
+from ..fcurves.loop import fcurve_loop_mode
 from .math_ops import (
     DEFAULT_BONE_LENGTH,
     IDENTITY_MAT3,
@@ -130,11 +131,11 @@ def _detect_child_local_offset(model):
     return best_offset
 
 
-def _collect_rotation_key_times(context, model, layer_obj, is_override):
-    """Safely collect sorted Lcl Rotation key timestamps without mutating override layers."""
+def _collect_rotation_key_times_and_curves(context, model, layer_obj, is_override):
+    """Safely collect sorted Lcl Rotation key timestamps and captured curves."""
     rot_prop = getattr(model, "Rotation", None)
     if rot_prop is None:
-        return ()
+        return (), {}
     try:
         curves = _capture_vector_property(
             context,
@@ -149,7 +150,33 @@ def _collect_rotation_key_times(context, model, layer_obj, is_override):
     for cap in (curves or {}).values():
         for t in getattr(cap, "times", ()) or ():
             times.add(int(t))
-    return tuple(sorted(times))
+    return tuple(sorted(times)), (curves or {})
+
+
+def _collect_rotation_key_times(context, model, layer_obj, is_override):
+    """Safely collect sorted Lcl Rotation key timestamps without mutating override layers."""
+    times, _curves = _collect_rotation_key_times_and_curves(
+        context, model, layer_obj, is_override
+    )
+    return times
+
+
+def _curves_have_full_cycle_loop(curves, sample_times, frame_ticks):
+    if not curves or len(sample_times) < 3:
+        return False
+    tol = max(1, int(frame_ticks * 0.4))
+    lo_t = int(sample_times[0])
+    hi_t = int(sample_times[-1])
+    for cap in curves.values():
+        if len(getattr(cap, "times", ()) or ()) < 3:
+            continue
+        if (
+            abs(int(cap.times[0]) - lo_t) <= tol
+            and abs(int(cap.times[-1]) - hi_t) <= tol
+            and fcurve_loop_mode(cap.curve) is not None
+        ):
+            return True
+    return False
 
 
 def _resolve_sample_range(context, key_times_by_model):
@@ -347,6 +374,8 @@ class RotationTrackCache(object):
         "frame_ticks",
         "rotation_order",
         "pre_rot_mat3",
+        "is_looped",
+        "loop_period",
     )
 
     def __init__(
@@ -366,6 +395,7 @@ class RotationTrackCache(object):
         rotation_order="XYZ",
         pre_rot_mat3=IDENTITY_MAT3,
         local_eulers=(),
+        is_looped=False,
     ):
         self.model_key = str(model_key)
         self.label = str(label)
@@ -386,6 +416,16 @@ class RotationTrackCache(object):
         self.frame_ticks = max(1, int(frame_ticks or 1))
         self.rotation_order = str(rotation_order or "XYZ")
         self.pre_rot_mat3 = pre_rot_mat3 or IDENTITY_MAT3
+        self.is_looped = bool(is_looped)
+        self.loop_period = (
+            (int(self.sample_times[-1]) - int(self.sample_times[0]))
+            if (
+                self.is_looped
+                and len(self.sample_times) >= 3
+                and int(self.sample_times[-1]) > int(self.sample_times[0])
+            )
+            else None
+        )
 
     def aim_and_up(self, aim_axis="auto", radius_scale=1.0):
         aim_u, up_u, base_len = detect_bone_aim_and_up(
@@ -457,12 +497,15 @@ def sample_rotation_tracks(
     frame_ticks = max(1, int(frame_ticks_for_context(context) or 1))
 
     key_times_by_model = {}
+    rot_curves_by_model = {}
     child_offsets = {}
     parents = {}
     for model in models:
-        key_times_by_model[model] = _collect_rotation_key_times(
+        kt, r_curves = _collect_rotation_key_times_and_curves(
             context, model, layer_obj, is_override
         )
+        key_times_by_model[model] = kt
+        rot_curves_by_model[model] = r_curves
         child_offsets[model] = _detect_child_local_offset(model)
         parents[model] = _model_parent(model)
 
@@ -579,6 +622,11 @@ def sample_rotation_tracks(
                 rotation_order=model_rotation_order(model),
                 pre_rot_mat3=model_pre_rotation_mat3(model),
                 local_eulers=local_eulers_by_model[model],
+                is_looped=_curves_have_full_cycle_loop(
+                    rot_curves_by_model.get(model),
+                    sample_times,
+                    frame_ticks,
+                ),
             )
         )
     return tuple(tracks)

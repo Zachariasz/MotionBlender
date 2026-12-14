@@ -114,6 +114,7 @@ class MotionPathSmoothBrushController(MotionPathBrushBase):
         self._ghost_screen_points = {}
         self.painting = False
         self._last_paint_cursor = None
+        self._resume_playback_refresh_if_playing()
 
     def _apply_brush_at(self, global_cursor, force=False):
         self._sync_camera_and_projection()
@@ -156,6 +157,9 @@ class MotionPathSmoothBrushController(MotionPathBrushBase):
                 eff_strength,
                 active_axes=active_axes,
                 time_bounds=time_bounds,
+                loop_axes=target.loop_world_axes(),
+                loop_offset_world=target.loop_offset_world(),
+                pin_endpoints=self._effective_pin_endpoints(target),
             )
             if not updates:
                 continue
@@ -201,6 +205,9 @@ class MotionPathSmoothBrushController(MotionPathBrushBase):
                 0.0,
                 active_axes=active_axes,
                 time_bounds=time_bounds,
+                loop_axes=target.loop_world_axes(),
+                loop_offset_world=target.loop_offset_world(),
+                pin_endpoints=self._effective_pin_endpoints(target),
             )
             if target_hl:
                 highlights.extend(target_hl)
@@ -231,8 +238,8 @@ class MotionPathSmoothBrushController(MotionPathBrushBase):
                 color,
             ),
             "text": (
-                "3D Smooth Brush | R: %dpx | Str: %d%% | %s | Win: %s | Lock: %s | AutoTan: %s"
-                "  ([/]: Size | -/=: Str | X/Y/Z: Axis | W: Win | ,/.: +/-f | L: Lock | T: Tan | Tab/G: Grab | Esc/RMB: Exit)"
+                "3D Smooth Brush | R: %dpx | Str: %d%% | %s | Win: %s | Lock: %s | AutoTan: %s%s"
+                "  ([/]: Size | -/=: Str | X/Y/Z: Axis | W: Win | ,/.: +/-f | L: Lock | T: Tan%s | Tab/G: Grab | Esc/RMB: Exit)"
                 % (
                     int(self.radius_px),
                     eff_pct,
@@ -240,6 +247,8 @@ class MotionPathSmoothBrushController(MotionPathBrushBase):
                     win_label,
                     self._lock_status_label(),
                     "ON" if self.auto_tangents else "OFF",
+                    self._loop_hud_segment(),
+                    self._loop_hint_segment(),
                 )
             ),
         }
@@ -272,6 +281,7 @@ class MotionPathSmoothBrushController(MotionPathBrushBase):
         axis = self.axis_constraint
         win_en = self.window_enabled
         win_fr = self.window_frames
+        loop_pin = self.loop_pin_endpoints
         self.stop()
         return toggle_motion_path_grab_brush(
             context,
@@ -282,6 +292,7 @@ class MotionPathSmoothBrushController(MotionPathBrushBase):
             initial_axis_constraint=axis,
             initial_window_enabled=win_en,
             initial_window_frames=win_fr,
+            initial_loop_pin_endpoints=loop_pin,
         )
 
     def handle_input(self, payload):
@@ -393,6 +404,7 @@ def toggle_motion_path_smooth_brush(
     initial_axis_constraint=None,
     initial_window_enabled=None,
     initial_window_frames=None,
+    initial_loop_pin_endpoints=None,
 ):
     global _ACTIVE_MOTION_PATH_SMOOTH_BRUSH
     if _ACTIVE_MOTION_PATH_SMOOTH_BRUSH is not None:
@@ -415,6 +427,7 @@ def toggle_motion_path_smooth_brush(
         initial_axis_constraint=initial_axis_constraint,
         initial_window_enabled=initial_window_enabled,
         initial_window_frames=initial_window_frames,
+        initial_loop_pin_endpoints=initial_loop_pin_endpoints,
     )
     if controller.start():
         _ACTIVE_MOTION_PATH_SMOOTH_BRUSH = controller

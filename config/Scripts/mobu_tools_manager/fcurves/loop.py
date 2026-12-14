@@ -33,6 +33,227 @@ from .tangents import (
 TOOL_NAME = "Sync Loop Tangents"
 EPSILON = 0.000001
 MAX_DERIVATIVE = 1000000.0
+DEFAULT_TICKS_PER_SECOND = 46186158000.0
+
+
+def _classify_extrapolation_mode(mode_value):
+    """Classify a MotionBuilder extrapolation mode into ``'repeat'``, ``'relative'``, or ``None``."""
+    if mode_value is None:
+        return None
+    try:
+        enum_cls = globals().get("FBExtrapolationMode")
+        if enum_cls is None:
+            from pyfbsdk import FBExtrapolationMode as enum_cls
+        repeat_val = getattr(enum_cls, "kFCurveExtrapolationRepetition", None)
+        relative_val = getattr(enum_cls, "kFCurveExtrapolationRelativeRepetition", None)
+        if repeat_val is not None and mode_value == repeat_val:
+            return "repeat"
+        if relative_val is not None and mode_value == relative_val:
+            return "relative"
+    except Exception:
+        pass
+    name = str(getattr(mode_value, "name", mode_value) or "").strip().lower()
+    if "relativerepetition" in name or name == "relative":
+        return "relative"
+    if "mirrorrepetition" in name or "mirror" in name:
+        return None
+    if "repetition" in name or name == "repeat":
+        return "repeat"
+    return None
+
+
+def _read_extrapolation_side(fcurve, side):
+    """Read one extrapolation side (``'Pre'`` or ``'Post'``) from ``fcurve``."""
+    mode = None
+    getter = getattr(fcurve, "Get%sExtrapolationMode" % side, None)
+    if callable(getter):
+        try:
+            mode = getter()
+        except Exception:
+            mode = None
+    if mode is None:
+        mode = getattr(fcurve, "%sExtrapolationMode" % side, None)
+
+    kind = _classify_extrapolation_mode(mode)
+    if kind is None:
+        return None
+
+    count = None
+    has_count = False
+    count_getter = getattr(fcurve, "Get%sExtrapolationCount" % side, None)
+    if callable(count_getter):
+        try:
+            count = count_getter()
+            has_count = True
+        except Exception:
+            count = None
+    elif hasattr(fcurve, "%sExtrapolationCount" % side):
+        raw_count = getattr(fcurve, "%sExtrapolationCount" % side, None)
+        if raw_count is not None:
+            count = raw_count
+            has_count = True
+
+    if has_count and count is not None:
+        try:
+            if int(count) == 0:
+                return None
+        except Exception:
+            pass
+    return kind
+
+
+def fcurve_loop_mode(fcurve):
+    """Return ``'repeat'``, ``'relative'``, or ``None`` for an FCurve's extrapolation."""
+    if fcurve is None:
+        return None
+    post_kind = _read_extrapolation_side(fcurve, "Post")
+    if post_kind is not None:
+        return post_kind
+    return _read_extrapolation_side(fcurve, "Pre")
+
+
+def _key_time_ticks_raw(fcurve, index):
+    time_obj = None
+    try:
+        time_obj = fcurve.KeyGetTime(index)
+    except Exception:
+        try:
+            time_obj = fcurve.Keys[index].Time
+        except Exception:
+            return None
+    if time_obj is None:
+        return None
+    getter = getattr(time_obj, "Get", None)
+    if callable(getter):
+        try:
+            return int(getter())
+        except Exception:
+            return None
+    try:
+        return int(time_obj)
+    except Exception:
+        return None
+
+
+def _key_value_raw(fcurve, index):
+    try:
+        return float(fcurve.KeyGetValue(index))
+    except Exception:
+        try:
+            return float(fcurve.Keys[index].Value)
+        except Exception:
+            return None
+
+
+def compute_cyclic_boundary_derivative(
+    t0,
+    v0,
+    t1,
+    v1,
+    t_prev,
+    v_prev,
+    t_last,
+    v_last,
+    ticks_per_second=DEFAULT_TICKS_PER_SECOND,
+):
+    """Compute an overshoot-safe C1 cyclic slope (units/sec) across a loop seam."""
+    tps = float(ticks_per_second) if ticks_per_second else DEFAULT_TICKS_PER_SECOND
+    if tps <= EPSILON:
+        tps = DEFAULT_TICKS_PER_SECOND
+    dt_in = float(t_last - t_prev) / tps
+    dt_out = float(t1 - t0) / tps
+    if dt_in <= 1e-12 or dt_out <= 1e-12:
+        return 0.0
+
+    dv_in = float(v_last) - float(v_prev)
+    dv_out = float(v1) - float(v0)
+    s_in = dv_in / dt_in
+    s_out = dv_out / dt_out
+    if (s_in * s_out) <= 0.0:
+        return 0.0
+
+    slope = (dv_in + dv_out) / (dt_in + dt_out)
+    limit = 3.0 * min(abs(s_in), abs(s_out))
+    slope = _clamp(slope, -limit, limit)
+    return _clamp(slope, -MAX_DERIVATIVE, MAX_DERIVATIVE)
+
+
+def sync_cyclic_boundary_tangents(
+    fcurve,
+    ticks_per_second=DEFAULT_TICKS_PER_SECOND,
+    already_editing=False,
+    tangent_mode_enum=None,
+):
+    """Sync unbroken User C1 boundary tangents on key ``0`` and ``N-1`` across a loop seam."""
+    if fcurve is None:
+        return False
+    try:
+        key_count = len(fcurve.Keys)
+    except Exception:
+        return False
+    if key_count < 3:
+        return False
+
+    first_idx = 0
+    last_idx = key_count - 1
+
+    t0 = _key_time_ticks_raw(fcurve, first_idx)
+    t1 = _key_time_ticks_raw(fcurve, first_idx + 1)
+    t_prev = _key_time_ticks_raw(fcurve, last_idx - 1)
+    t_last = _key_time_ticks_raw(fcurve, last_idx)
+    v0 = _key_value_raw(fcurve, first_idx)
+    v1 = _key_value_raw(fcurve, first_idx + 1)
+    v_prev = _key_value_raw(fcurve, last_idx - 1)
+    v_last = _key_value_raw(fcurve, last_idx)
+    if None in (t0, t1, t_prev, t_last, v0, v1, v_prev, v_last):
+        return False
+
+    deriv = compute_cyclic_boundary_derivative(
+        t0,
+        v0,
+        t1,
+        v1,
+        t_prev,
+        v_prev,
+        t_last,
+        v_last,
+        ticks_per_second=ticks_per_second,
+    )
+
+    if tangent_mode_enum is None:
+        tangent_mode_enum = globals().get("FBTangentMode")
+        if tangent_mode_enum is None:
+            try:
+                from pyfbsdk import FBTangentMode as tangent_mode_enum
+            except Exception:
+                tangent_mode_enum = None
+    user_mode = (
+        getattr(tangent_mode_enum, "kFBTangentModeUser", 2)
+        if tangent_mode_enum is not None
+        else 2
+    )
+
+    if not already_editing:
+        try:
+            fcurve.EditBegin()
+        except Exception:
+            pass
+    try:
+        for idx in (first_idx, last_idx):
+            try:
+                fcurve.KeySetTangentMode(idx, user_mode)
+                fcurve.KeySetTangentBreak(idx, False)
+                fcurve.KeySetLeftDerivative(idx, deriv)
+                fcurve.KeySetRightDerivative(idx, deriv)
+            except Exception:
+                return False
+        return True
+    finally:
+        if not already_editing:
+            try:
+                fcurve.EditEnd()
+            except Exception:
+                pass
 
 
 def key_is_selected(fcurve, index):

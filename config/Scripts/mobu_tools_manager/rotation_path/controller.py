@@ -9,6 +9,7 @@ from ..fcurves.contact_lock import _read_world_mat3_and_pos
 from ..fcurves.feather import frame_ticks_for_context
 from ..motion_path.math_ops import (
     MotionPathAxisConstraint,
+    _in_time_bounds,
     compute_3d_grab_world_delta,
     time_window_bounds,
 )
@@ -234,7 +235,11 @@ def build_rotation_overlay_payload(
             half_ticks = int(window_frames) * int(track.frame_ticks)
             lo_t = int(current_ticks) - half_ticks
             hi_t = int(current_ticks) + half_ticks
-            in_mask = [lo_t <= t <= hi_t for t in track.sample_times]
+            loop_period = getattr(track, "loop_period", None)
+            in_mask = [
+                _in_time_bounds(t, (lo_t, hi_t), loop_period=loop_period)
+                for t in track.sample_times
+            ]
             dim_mask = [not flag for flag in in_mask]
             for i in range(count):
                 if in_mask[i]:
@@ -606,6 +611,7 @@ class RotationPathController(object):
         self._last_smooth_cursor = None
         self._last_smooth_time = 0.0
         self._status_notice = ""
+        self._loop_pin_endpoints = True
 
     def _load_settings(self):
         raw = None
@@ -783,6 +789,7 @@ class RotationPathController(object):
             callbacks={
                 "cycle_edit": self.cycle_edit_mode,
                 "toggle_grab_mode": self.toggle_grab_mode,
+                "toggle_loop_pin": self.toggle_loop_pin_endpoints,
                 "cycle_mode": self.cycle_display_mode,
                 "cycle_space": self.cycle_space_mode,
                 "cycle_aim": self.cycle_aim_axis,
@@ -1020,6 +1027,21 @@ class RotationPathController(object):
                 self._pinned_models = valid_current
                 self._sync_control_bar()
 
+    def _any_target_looped(self):
+        if self._edit_targets:
+            return any(bool(getattr(t, "is_looped", False)) for t in self._edit_targets)
+        return any(bool(getattr(tr, "is_looped", False)) for tr in self.tracks)
+
+    def _effective_pin_endpoints(self, target):
+        if bool(getattr(target, "is_looped", False)):
+            return bool(self._loop_pin_endpoints)
+        return self.edit_mode == "smooth"
+
+    def toggle_loop_pin_endpoints(self):
+        self._loop_pin_endpoints = not self._loop_pin_endpoints
+        self._sync_control_bar()
+        self._update_brush_only()
+
     def set_settings(self, updates):
         merged = dict(self.settings)
         merged.update(dict(updates or {}))
@@ -1117,7 +1139,10 @@ class RotationPathController(object):
             self._reproject(force=True)
             return False
 
+        was_view = self.edit_mode == "view"
         self._end_stroke(commit=True)
+        if was_view:
+            self._loop_pin_endpoints = True
         self._rebuild_edit_targets()
         self._status_notice = ""
         if not any(t.has_editable_keys() for t in self._edit_targets):
@@ -1396,7 +1421,9 @@ class RotationPathController(object):
                 strength=strength,
                 falloff=("smooth" if is_smooth else falloff),
                 time_bounds=time_bounds,
-                pin_endpoints=is_smooth,
+                pin_endpoints=self._effective_pin_endpoints(target),
+                loop_period=target.loop_period,
+                sync_loop_endpoints=bool(target.is_looped),
             )
             if not weights:
                 continue
@@ -1575,6 +1602,7 @@ class RotationPathController(object):
                 if idx not in editable_set:
                     locked[idx] = True
 
+            pin_ends = self._effective_pin_endpoints(target)
             weights, _hl, _cent = capture_ribbon_brush_weights(
                 tips_w,
                 tips_s,
@@ -1585,12 +1613,22 @@ class RotationPathController(object):
                 strength=eff_str,
                 falloff="smooth",
                 time_bounds=time_bounds,
-                pin_endpoints=True,
+                pin_endpoints=pin_ends,
+                loop_period=target.loop_period,
+                sync_loop_endpoints=bool(target.is_looped),
             )
             if not weights:
                 continue
+            seam_next, seam_prev = target.seam_neighbor_indices()
             rot_updates = compute_rotation_smooth_step(
-                track.world_rotations, weights, pin_endpoints=True
+                track.world_rotations,
+                weights,
+                pin_endpoints=pin_ends,
+                is_looped=bool(target.is_looped),
+                loop_delta_quat=target.loop_delta_quat(track.world_rotations),
+                sample_times=track.sample_times,
+                seam_next_idx=seam_next,
+                seam_prev_idx=seam_prev,
             )
             if rot_updates and target.apply_world_rotations(
                 rot_updates, auto_tangents=auto_tangents
@@ -1883,7 +1921,10 @@ class RotationPathController(object):
                 self._reproject(force=True)
                 return True
             if key == "P" and not self._stroking:
-                self.toggle_pin()
+                if payload.get("shift"):
+                    self.toggle_pin()
+                else:
+                    self.toggle_loop_pin_endpoints()
                 return True
             if key == "V":
                 self.cycle_display_mode()
@@ -1952,7 +1993,9 @@ class RotationPathController(object):
                     strength=1.0,
                     falloff="smooth",
                     time_bounds=time_bounds,
-                    pin_endpoints=(self.edit_mode == "smooth"),
+                    pin_endpoints=self._effective_pin_endpoints(target),
+                    loop_period=target.loop_period,
+                    sync_loop_endpoints=bool(target.is_looped),
                 )
                 if hl:
                     highlights.extend(hl)
@@ -1961,6 +2004,14 @@ class RotationPathController(object):
         if self._stroking and self.edit_mode == "grab" and self._stroke_start_cursor is not None:
             p0 = local_cursor_in_rect(self._stroke_start_cursor, self._overlay_rect)
             drag_line = (p0, (float(local_x), float(local_y)))
+
+        has_loop = self._any_target_looped()
+        loop_hud = (
+            (" | Loop:%s" % ("Pin" if self._loop_pin_endpoints else "Free"))
+            if has_loop
+            else ""
+        )
+        loop_hint = " | P:Ends" if has_loop else ""
 
         if self.edit_mode == "grab":
             circle_color = GRAB_DRAG_COLOR if self._stroking else GRAB_HOVER_COLOR
@@ -1974,8 +2025,8 @@ class RotationPathController(object):
                 else self.axis_constraint.label
             )
             text = (
-                "Ribbon Grab [%s] | R:%dpx | %s | %s | Lock:%s | Tan:%s"
-                "  (Space:Play | M/R:Twist | X/Y/Z:Axis | F:Falloff | Tab/S:Smooth | V/B/C/P/N | Enter/Esc/RMB:View)"
+                "Ribbon Grab [%s] | R:%dpx | %s | %s | Lock:%s | Tan:%s%s"
+                "  (Space:Play | M/R:Twist | X/Y/Z:Axis | F:Falloff%s | Tab/S:Smooth | V/B/C/Shift+P/N | Enter/Esc/RMB:View)"
                 % (
                     "Twist" if grab_mode == "twist" else "Swing",
                     radius_px,
@@ -1983,6 +2034,8 @@ class RotationPathController(object):
                     axis_lbl,
                     "ON" if lock_selected else "OFF",
                     "ON" if self.settings.get("auto_tangents", True) else "OFF",
+                    loop_hud,
+                    loop_hint,
                 )
             )
         else:
@@ -1994,13 +2047,15 @@ class RotationPathController(object):
                 )
             )
             text = (
-                "Ribbon Smooth | R:%dpx | Str:%d%% | Lock:%s | Tan:%s"
-                "  (Space:Play | [/] or Shift+Wheel:Size | -/=:Str | Tab/G:Grab | V/B/C/P/N | Enter/Esc/RMB:View)"
+                "Ribbon Smooth | R:%dpx | Str:%d%% | Lock:%s | Tan:%s%s"
+                "  (Space:Play | [/] or Shift+Wheel:Size | -/=:Str%s | Tab/G:Grab | V/B/C/Shift+P/N | Enter/Esc/RMB:View)"
                 % (
                     radius_px,
                     eff_pct,
                     "ON" if lock_selected else "OFF",
                     "ON" if self.settings.get("auto_tangents", True) else "OFF",
+                    loop_hud,
+                    loop_hint,
                 )
             )
 
@@ -2217,6 +2272,8 @@ class RotationPathController(object):
             track_labels=labels,
             pinned=self.pinned,
             edit_mode=self.edit_mode,
+            has_loop=self._any_target_looped(),
+            loop_pin_endpoints=self._loop_pin_endpoints,
         )
         if self._overlay_rect is not None:
             self._control_bar.position_in_rect(self._overlay_rect)

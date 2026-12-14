@@ -7,7 +7,13 @@ from ..fcurves.contact_lock import (
     _is_active_override_layer,
     _vec3_from_prop,
 )
+from ..fcurves.feather import ticks_per_second_for_context
 from ..fcurves.flatten import _begin_curve_edit, _end_curve_edit
+from ..fcurves.loop import (
+    DEFAULT_TICKS_PER_SECOND,
+    fcurve_loop_mode,
+    sync_cyclic_boundary_tangents,
+)
 from ..motion_path.trajectory import (
     _capture_axis_tangent_state,
     _evaluate_curve_at,
@@ -17,9 +23,13 @@ from ..motion_path.trajectory import (
 from .math_ops import (
     IDENTITY_MAT3,
     euler_to_mat3,
+    geodesic_angle_deg,
     mat3_mul,
     mat3_to_euler,
+    mat3_to_quat,
     mat3_transpose,
+    quat_conj,
+    quat_mul,
 )
 
 
@@ -69,11 +79,83 @@ class RotationEditTarget(object):
             else {}
         )
         self.fallback_local = _vec3_from_prop(model, "Rotation")
+        self.ticks_per_second = ticks_per_second_for_context(context)
         self.sample_times = track.sample_times
         self.key_time_set = set(int(t) for t in track.key_times)
         self.editable_indices = self._build_editable_indices()
         self.selected_mask = self._build_selected_mask()
+        self.axis_loop_modes = self._detect_axis_loop_modes()
+        self.is_looped = any(
+            mode is not None for mode in self.axis_loop_modes.values()
+        )
+        self.loop_period = (
+            (int(self.sample_times[-1]) - int(self.sample_times[0]))
+            if (
+                self.is_looped
+                and len(self.sample_times) >= 3
+                and int(self.sample_times[-1]) > int(self.sample_times[0])
+            )
+            else None
+        )
+        try:
+            self.track.is_looped = self.is_looped
+            self.track.loop_period = self.loop_period
+        except Exception:
+            pass
         self._stroke_snapshot = None
+
+    def _detect_axis_loop_modes(self):
+        modes = {}
+        if not self.rotation_curves or len(self.sample_times) < 3:
+            return {axis: None for axis in AXIS_ORDER}
+        tol = max(1, int(self.track.frame_ticks * 0.4))
+        lo_t = int(self.sample_times[0])
+        hi_t = int(self.sample_times[-1])
+        for axis in AXIS_ORDER:
+            cap = self.rotation_curves.get(axis)
+            mode = None
+            if (
+                cap is not None
+                and len(cap.times) >= 3
+                and abs(int(cap.times[0]) - lo_t) <= tol
+                and abs(int(cap.times[-1]) - hi_t) <= tol
+            ):
+                mode = fcurve_loop_mode(cap.curve)
+            modes[axis] = mode
+        return modes
+
+    def seam_neighbor_indices(self):
+        """Return ``(seam_next_idx, seam_prev_idx)`` for dense or sparse rotation keys."""
+        count = len(self.sample_times)
+        if len(self.editable_indices) >= 4:
+            first_e = int(self.editable_indices[0])
+            last_e = int(self.editable_indices[-1])
+            if first_e == 0 and last_e == count - 1:
+                return int(self.editable_indices[1]), int(self.editable_indices[-2])
+        return 1, max(1, count - 2)
+
+    def loop_delta_quat(self, world_rotations=None):
+        """Return world-space SO(3) cycle offset ``q_{N-1} * q_0^{-1}`` (identity for pure repeat)."""
+        rots = (
+            self.track.world_rotations
+            if world_rotations is None
+            else world_rotations
+        )
+        if not self.is_looped or len(rots) < 2:
+            return (1.0, 0.0, 0.0, 0.0)
+        looped_modes = [
+            m for m in self.axis_loop_modes.values() if m is not None
+        ]
+        all_repeat = bool(looped_modes) and all(m == "repeat" for m in looped_modes)
+        parent_rots = getattr(self.track, "parent_rotations", ()) or ()
+        parent_cyclic = True
+        if len(parent_rots) >= 2:
+            parent_cyclic = geodesic_angle_deg(parent_rots[0], parent_rots[-1]) < 0.5
+        if all_repeat and parent_cyclic:
+            return (1.0, 0.0, 0.0, 0.0)
+        q0 = mat3_to_quat(rots[0])
+        q_end = mat3_to_quat(rots[-1])
+        return quat_mul(q_end, quat_conj(q0))
 
     def _build_editable_indices(self):
         if not self.rotation_curves or not self.sample_times:
@@ -258,16 +340,39 @@ class RotationEditTarget(object):
             if c_info is None:
                 continue
             curve = c_info["curve"]
+            cap = self.rotation_curves.get(axis)
+            key_count = len(cap.times) if cap is not None else len(c_info["values"])
+            is_loop_axis = (
+                self.axis_loop_modes.get(axis) is not None and key_count >= 3
+            )
+            sync_loop_tan = False
             token = _begin_curve_edit(curve)
             try:
                 for k_idx, val in writes:
                     curve.Keys[k_idx].Value = float(val)
                     any_written = True
-                    if auto_tangents and auto_mode is not None:
-                        try:
-                            curve.KeySetTangentMode(k_idx, auto_mode)
-                        except Exception:
-                            pass
+                    if auto_tangents:
+                        if is_loop_axis and k_idx in (
+                            0,
+                            1,
+                            key_count - 2,
+                            key_count - 1,
+                        ):
+                            sync_loop_tan = True
+                        if auto_mode is not None and not (
+                            is_loop_axis and k_idx in (0, key_count - 1)
+                        ):
+                            try:
+                                curve.KeySetTangentMode(k_idx, auto_mode)
+                            except Exception:
+                                pass
+                if auto_tangents and sync_loop_tan and c_info.get("is_cubic", True):
+                    sync_cyclic_boundary_tangents(
+                        curve,
+                        ticks_per_second=self.ticks_per_second,
+                        already_editing=True,
+                        tangent_mode_enum=t_enum,
+                    )
             finally:
                 _end_curve_edit(curve, token)
             if not auto_tangents:

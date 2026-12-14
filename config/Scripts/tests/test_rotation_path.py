@@ -250,6 +250,12 @@ class _FakeKey(object):
 class _FakeCurve(object):
     def __init__(self, times_values):
         self.Keys = [_FakeKey(t, v) for t, v in times_values]
+        self._left_d = [0.0] * len(self.Keys)
+        self._right_d = [0.0] * len(self.Keys)
+        self.PreExtrapolationMode = None
+        self.PostExtrapolationMode = None
+        self.PreExtrapolationCount = 0
+        self.PostExtrapolationCount = 0
 
     def KeyGetTime(self, i):
         return self.Keys[i].Time
@@ -277,18 +283,16 @@ class _FakeCurve(object):
         return None
 
     def KeyGetLeftDerivative(self, i):
-        del i
-        return 0.0
+        return self._left_d[i]
 
     def KeyGetRightDerivative(self, i):
-        del i
-        return 0.0
+        return self._right_d[i]
 
     def KeySetLeftDerivative(self, i, val):
-        del i, val
+        self._left_d[i] = float(val)
 
     def KeySetRightDerivative(self, i, val):
-        del i, val
+        self._right_d[i] = float(val)
 
     def KeyGetLeftTangentWeight(self, i):
         del i
@@ -427,13 +431,22 @@ class _FakeControlBar(object):
         self.last_state = None
         self.widget = None
 
-    def update_state(self, settings, track_labels=(), pinned=False, edit_mode="view"):
+    def update_state(
+        self,
+        settings,
+        track_labels=(),
+        pinned=False,
+        edit_mode="view",
+        has_loop=False,
+        loop_pin_endpoints=True,
+    ):
         self.last_state = (
             dict(settings),
             tuple(track_labels),
             bool(pinned),
             str(edit_mode),
         )
+        self.last_loop_state = (bool(has_loop), bool(loop_pin_endpoints))
 
     def position_in_rect(self, rect):
         self.rect = tuple(rect)
@@ -1181,7 +1194,7 @@ class RotationPathSamplingAndControllerTests(unittest.TestCase):
             ctrl.handle_input({"type": "key_press", "key": "G", "auto_repeat": False})
             self.assertEqual("grab", ctrl.edit_mode)
 
-            # Rotation Path specific hotkeys: V, B, N, C, P, Alt+[/]
+            # Rotation Path specific hotkeys: V, B, N, C, P (loop ends), Shift+P (bone pin), Alt+[/]
             ctrl.handle_input({"type": "key_press", "key": "V", "auto_repeat": False})
             self.assertEqual("triads", ctrl.settings["display_mode"])
             ctrl.handle_input({"type": "key_press", "key": "B", "auto_repeat": False})
@@ -1190,7 +1203,11 @@ class RotationPathSamplingAndControllerTests(unittest.TestCase):
             self.assertEqual("x", ctrl.settings["aim_axis"])
             ctrl.handle_input({"type": "key_press", "key": "C", "auto_repeat": False})
             self.assertEqual("angular_speed", ctrl.settings["color_mode"])
-            ctrl.handle_input({"type": "key_press", "key": "P", "auto_repeat": False})
+            self.assertTrue(ctrl._loop_pin_endpoints)
+            ctrl.handle_input({"type": "key_press", "key": "P", "shift": False, "auto_repeat": False})
+            self.assertFalse(ctrl._loop_pin_endpoints)
+            self.assertFalse(ctrl.pinned)
+            ctrl.handle_input({"type": "key_press", "key": "P", "shift": True, "auto_repeat": False})
             self.assertTrue(ctrl.pinned)
             rad0 = ctrl.settings["radius_scale"]
             ctrl.handle_input({"type": "key_press", "key": "]", "alt": True})
@@ -1261,6 +1278,143 @@ class RotationPathSamplingAndControllerTests(unittest.TestCase):
 
             toggle_rotation_path(ctx)
             self.assertEqual(0, len(ctx.time_observers))
+
+    def test_rotation_smooth_loop_pinned_and_unpinned_geodesic_c1(self):
+        # V-kink on SO(3) loop: 0 deg at seam (0 & 4), +30 deg at 1 & 3, +45 deg at 2
+        rots = [_rot_y(0.0), _rot_y(30.0), _rot_y(45.0), _rot_y(30.0), _rot_y(0.0)]
+        times = (0, 10, 20, 30, 40)
+
+        # Pinned: 0 & 4 stay fixed at 0 deg while 1 & 3 smooth out the V-kink toward 0 deg
+        cur = list(rots)
+        weights = {1: 0.5, 2: 0.5, 3: 0.5}
+        for _ in range(12):
+            upd = compute_rotation_smooth_step(
+                cur,
+                weights,
+                pin_endpoints=True,
+                is_looped=True,
+                sample_times=times,
+            )
+            self.assertNotIn(0, upd)
+            self.assertNotIn(4, upd)
+            for idx, mat in upd.items():
+                cur[idx] = mat
+        self.assertAlmostEqual(0.0, geodesic_angle_deg(cur[0], _rot_y(0.0)), places=4)
+        self.assertAlmostEqual(0.0, geodesic_angle_deg(cur[4], _rot_y(0.0)), places=4)
+        self.assertLess(geodesic_angle_deg(cur[1], _rot_y(0.0)), 6.0)
+        self.assertLess(geodesic_angle_deg(cur[3], _rot_y(0.0)), 6.0)
+
+        # Unpinned: seam 0 & 4 move synchronously toward midpoint of 3 & 1 (+30 deg)
+        rots_spike = [_rot_y(-40.0), _rot_y(0.0), _rot_y(20.0), _rot_y(0.0), _rot_y(-40.0)]
+        upd_free = compute_rotation_smooth_step(
+            rots_spike,
+            {0: 0.5, 4: 0.5},
+            pin_endpoints=False,
+            is_looped=True,
+            sample_times=times,
+        )
+        self.assertIn(0, upd_free)
+        self.assertIn(4, upd_free)
+        self.assertAlmostEqual(
+            0.0, geodesic_angle_deg(upd_free[0], upd_free[4]), places=4
+        )
+        self.assertAlmostEqual(
+            0.0, geodesic_angle_deg(upd_free[0], _rot_y(-20.0)), places=2
+        )
+
+    def test_rotation_grab_loop_pinned_and_unpinned_syncs_endpoints_and_tangents(self):
+        times = (0, 10, 20, 30, 40)
+        angles = (0.0, 20.0, 30.0, 20.0, 0.0)
+        arm = _FakeModel(
+            "LoopArm",
+            lambda t: (_rot_y(angles[min(4, max(0, int(t // 10)))]), (0.0, 0.0, 0.0)),
+        )
+        arm.Rotation = _FakeRotProp(
+            arm,
+            [(t, 0.0) for t in times],
+            [(t, a) for t, a in zip(times, angles)],
+            [(t, 0.0) for t in times],
+        )
+        for node in arm.Rotation._node.Nodes:
+            node.FCurve.PreExtrapolationMode = "kFCurveExtrapolationRepetition"
+            node.FCurve.PostExtrapolationMode = "kFCurveExtrapolationRepetition"
+            node.FCurve.PreExtrapolationCount = -1
+            node.FCurve.PostExtrapolationCount = -1
+
+        ctx = _FakeContext([arm], start_ticks=0, stop_ticks=40, current_ticks=0)
+        vp = [
+            0.02, 0.0, 0.0, 0.0,
+            0.0, 0.02, 0.0, 0.0,
+            0.0, 0.0, 0.02, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        ]
+        with mock.patch(
+            "mobu_tools_manager.rotation_path.controller.resolve_viewer_surface_and_rect",
+            return_value=(None, (0, 0, 800, 600), None),
+        ), mock.patch(
+            "mobu_tools_manager.rotation_path.controller.capture_camera_state",
+            return_value=(None, (0, 0, 800, 600), vp, None, (0.0, 0.0, -1.0)),
+        ), mock.patch(
+            "mobu_tools_manager.rotation_path.controller.RotationPathOverlayWidget",
+            _FakeOverlay,
+        ), mock.patch(
+            "mobu_tools_manager.rotation_path.controller.RotationPathControlBar",
+            _FakeControlBar,
+        ), mock.patch(
+            "mobu_tools_manager.rotation_path.sampling._live_selected_models",
+            return_value=[arm],
+        ), mock.patch(
+            "mobu_tools_manager.rotation_path.sampling.frame_ticks_for_context",
+            return_value=10,
+        ):
+            ctrl = toggle_rotation_path(ctx)
+            self.assertTrue(ctrl.tracks[0].is_looped)
+            ctrl.set_edit_mode("grab")
+            self.assertTrue(ctrl._edit_targets[0].is_looped)
+            self.assertTrue(ctrl._loop_pin_endpoints)
+            self.assertEqual((True, True), ctrl._control_bar.last_loop_state)
+            self.assertIn("Loop:Pin", ctrl._overlay.brush_state["text"])
+
+            # Verify cyclic boundary tangent sync on apply_world_rotations & cancel restore
+            target = ctrl._edit_targets[0]
+            snap = target.capture_stroke_snapshot()
+            fake_tan = type(
+                "FakeTan",
+                (),
+                {"kFBTangentModeAuto": "auto", "kFBTangentModeUser": "user", "kFBTangentModeBreak": "break"},
+            )
+            with mock.patch(
+                "mobu_tools_manager.rotation_path.editing._tangent_mode_enum",
+                return_value=fake_tan,
+            ):
+                target.apply_world_rotations({1: _rot_y(15.0), 3: _rot_y(-15.0)}, auto_tangents=True)
+            ry_curve = arm.Rotation._node.Nodes[1].FCurve
+            self.assertEqual("user", ry_curve.KeyGetTangentMode(0))
+            self.assertEqual("user", ry_curve.KeyGetTangentMode(4))
+            self.assertAlmostEqual(
+                ry_curve.KeyGetRightDerivative(0),
+                ry_curve.KeyGetLeftDerivative(4),
+                places=5,
+            )
+            with mock.patch(
+                "mobu_tools_manager.rotation_path.editing._tangent_mode_enum",
+                return_value=fake_tan,
+            ):
+                target.restore_stroke_snapshot(snap)
+            self.assertAlmostEqual(20.0, ry_curve.KeyGetValue(1), places=4)
+
+            # Toggle P -> Free, stays Free across Tab -> Smooth, resets to Pin after View -> Grab
+            ctrl.handle_input({"type": "key_press", "key": "P", "shift": False, "auto_repeat": False})
+            self.assertFalse(ctrl._loop_pin_endpoints)
+            self.assertIn("Loop:Free", ctrl._overlay.brush_state["text"])
+            ctrl.handle_input({"type": "key_press", "key": "TAB", "shift": False, "auto_repeat": False})
+            self.assertEqual("smooth", ctrl.edit_mode)
+            self.assertFalse(ctrl._loop_pin_endpoints)
+            ctrl.handle_input({"type": "key_press", "key": "ESCAPE", "shift": False, "auto_repeat": False})
+            self.assertEqual("view", ctrl.edit_mode)
+            ctrl.set_edit_mode("grab")
+            self.assertTrue(ctrl._loop_pin_endpoints)
+            toggle_rotation_path(ctx)
 
 
 if __name__ == "__main__":

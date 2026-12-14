@@ -275,6 +275,18 @@ These areas require live checks and should receive focused tests when modified.
   `tests/test_motion_path_brush.py`. Verified via `compileall`, 707/707 `py`
   offline tests (34 skipped), and live MotionBuilder 2026 reload + native
   `Ctrl+Wheel` reprojection check via Antigravity Bridge.
+- Loop-aware 3D Viewport brushes (2026-12-14): added shared `fcurve_loop_mode`
+  (`Repetition` and `RelativeRepetition`, Pre/Post with non-zero count) and
+  `sync_cyclic_boundary_tangents` in `fcurves/loop.py`, plus wrap-around seam
+  smoothing/grabbing, session-default pinned endpoints (`P` toggle across
+  Motion Path Smooth, Motion Path Grab, and Rotation Motion Path, moving
+  Rotation Path bone pin to `Shift+P`), periodic Time Window wrapping, and
+  cyclic boundary tangent sync across `motion_path/*` and `rotation_path/*`.
+  Added unit tests in `tests/test_fcurve_loop_sync.py`,
+  `tests/test_motion_path_brush.py`, and `tests/test_rotation_path.py`.
+  Verified via `compileall`, 717/717 `py` offline tests (34 skipped), and
+  non-destructive live MotionBuilder 2026 `FBFCurve` + PySide control-bar
+  checks via Antigravity Bridge.
 - Local documentation links must be verified after all edits.
 
 Do not infer that code tests passed from this documentation pass.

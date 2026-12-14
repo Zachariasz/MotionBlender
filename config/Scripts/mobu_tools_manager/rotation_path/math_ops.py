@@ -949,6 +949,23 @@ def quat_to_mat3(q):
     )
 
 
+def quat_mul(a, b):
+    """Hamilton product of two (w, x, y, z) quaternions."""
+    w0, x0, y0, z0 = a
+    w1, x1, y1, z1 = b
+    return (
+        w0 * w1 - x0 * x1 - y0 * y1 - z0 * z1,
+        w0 * x1 + x0 * w1 + y0 * z1 - z0 * y1,
+        w0 * y1 - x0 * z1 + y0 * w1 + z0 * x1,
+        w0 * z1 + x0 * y1 - y0 * x1 + z0 * w1,
+    )
+
+
+def quat_conj(q):
+    """Return conjugate (inverse for unit quaternions) of (w, x, y, z)."""
+    return (q[0], -q[1], -q[2], -q[3])
+
+
 def slerp_quat(q0, q1, alpha):
     """Shortest-path spherical linear interpolation between two unit quaternions."""
     t = clamp(float(alpha), 0.0, 1.0)
@@ -1008,6 +1025,20 @@ def brush_falloff_weight(dist_px, radius_px, falloff="smooth"):
     return 0.5 * (1.0 + math.cos(math.pi * u))
 
 
+def _in_periodic_bounds(time_ticks, time_bounds, loop_period=None):
+    if time_bounds is None:
+        return True
+    lo, hi = int(time_bounds[0]), int(time_bounds[1])
+    t = int(time_ticks)
+    if lo <= t <= hi:
+        return True
+    if loop_period is not None and int(loop_period) > 0:
+        period = int(loop_period)
+        if lo <= (t - period) <= hi or lo <= (t + period) <= hi:
+            return True
+    return False
+
+
 def capture_ribbon_brush_weights(
     tip_points_world,
     screen_points,
@@ -1019,6 +1050,8 @@ def capture_ribbon_brush_weights(
     falloff="smooth",
     time_bounds=None,
     pin_endpoints=False,
+    loop_period=None,
+    sync_loop_endpoints=False,
 ):
     """Collect per-index brush weights, screen highlights, and weighted 3D centroid."""
     if local_cursor is None or not screen_points:
@@ -1027,20 +1060,24 @@ def capture_ribbon_brush_weights(
     rad = float(radius_px)
     rad_sq = rad * rad
     count = min(len(tip_points_world), len(screen_points), len(sample_times))
+
+    def _is_locked(idx):
+        return bool(
+            locked_mask is not None and idx < len(locked_mask) and locked_mask[idx]
+        )
+
     weights = {}
-    highlights = []
-    centroid = [0.0, 0.0, 0.0]
-    w_sum = 0.0
+    highlights_by_idx = {}
 
     for i in range(count):
         if pin_endpoints and (i == 0 or i == count - 1):
             continue
-        if locked_mask is not None and i < len(locked_mask) and locked_mask[i]:
+        if _is_locked(i):
             continue
-        if time_bounds is not None:
-            t = int(sample_times[i])
-            if t < int(time_bounds[0]) or t > int(time_bounds[1]):
-                continue
+        if not _in_periodic_bounds(
+            sample_times[i], time_bounds, loop_period=loop_period
+        ):
+            continue
         sp = screen_points[i]
         if sp is None:
             continue
@@ -1055,7 +1092,28 @@ def capture_ribbon_brush_weights(
         if w <= 1e-4:
             continue
         weights[i] = w
-        highlights.append((float(sp[0]), float(sp[1])))
+        highlights_by_idx[i] = (float(sp[0]), float(sp[1]))
+
+    if sync_loop_endpoints and not pin_endpoints and count >= 2:
+        last_idx = count - 1
+        if _is_locked(0) or _is_locked(last_idx):
+            weights.pop(0, None)
+            weights.pop(last_idx, None)
+            highlights_by_idx.pop(0, None)
+            highlights_by_idx.pop(last_idx, None)
+        elif 0 in weights or last_idx in weights:
+            w_seam = max(weights.get(0, 0.0), weights.get(last_idx, 0.0))
+            weights[0] = float(w_seam)
+            weights[last_idx] = float(w_seam)
+            for end_idx in (0, last_idx):
+                if end_idx not in highlights_by_idx and end_idx < len(screen_points):
+                    sp = screen_points[end_idx]
+                    if sp is not None:
+                        highlights_by_idx[end_idx] = (float(sp[0]), float(sp[1]))
+
+    centroid = [0.0, 0.0, 0.0]
+    w_sum = 0.0
+    for i, w in weights.items():
         pt = tip_points_world[i]
         centroid[0] += float(pt[0]) * w
         centroid[1] += float(pt[1]) * w
@@ -1064,57 +1122,114 @@ def capture_ribbon_brush_weights(
 
     if w_sum <= EPSILON:
         return {}, (), None
+    highlights = tuple(highlights_by_idx[i] for i in sorted(highlights_by_idx))
     anchor_world = (
         centroid[0] / w_sum,
         centroid[1] / w_sum,
         centroid[2] / w_sum,
     )
-    return weights, tuple(highlights), anchor_world
+    return weights, highlights, anchor_world
 
 
 def compute_rotation_smooth_step(
     world_rotations,
     weights,
     pin_endpoints=True,
+    is_looped=False,
+    loop_delta_quat=None,
+    sample_times=None,
+    seam_next_idx=1,
+    seam_prev_idx=None,
 ):
-    """Compute one geodesic quaternion-Laplacian smoothing pass over ``world_rotations``."""
+    """Compute one geodesic quaternion-Laplacian smoothing pass over ``world_rotations``.
+
+    When ``is_looped=True``:
+    - With ``pin_endpoints=True`` (default), endpoints ``0`` and ``N-1`` stay
+      fixed while seam neighbors (``seam_next_idx`` and ``seam_prev_idx``) are
+      projected onto the C1 geodesic manifold across the pinned seam.
+    - With ``pin_endpoints=False``, endpoints ``0`` and ``N-1`` smooth together
+      synchronously using cyclic neighbors across ``loop_delta_quat``.
+    """
     count = len(world_rotations)
     if count < 3 or not weights:
         return ()
     quats = [mat3_to_quat(r) for r in world_rotations]
-    updates = {}
+
+    # Interior geodesic Laplacian targets
+    target_quats = {}
     for i, alpha in weights.items():
-        if pin_endpoints and (i <= 0 or i >= count - 1):
-            continue
         if i <= 0 or i >= count - 1:
             continue
         q_prev = quats[i - 1]
         q_next = quats[i + 1]
-        # Align hemisphere before averaging
-        if (
-            q_prev[0] * q_next[0]
-            + q_prev[1] * q_next[1]
-            + q_prev[2] * q_next[2]
-            + q_prev[3] * q_next[3]
-        ) < 0.0:
-            q_next = (-q_next[0], -q_next[1], -q_next[2], -q_next[3])
-        q_avg = (
-            q_prev[0] + q_next[0],
-            q_prev[1] + q_next[1],
-            q_prev[2] + q_next[2],
-            q_prev[3] + q_next[3],
+        target_quats[i] = slerp_quat(q_prev, q_next, 0.5)
+
+    if is_looped:
+        q_delta = (
+            tuple(float(v) for v in loop_delta_quat)
+            if loop_delta_quat is not None
+            else (1.0, 0.0, 0.0, 0.0)
         )
-        mag = math.sqrt(
-            q_avg[0] * q_avg[0]
-            + q_avg[1] * q_avg[1]
-            + q_avg[2] * q_avg[2]
-            + q_avg[3] * q_avg[3]
+        q_delta_inv = quat_conj(q_delta)
+        idx_next = int(
+            clamp(
+                seam_next_idx if seam_next_idx is not None else 1,
+                1,
+                count - 2,
+            )
         )
-        if mag <= EPSILON:
+        idx_prev = int(
+            clamp(
+                seam_prev_idx if seam_prev_idx is not None else (count - 2),
+                1,
+                count - 2,
+            )
+        )
+        u_seam = 0.5
+        if sample_times is not None and len(sample_times) >= count:
+            dt_out = abs(float(sample_times[idx_next] - sample_times[0]))
+            dt_in = abs(float(sample_times[count - 1] - sample_times[idx_prev]))
+            denom = dt_in + dt_out
+            if denom > EPSILON:
+                u_seam = dt_in / denom
+
+        if pin_endpoints and idx_next < idx_prev:
+            has_next = idx_next in target_quats
+            has_prev = idx_prev in target_quats
+            if has_next or has_prev:
+                q_l_next = target_quats[idx_next] if has_next else quats[idx_next]
+                q_l_prev = target_quats[idx_prev] if has_prev else quats[idx_prev]
+                q_prev_shifted = quat_mul(q_delta_inv, q_l_prev)
+                q_mid = slerp_quat(q_prev_shifted, q_l_next, u_seam)
+                q_err = quat_mul(q_mid, quat_conj(quats[0]))
+                q_err_inv = quat_conj(q_err)
+                if has_next:
+                    target_quats[idx_next] = quat_mul(q_err_inv, q_l_next)
+                if has_prev:
+                    target_quats[idx_prev] = quat_mul(
+                        q_delta, quat_mul(q_err_inv, q_prev_shifted)
+                    )
+
+    updates = {}
+    for i, q_target in target_quats.items():
+        alpha = float(weights.get(i, 0.0))
+        if alpha <= EPSILON:
             continue
-        inv = 1.0 / mag
-        q_mid = (q_avg[0] * inv, q_avg[1] * inv, q_avg[2] * inv, q_avg[3] * inv)
-        q_new = slerp_quat(quats[i], q_mid, alpha)
-        updates[i] = quat_to_mat3(q_new)
+        updates[i] = quat_to_mat3(slerp_quat(quats[i], q_target, alpha))
+
+    if is_looped and not pin_endpoints:
+        a_0 = float(weights.get(0, 0.0))
+        a_end = float(weights.get(count - 1, 0.0))
+        a_seam = max(a_0, a_end)
+        if a_seam > EPSILON:
+            q_prev_shifted = quat_mul(q_delta_inv, quats[idx_prev])
+            q_mid = slerp_quat(q_prev_shifted, quats[idx_next], u_seam)
+            q_new_0 = slerp_quat(quats[0], q_mid, a_seam)
+            q_new_end = slerp_quat(
+                quats[count - 1], quat_mul(q_delta, q_mid), a_seam
+            )
+            updates[0] = quat_to_mat3(q_new_0)
+            updates[count - 1] = quat_to_mat3(q_new_end)
+
     return updates
 

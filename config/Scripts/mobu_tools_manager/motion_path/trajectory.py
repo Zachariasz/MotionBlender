@@ -19,8 +19,14 @@ from ..fcurves.contact_lock import (
     _transport_range_ticks,
     _vec3_from_prop,
 )
-from ..fcurves.feather import frame_ticks_for_context
+from ..fcurves.feather import frame_ticks_for_context, ticks_per_second_for_context
 from ..fcurves.flatten import _begin_curve_edit, _end_curve_edit
+from ..fcurves.loop import (
+    DEFAULT_TICKS_PER_SECOND,
+    fcurve_loop_mode,
+    sync_cyclic_boundary_tangents,
+)
+from .math_ops import ALL_AXES, _in_time_bounds
 from ..object_transforms.targets import (
     _camera_view_proj_values,
     _project_ndc,
@@ -35,6 +41,9 @@ AXIS_ORDER = ("x", "y", "z")
 AXIS_INDEX = {"x": 0, "y": 1, "z": 2}
 EPSILON = 1e-6
 MAX_DISPLAY_SAMPLES = 600
+MIN_VIEWPORT_WIDTH = 80
+MIN_VIEWPORT_HEIGHT = 60
+_FALLBACK_VIEWER_SURFACE_NAMES = ("viewer", "3d viewer", "viewport")
 
 SMOOTH_PALETTE = (
     (90, 205, 255, 225),
@@ -268,12 +277,18 @@ class TrajectoryTarget(object):
         range_end,
         fallback_local=None,
         frame_ticks=None,
+        ticks_per_second=None,
     ):
         self.model = model
         self.property = prop
         self.translation_curves = dict(translation_curves)
         self.range_start = int(range_start)
         self.range_end = int(range_end)
+        self.ticks_per_second = (
+            float(ticks_per_second)
+            if ticks_per_second is not None and float(ticks_per_second) > 0.0
+            else DEFAULT_TICKS_PER_SECOND
+        )
         self.fallback_local = tuple(
             float(v) for v in (fallback_local or (0.0, 0.0, 0.0))[:3]
         )
@@ -329,6 +344,33 @@ class TrajectoryTarget(object):
                         break
             selected_flags.append(is_sel)
         self.selected_mask = tuple(selected_flags)
+
+        # Per-axis loop detection (only when full curve span is covered)
+        grid_count = len(self.grid_times)
+        axis_loop_modes = {}
+        for axis in AXIS_ORDER:
+            captured = self.translation_curves.get(axis)
+            mode = None
+            if (
+                captured is not None
+                and grid_count >= 3
+                and len(captured.times) >= 3
+                and self.key_index_map[axis].get(0) == 0
+                and self.key_index_map[axis].get(grid_count - 1) == len(captured.times) - 1
+            ):
+                mode = fcurve_loop_mode(captured.curve)
+            axis_loop_modes[axis] = mode
+        self.axis_loop_modes = axis_loop_modes
+        self.has_loop = any(mode is not None for mode in axis_loop_modes.values())
+        self.loop_period = (
+            (int(self.grid_times[-1]) - int(self.grid_times[0]))
+            if (
+                self.has_loop
+                and grid_count >= 3
+                and int(self.grid_times[-1]) > int(self.grid_times[0])
+            )
+            else None
+        )
 
         # Current local and world positions on key grid
         self.local_positions = self._compute_local_positions()
@@ -469,6 +511,68 @@ class TrajectoryTarget(object):
         ):
             return self.world_residual_by_index[grid_idx]
         return self.static_world_offset
+
+    def loop_world_axes(self):
+        """Return world-space axes eligible for cyclic loop wrap-around."""
+        if not self.has_loop or len(self.grid_times) < 3:
+            return frozenset()
+        animated_axes = {
+            axis
+            for axis in AXIS_ORDER
+            if self.translation_curves.get(axis) is not None
+            and len(self.translation_curves[axis].times) >= 3
+        }
+        looped_axes = {
+            axis
+            for axis in AXIS_ORDER
+            if self.axis_loop_modes.get(axis) is not None
+        }
+        if not looped_axes:
+            return frozenset()
+        if animated_axes and animated_axes.issubset(looped_axes):
+            return ALL_AXES
+
+        # Partial axis loop: map looped local axes to world axes only when parent
+        # orientation is axis-aligned so non-looped axes are never mixed in.
+        mat = self.parent_mat3_at(0)
+        world_axes = set()
+        for local_i, axis in enumerate(AXIS_ORDER):
+            if axis not in looped_axes:
+                continue
+            col = (abs(float(mat[0][local_i])), abs(float(mat[1][local_i])), abs(float(mat[2][local_i])))
+            best_w = max(range(3), key=lambda w: col[w])
+            others = [col[w] for w in range(3) if w != best_w]
+            if col[best_w] >= 1e-3 and max(others) <= col[best_w] * 1e-3:
+                world_axes.add(AXIS_ORDER[best_w])
+        return frozenset(world_axes)
+
+    def loop_offset_world(self):
+        """Return expected world-space cycle offset (end - start) across the loop seam."""
+        count = len(self.grid_times)
+        if not self.has_loop or count < 3 or len(self.local_positions) < count:
+            return (0.0, 0.0, 0.0)
+        last_idx = count - 1
+        l0 = self.local_positions[0]
+        l_end = self.local_positions[last_idx]
+        closed_local_end = [
+            float(l0[idx]) if self.axis_loop_modes.get(axis) == "repeat" else float(l_end[idx])
+            for idx, axis in enumerate(AXIS_ORDER)
+        ]
+        w0_vec = _mat3_mul_vec(self.parent_mat3_at(0), l0)
+        res0 = self.grid_residual_at(0)
+        w0 = (
+            float(res0[0]) + float(w0_vec[0]),
+            float(res0[1]) + float(w0_vec[1]),
+            float(res0[2]) + float(w0_vec[2]),
+        )
+        w_end_vec = _mat3_mul_vec(self.parent_mat3_at(last_idx), closed_local_end)
+        res_end = self.grid_residual_at(last_idx)
+        w_end = (
+            float(res_end[0]) + float(w_end_vec[0]),
+            float(res_end[1]) + float(w_end_vec[1]),
+            float(res_end[2]) + float(w_end_vec[2]),
+        )
+        return (w_end[0] - w0[0], w_end[1] - w0[1], w_end[2] - w0[2])
 
     def _display_transform_at(self, display_idx):
         if (
@@ -675,7 +779,11 @@ class TrajectoryTarget(object):
                 continue
             curve = captured.curve
             key_count = len(captured.times)
+            is_loop_axis = (
+                self.axis_loop_modes.get(axis) is not None and key_count >= 3
+            )
             tangent_indices = set()
+            sync_loop_tan = False
             token = _begin_curve_edit(curve)
             try:
                 for key_idx, new_val, _pos in writes:
@@ -695,10 +803,40 @@ class TrajectoryTarget(object):
                             )
                         ):
                             tangent_indices.add(key_idx + 1)
+                        if is_loop_axis and key_idx in (
+                            0,
+                            1,
+                            key_count - 2,
+                            key_count - 1,
+                        ):
+                            end_locked = self._is_key_index_locked(
+                                axis, 0, locked_mask
+                            ) or self._is_key_index_locked(
+                                axis, key_count - 1, locked_mask
+                            )
+                            if not end_locked:
+                                sync_loop_tan = True
+                if auto_tangents and is_loop_axis:
+                    tangent_indices.discard(0)
+                    tangent_indices.discard(key_count - 1)
                 if auto_tangents and tangent_indices:
                     for t_idx in sorted(tangent_indices):
                         if captured.cubic_flags.get(t_idx, False):
                             self._set_auto_tangent(curve, t_idx, tan_enum)
+                if (
+                    auto_tangents
+                    and sync_loop_tan
+                    and (
+                        captured.cubic_flags.get(0, False)
+                        or captured.cubic_flags.get(key_count - 1, False)
+                    )
+                ):
+                    sync_cyclic_boundary_tangents(
+                        curve,
+                        ticks_per_second=self.ticks_per_second,
+                        already_editing=True,
+                        tangent_mode_enum=tan_enum,
+                    )
             finally:
                 _end_curve_edit(curve, token)
 
@@ -728,12 +866,24 @@ class TrajectoryTarget(object):
 
         # Re-evaluate dense cubic display samples spanning affected keys +/- 2 neighbors
         if touched_positions:
+            grid_len = len(self.grid_times)
             min_pos = max(0, min(touched_positions) - 2)
-            max_pos = min(len(self.grid_times) - 1, max(touched_positions) + 2)
+            max_pos = min(grid_len - 1, max(touched_positions) + 2)
             self.recompute_display_world_positions(
                 self.grid_times[min_pos],
                 self.grid_times[max_pos],
             )
+            if self.has_loop and grid_len >= 3 and any(
+                p in (0, 1, grid_len - 2, grid_len - 1) for p in touched_positions
+            ):
+                self.recompute_display_world_positions(
+                    self.grid_times[0],
+                    self.grid_times[min(2, grid_len - 1)],
+                )
+                self.recompute_display_world_positions(
+                    self.grid_times[max(0, grid_len - 3)],
+                    self.grid_times[grid_len - 1],
+                )
         return True
 
     def restore_stroke_snapshot(self, snapshot):
@@ -1100,6 +1250,7 @@ def capture_motion_path_targets(context):
     _take, _layer_idx, layer_obj = _resolve_take_and_layer(context)
     is_override = _is_active_override_layer_safe(context)
     frame_ticks = frame_ticks_for_context(context)
+    tps = ticks_per_second_for_context(context)
     targets = []
 
     for model in models:
@@ -1128,12 +1279,99 @@ def capture_motion_path_targets(context):
             range_end,
             fallback_local=fallback_local,
             frame_ticks=frame_ticks,
+            ticks_per_second=tps,
         )
         if len(target.grid_times) >= 2:
             targets.append(target)
 
     _populate_world_space(context, targets)
     return tuple(targets)
+
+
+def is_plausible_viewport_rect(rect):
+    """Return True if ``rect`` is a 4-tuple larger than a toolbar button."""
+    if rect is None or len(rect) < 4:
+        return False
+    try:
+        return (
+            int(rect[2]) > MIN_VIEWPORT_WIDTH
+            and int(rect[3]) > MIN_VIEWPORT_HEIGHT
+        )
+    except Exception:
+        return False
+
+
+def _apply_camera_viewport_offset(candidate, camera):
+    if camera is None or candidate is None:
+        return candidate
+    try:
+        viewport_width = int(camera.CameraViewportWidth)
+        viewport_height = int(camera.CameraViewportHeight)
+        window_width = int(camera.WindowWidth)
+        window_height = int(camera.WindowHeight)
+        if (
+            viewport_width > 0
+            and viewport_height > 0
+            and abs(int(candidate[2]) - window_width) <= 4
+            and abs(int(candidate[3]) - window_height) <= 4
+        ):
+            return (
+                int(candidate[0]) + int(camera.CameraViewportX),
+                int(candidate[1]) + int(camera.CameraViewportY),
+                viewport_width,
+                viewport_height,
+            )
+    except Exception:
+        pass
+    return candidate
+
+
+def _canonical_viewer_names(context):
+    runtime_obj = getattr(context, "_runtime", None)
+    ui_service = getattr(runtime_obj, "ui", None) if runtime_obj is not None else None
+    names = getattr(ui_service, "SURFACE_NAMES", {}).get("viewer", ())
+    normalized = tuple(
+        str(name or "").strip().lower()
+        for name in names
+        if str(name or "").strip()
+    )
+    return normalized or ("viewerwithrightbar",)
+
+
+def _widget_viewer_priority(widget, canonical_names):
+    if not valid_widget(widget):
+        return None
+    try:
+        if not widget.isVisible():
+            return None
+        acc = str(widget.accessibleName() or "").strip().lower()
+        width = int(widget.width())
+        height = int(widget.height())
+    except Exception:
+        return None
+    if width <= MIN_VIEWPORT_WIDTH or height <= MIN_VIEWPORT_HEIGHT:
+        return None
+    if acc in canonical_names:
+        return (2, width * height)
+    if acc in _FALLBACK_VIEWER_SURFACE_NAMES:
+        return (1, width * height)
+    return None
+
+
+def _fallback_viewer_rect(context, camera):
+    for attr in ("current_ui_surface_geometry", "find_ui_surface_geometry"):
+        getter = getattr(context, attr, None)
+        if callable(getter):
+            try:
+                geom = getter("viewer")
+                if geom is not None and len(geom) >= 4:
+                    rect = tuple(int(v) for v in geom[:4])
+                    rect = _apply_camera_viewport_offset(rect, camera)
+                    if is_plausible_viewport_rect(rect):
+                        return rect
+            except Exception:
+                pass
+    return None
 
 
 def resolve_viewer_surface_and_rect(context, invocation=None):
@@ -1152,53 +1390,46 @@ def resolve_viewer_surface_and_rect(context, invocation=None):
                 if valid_widget(active_surf) and ui_ctx.get("active") == "viewer":
                     surface = active_surf
 
-    if not valid_widget(surface):
-        surface = reacquire_viewer_surface(context)
-
     camera = current_camera(context)
     rect = None
     if valid_widget(surface):
         try:
-            rect = viewport_rect(surface, camera)
+            candidate_rect = viewport_rect(surface, camera)
+            if is_plausible_viewport_rect(candidate_rect):
+                rect = candidate_rect
+            else:
+                surface = None
         except Exception:
             rect = None
+
+    if not valid_widget(surface):
+        surface = reacquire_viewer_surface(context)
+        if valid_widget(surface) and rect is None:
+            try:
+                candidate_rect = viewport_rect(surface, camera)
+                if is_plausible_viewport_rect(candidate_rect):
+                    rect = candidate_rect
+            except Exception:
+                rect = None
+
     if rect is None:
-        for attr in ("current_ui_surface_geometry", "find_ui_surface_geometry"):
-            getter = getattr(context, attr, None)
-            if callable(getter):
-                try:
-                    geom = getter("viewer")
-                    if geom is not None:
-                        rect = tuple(int(v) for v in geom)
-                        break
-                except Exception:
-                    pass
+        rect = _fallback_viewer_rect(context, camera)
     return surface, rect, camera
 
 
 def reacquire_viewer_surface(context):
     """Find a visible MotionBuilder 3D Viewer widget if cached one became invalid."""
+    canonical_names = _canonical_viewer_names(context)
     runtime_obj = getattr(context, "_runtime", None)
     ui_service = (
         getattr(runtime_obj, "ui", None) if runtime_obj is not None else None
     )
-    finder = getattr(ui_service, "find_surface_attachment", None)
-    if callable(finder):
-        try:
-            attached = finder("viewer")
-            if isinstance(attached, (tuple, list)) and attached:
-                parent_pane = attached[0]
-                if valid_widget(parent_pane):
-                    surface_names = getattr(ui_service, "SURFACE_NAMES", {}).get("viewer", ())
-                    for child in parent_pane.findChildren(object):
-                        try:
-                            acc = str(child.accessibleName() or "")
-                            if acc in surface_names and valid_widget(child) and child.isVisible():
-                                return child
-                        except Exception:
-                            continue
-        except Exception:
-            pass
+    if ui_service is not None:
+        for attr in ("hovered_surface", "active_surface"):
+            candidate = getattr(ui_service, attr, None)
+            score = _widget_viewer_priority(candidate, canonical_names)
+            if score is not None and score[0] >= 2:
+                return candidate
     try:
         try:
             from PySide6 import QtWidgets
@@ -1206,15 +1437,15 @@ def reacquire_viewer_surface(context):
             from PySide2 import QtWidgets
         app = QtWidgets.QApplication.instance()
         if app is not None:
+            best_score = None
+            best_widget = None
             for widget in app.allWidgets():
-                try:
-                    if not widget.isVisible():
-                        continue
-                    acc = str(widget.accessibleName() or "")
-                    if acc in ("Viewer", "3D Viewer", "Display"):
-                        return widget
-                except Exception:
-                    continue
+                score = _widget_viewer_priority(widget, canonical_names)
+                if score is not None and (best_score is None or score > best_score):
+                    best_score = score
+                    best_widget = widget
+            if best_widget is not None:
+                return best_widget
     except Exception:
         pass
     return None
@@ -1223,23 +1454,18 @@ def reacquire_viewer_surface(context):
 def capture_camera_state(context, surface, fallback_rect=None):
     """Return ``(camera, rect, view_proj_values, inv_view_proj, view_depth)``."""
     camera = current_camera(context)
-    rect = fallback_rect
+    rect = None
     if valid_widget(surface):
         try:
-            rect = viewport_rect(surface, camera)
+            candidate_rect = viewport_rect(surface, camera)
+            if is_plausible_viewport_rect(candidate_rect):
+                rect = candidate_rect
         except Exception:
             pass
     if rect is None:
-        for attr in ("current_ui_surface_geometry", "find_ui_surface_geometry"):
-            getter = getattr(context, attr, None)
-            if callable(getter):
-                try:
-                    geom = getter("viewer")
-                    if geom is not None:
-                        rect = tuple(int(v) for v in geom)
-                        break
-                except Exception:
-                    pass
+        rect = _fallback_viewer_rect(context, camera)
+    if rect is None:
+        rect = fallback_rect
     vp = _camera_view_proj_values(camera)
     inv_vp = inverse_view_proj(camera)
     _right, _up, depth = camera_axes(camera)
@@ -1324,10 +1550,23 @@ def build_motion_path_overlay_payload(
         disp_count = len(disp_times)
         color = palette[idx % len(palette)]
 
+        if isinstance(pin_endpoints, dict):
+            target_pin_endpoints = bool(pin_endpoints.get(target, True))
+        elif callable(pin_endpoints):
+            target_pin_endpoints = bool(pin_endpoints(target))
+        else:
+            target_pin_endpoints = bool(pin_endpoints)
+
         if time_bounds is not None:
-            lo, hi = int(time_bounds[0]), int(time_bounds[1])
-            key_in_mask = [lo <= int(t) <= hi for t in key_times]
-            disp_in_mask = [lo <= int(t) <= hi for t in disp_times]
+            loop_period = getattr(target, "loop_period", None)
+            key_in_mask = [
+                _in_time_bounds(t, time_bounds, loop_period=loop_period)
+                for t in key_times
+            ]
+            disp_in_mask = [
+                _in_time_bounds(t, time_bounds, loop_period=loop_period)
+                for t in disp_times
+            ]
             dim_mask = [not flag for flag in disp_in_mask]
             for i in range(disp_count):
                 if disp_in_mask[i]:
@@ -1356,7 +1595,7 @@ def build_motion_path_overlay_payload(
             if sp is None or not key_in_mask[pos]:
                 continue
             pt2 = (float(sp[0]), float(sp[1]))
-            if pin_endpoints and (pos == 0 or pos == key_count - 1):
+            if target_pin_endpoints and (pos == 0 or pos == key_count - 1):
                 endpoint_points.append(pt2)
             elif lock_selected and target.selected_mask[pos]:
                 locked_points.append(pt2)
