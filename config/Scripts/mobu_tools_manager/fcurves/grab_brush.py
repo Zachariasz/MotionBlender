@@ -2,11 +2,21 @@
 
 from __future__ import absolute_import
 
+import bisect
+import math
+import time
+
 from .discovery import displayed_curve_records, find_visible_fcurve_surface
 from .snapshots import _key_selected, _key_value
+from .view_sync import (
+    DEFAULT_SETTLE_MS,
+    SUPPORTED_CAMERA_SYNC_MODES,
+    WHEEL_SETTLE_MS,
+    CameraSyncController,
+    transform_is_synced,
+    transform_sdk_span,
+)
 from .view_transform import FCurveViewTransform
-
-import math
 
 
 def _valid_widget(widget):
@@ -29,6 +39,7 @@ def _valid_widget(widget):
 MIN_RADIUS_PX = 10
 MAX_RADIUS_PX = 400
 RADIUS_STEP_PX = 5
+EVAL_THROTTLE_S = 0.033
 EPSILON = 1e-6
 
 SUPPORTED_FALLOFFS = ("smooth", "sphere", "linear", "sharp")
@@ -44,6 +55,7 @@ DRAG_COLOR = (255, 130, 55, 245)
 ANCHOR_COLOR = (255, 195, 115, 125)
 
 _ACTIVE_GRAB_BRUSH = None
+_AUTO_TANGENT_MODE = None
 
 
 def _clamp(value, minimum, maximum):
@@ -99,6 +111,26 @@ def compute_grab_falloff(normalized_dist, falloff="smooth"):
     return (1.0 - (u * u)) ** 2
 
 
+def _visible_grab_index_bounds(curve_keys, key_times, transform, cx, radius):
+    count = len(curve_keys)
+    if count <= 0:
+        return 0, 0
+    local_x_to_time = getattr(transform, "local_x_to_time", None)
+    if key_times is None or not callable(local_x_to_time):
+        return 0, count
+    try:
+        t_a = float(local_x_to_time(cx - radius - 2.0))
+        t_b = float(local_x_to_time(cx + radius + 2.0))
+    except Exception:
+        return 0, count
+    if not (math.isfinite(t_a) and math.isfinite(t_b)):
+        return 0, count
+    t_lo, t_hi = (t_a, t_b) if t_a <= t_b else (t_b, t_a)
+    start_pos = max(0, bisect.bisect_left(key_times, t_lo) - 1)
+    end_pos = min(count, bisect.bisect_right(key_times, t_hi) + 1)
+    return start_pos, end_pos
+
+
 def capture_grab_weights(
     curve_keys,
     transform,
@@ -108,6 +140,7 @@ def capture_grab_weights(
     falloff="smooth",
     lock_selected=True,
     mode="2d",
+    key_times=None,
 ):
     """Capture per-key grab weights at stroke start for one curve.
 
@@ -122,9 +155,20 @@ def capture_grab_weights(
     effective_strength = _clamp(strength, 0.0, 1.0)
     mode = str(mode or "2d").lower()
 
+    start_pos, end_pos = _visible_grab_index_bounds(
+        curve_keys,
+        key_times,
+        transform,
+        cx,
+        radius,
+    )
+    if start_pos >= end_pos:
+        return {}, ()
+
     weights = {}
     highlights = []
-    for index, time_ticks, value, selected in curve_keys:
+    for pos in range(start_pos, end_pos):
+        index, time_ticks, value, selected = curve_keys[pos]
         if lock_selected and selected:
             continue
         px, py = transform.key_local_point(time_ticks, value)
@@ -249,12 +293,25 @@ def compute_grab_curve_targets(
     }
 
 
-def _set_auto_tangent(curve, index):
-    try:
-        from pyfbsdk import FBTangentMode
+def _auto_tangent_mode():
+    global _AUTO_TANGENT_MODE
+    if _AUTO_TANGENT_MODE is None:
+        try:
+            from pyfbsdk import FBTangentMode
 
+            _AUTO_TANGENT_MODE = FBTangentMode.kFBTangentModeAuto
+        except Exception:
+            return None
+    return _AUTO_TANGENT_MODE
+
+
+def _set_auto_tangent(curve, index):
+    mode = _auto_tangent_mode()
+    if mode is None:
+        return
+    try:
         curve.KeySetTangentBreak(index, False)
-        curve.KeySetTangentMode(index, FBTangentMode.kFBTangentModeAuto)
+        curve.KeySetTangentMode(index, mode)
     except Exception:
         pass
 
@@ -401,6 +458,7 @@ class FCurveGrabBrushController(object):
         self.lock_selected = True
         self.mode = "2d"
         self.auto_tangents = False
+        self.camera_sync = "auto"
         self.axis_lock = None
         self.records = ()
         self.transform = initial_transform
@@ -411,6 +469,8 @@ class FCurveGrabBrushController(object):
         self._cursor_claimed = False
         self._stroke_undo = None
         self._stroke_capture = {}
+        self._stroke_dirty_eval = False
+        self._last_eval_time = 0.0
         self._drag_origin_local = None
         self._last_drag_cursor = None
         self._accum_dx = 0.0
@@ -423,8 +483,10 @@ class FCurveGrabBrushController(object):
         self._has_initial_cursor = initial_cursor is not None
         self._shift_down = False
         self._snapshot_cache = {}
+        self._snapshot_times = {}
         self._native_drag_active = False
-        self._refresh_timer = None
+        self._middle_drag_active = False
+        self._sync = CameraSyncController(self._on_delayed_refresh)
         self._capturing_snapshot = False
         self._observer_attached = False
         self._last_layer_id = None
@@ -452,6 +514,12 @@ class FCurveGrabBrushController(object):
         mode = str(settings.get("grab_brush_mode", "2d") or "2d").lower()
         self.mode = mode if mode in ("2d", "1d_time") else "2d"
         self.auto_tangents = bool(settings.get("grab_brush_auto_tangents", False))
+        camera_sync = str(
+            settings.get("brush_camera_sync", "auto") or "auto"
+        ).strip().lower()
+        self.camera_sync = (
+            camera_sync if camera_sync in SUPPORTED_CAMERA_SYNC_MODES else "auto"
+        )
 
     def _save_settings(self):
         if self.manager is not None and hasattr(
@@ -499,6 +567,22 @@ class FCurveGrabBrushController(object):
             _, self._last_layer_id = self._current_view_state()
         else:
             self._ensure_transform(force=True)
+            if self.records:
+                prev_digest = getattr(self.transform, "snapshot_digest", None)
+                should_snap = (
+                    self.camera_sync == "always_frame"
+                    or (
+                        self.camera_sync == "auto"
+                        and not transform_is_synced(self.transform)
+                    )
+                )
+                if should_snap:
+                    self._sync.trigger_camera_snap(
+                        self.context,
+                        surface=self.surface,
+                        selected_only=False,
+                        previous_digest=prev_digest,
+                    )
         self._overlay = self.context.overlays.claim(self, self._overlay_rect)
         try:
             self._cursor_claimed = bool(
@@ -539,6 +623,7 @@ class FCurveGrabBrushController(object):
         self.pending_right_exit = False
         self._suppress_next_right_release = False
         self._native_drag_active = False
+        self._middle_drag_active = False
         if self._observer_attached:
             ui_ctx = getattr(self.context, "ui_context", None)
             rem_obs = getattr(ui_ctx, "remove_event_observer", None)
@@ -569,35 +654,23 @@ class FCurveGrabBrushController(object):
             _ACTIVE_GRAB_BRUSH = None
 
     def _stop_refresh_timer(self):
-        timer = self._refresh_timer
-        self._refresh_timer = None
-        if timer is not None:
-            try:
-                timer.stop()
-                timer.deleteLater()
-            except Exception:
-                pass
+        self._sync.stop()
 
-    def _schedule_transform_refresh(self, delay_ms=45):
+    def _schedule_transform_refresh(
+        self,
+        delay_ms=DEFAULT_SETTLE_MS,
+        keep_navigating=False,
+    ):
         self._transform_dirty = True
         if not self.active:
             return
-        try:
-            try:
-                from PySide6 import QtCore
-            except ImportError:
-                from PySide2 import QtCore
-        except Exception:
-            return
-        if self._refresh_timer is None:
-            timer = QtCore.QTimer()
-            timer.setSingleShot(True)
-            timer.timeout.connect(self._on_delayed_refresh)
-            self._refresh_timer = timer
-        try:
-            self._refresh_timer.start(int(delay_ms))
-        except Exception:
-            pass
+        prev_digest = getattr(self.transform, "snapshot_digest", None)
+        self._sync.schedule_settle(
+            delay_ms=delay_ms,
+            previous_digest=prev_digest,
+            allow_retry=True,
+            keep_navigating=keep_navigating,
+        )
 
     def _on_ui_event(self, watched, event):
         if not self.active or self._capturing_snapshot or self.dragging:
@@ -623,7 +696,8 @@ class FCurveGrabBrushController(object):
                 or "FrameAll" in acc_name
                 or "FCurve" in cls_name
             ):
-                self._schedule_transform_refresh(50)
+                delay = WHEEL_SETTLE_MS if ename == "Wheel" else 50
+                self._schedule_transform_refresh(delay)
         except Exception:
             pass
         return False
@@ -634,7 +708,25 @@ class FCurveGrabBrushController(object):
         self._transform_dirty = True
         self._ensure_transform(force=True)
         self._refresh_curve_cache()
+        new_digest = getattr(self.transform, "snapshot_digest", None)
+        self._sync.finish_or_retry(new_digest)
         self._update_overlay()
+
+    def _snap_and_resync_camera(self):
+        prev_digest = getattr(self.transform, "snapshot_digest", None)
+        self._transform_dirty = True
+        if self._sync.trigger_camera_snap(
+            self.context,
+            surface=self.surface,
+            selected_only=False,
+            previous_digest=prev_digest,
+        ):
+            self._update_overlay()
+            return True
+        self._ensure_transform(force=True)
+        self._refresh_curve_cache()
+        self._update_overlay()
+        return False
 
     def _cursor_outside_plot(self, payload):
         cursor = payload.get("cursor") or self._cursor_global
@@ -652,42 +744,85 @@ class FCurveGrabBrushController(object):
     def should_pass_through(self, payload):
         event_type = payload.get("type")
         button = payload.get("button")
+        prev_digest = getattr(self.transform, "snapshot_digest", None)
         if not self.dragging and event_type in ("key_press", "key_release"):
             key = str(payload.get("key") or "").upper()
+            if (
+                key in (" ", "SPACE")
+                and not payload.get("control")
+                and not payload.get("alt")
+                and not payload.get("meta")
+            ):
+                return True
             if (
                 key == "A"
                 and not payload.get("control")
                 and not payload.get("alt")
                 and not payload.get("shift")
             ):
-                self._schedule_transform_refresh(60)
+                if event_type == "key_press":
+                    self._schedule_transform_refresh(60, keep_navigating=True)
+                    self._update_overlay()
+                else:
+                    self._schedule_transform_refresh(60)
                 return True
         if event_type in ("mouse_press", "mouse_move", "mouse_release"):
             if button == "middle" or self.context.input.mouse_button_down("middle"):
-                self._schedule_transform_refresh()
+                if event_type == "mouse_release" and button == "middle":
+                    self._middle_drag_active = False
+                    self._schedule_transform_refresh(DEFAULT_SETTLE_MS)
+                else:
+                    was_nav = self._sync.navigating
+                    self._middle_drag_active = True
+                    self._transform_dirty = True
+                    self._sync.begin_navigation(prev_digest)
+                    if not was_nav:
+                        self._update_overlay()
                 return True
+            if self._middle_drag_active:
+                self._middle_drag_active = False
+                self._schedule_transform_refresh(DEFAULT_SETTLE_MS)
             if not self.dragging and (
                 payload.get("control") or payload.get("alt")
             ):
                 if event_type == "mouse_press":
                     self._native_drag_active = True
+                    self._transform_dirty = True
+                    self._sync.begin_navigation(prev_digest)
+                    self._update_overlay()
                 elif event_type == "mouse_release":
                     self._native_drag_active = False
-                self._schedule_transform_refresh()
+                    self._schedule_transform_refresh(DEFAULT_SETTLE_MS)
+                elif self._native_drag_active:
+                    self._transform_dirty = True
+                    self._sync.begin_navigation(prev_digest)
+                else:
+                    self._schedule_transform_refresh(DEFAULT_SETTLE_MS)
                 return True
             if not self.dragging and event_type == "mouse_press" and button == "left":
                 if self._cursor_outside_plot(payload):
                     self._native_drag_active = True
-                    self._schedule_transform_refresh()
+                    self._transform_dirty = True
+                    self._sync.begin_navigation(prev_digest)
+                    self._update_overlay()
                     return True
             if self._native_drag_active:
                 if event_type == "mouse_release":
                     self._native_drag_active = False
-                self._schedule_transform_refresh()
+                    self._schedule_transform_refresh(DEFAULT_SETTLE_MS)
+                else:
+                    self._transform_dirty = True
+                    self._sync.begin_navigation(prev_digest)
                 return True
         if event_type == "wheel":
             if not payload.get("shift"):
-                self._schedule_transform_refresh()
+                was_nav = self._sync.navigating
+                self._schedule_transform_refresh(
+                    WHEEL_SETTLE_MS,
+                    keep_navigating=True,
+                )
+                if not was_nav:
+                    self._update_overlay()
                 return True
         return False
 
@@ -706,10 +841,12 @@ class FCurveGrabBrushController(object):
             self.transform = None
             return
         span_tuple, layer_id = self._current_view_state()
+        last_sdk_span = transform_sdk_span(self.transform)
         if (
             self.transform is not None
             and span_tuple is not None
-            and span_tuple != getattr(self.transform, "time_span", None)
+            and last_sdk_span is not None
+            and span_tuple != last_sdk_span
         ):
             force = True
             self._transform_dirty = True
@@ -718,7 +855,7 @@ class FCurveGrabBrushController(object):
             self._transform_dirty = True
             self._refresh_curve_cache()
         if self._transform_dirty or self.transform is None or force:
-            if self._transform_dirty:
+            if self._transform_dirty or force:
                 try:
                     self.context.graph_transforms.invalidate_surface(
                         self.surface
@@ -767,6 +904,7 @@ class FCurveGrabBrushController(object):
     def _refresh_curve_cache(self):
         self.records = displayed_curve_records(self.context)
         cache = {}
+        times_cache = {}
         for record in self.records:
             curve = record.curve
             try:
@@ -774,17 +912,22 @@ class FCurveGrabBrushController(object):
             except Exception:
                 continue
             entries = []
+            times = []
             for idx in range(key_count):
+                t_ticks = _key_time_ticks(curve, idx)
                 entries.append(
                     [
                         idx,
-                        _key_time_ticks(curve, idx),
+                        t_ticks,
                         _key_value(curve, idx),
                         _key_selected(curve, idx),
                     ]
                 )
+                times.append(t_ticks)
             cache[record] = entries
+            times_cache[record] = tuple(times)
         self._snapshot_cache = cache
+        self._snapshot_times = times_cache
 
     def _begin_stroke(self):
         self._end_stroke(commit=True)
@@ -806,6 +949,7 @@ class FCurveGrabBrushController(object):
                 falloff=self.falloff,
                 lock_selected=self.lock_selected,
                 mode=self.mode,
+                key_times=self._snapshot_times.get(record),
             )
             if not weights:
                 continue
@@ -873,7 +1017,18 @@ class FCurveGrabBrushController(object):
             ):
                 any_changed = True
         if any_changed:
-            self.context.evaluation.request_fcurve()
+            now = time.perf_counter()
+            if (now - self._last_eval_time) >= EVAL_THROTTLE_S:
+                self._last_eval_time = now
+                self._stroke_dirty_eval = False
+                self.context.evaluation.request_fcurve()
+            else:
+                self._stroke_dirty_eval = True
+                if _valid_widget(self.surface):
+                    try:
+                        self.surface.update()
+                    except Exception:
+                        pass
         return any_changed
 
     def _cancel_stroke(self):
@@ -896,12 +1051,19 @@ class FCurveGrabBrushController(object):
                 auto_tangents=False,
             ):
                 any_changed = True
-        if any_changed:
+        if any_changed or self._stroke_dirty_eval:
+            self._stroke_dirty_eval = False
             self.context.evaluation.request_fcurve()
         self._end_stroke(commit=False)
         self._refresh_curve_cache()
 
     def _end_stroke(self, commit=True):
+        if self._stroke_dirty_eval:
+            self._stroke_dirty_eval = False
+            try:
+                self.context.evaluation.request_fcurve()
+            except Exception:
+                pass
         if self._stroke_undo is not None:
             try:
                 if commit:
@@ -918,9 +1080,10 @@ class FCurveGrabBrushController(object):
         self._last_drag_cursor = None
         self._accum_dx = 0.0
         self._accum_dy = 0.0
+        self._last_eval_time = 0.0
 
     def _collect_highlights(self, local_cursor):
-        if self.transform is None:
+        if self.transform is None or self._sync.suppress_highlights:
             return ()
         if self.dragging:
             points = []
@@ -936,7 +1099,7 @@ class FCurveGrabBrushController(object):
             return tuple(points)
 
         highlights = []
-        for entries in self._snapshot_cache.values():
+        for record, entries in self._snapshot_cache.items():
             _weights, curve_highlights = capture_grab_weights(
                 entries,
                 self.transform,
@@ -946,6 +1109,7 @@ class FCurveGrabBrushController(object):
                 falloff=self.falloff,
                 lock_selected=self.lock_selected,
                 mode=self.mode,
+                key_times=self._snapshot_times.get(record),
             )
             if curve_highlights:
                 highlights.extend(curve_highlights)
@@ -967,11 +1131,16 @@ class FCurveGrabBrushController(object):
         elif self.axis_lock == "y":
             axis_label = "Value (Y)"
         prec_tag = " [0.25x]" if self._shift_down else ""
+        sync_tag = ""
+        if self._sync.syncing:
+            sync_tag = " | [Syncing...]"
+        elif self.transform is not None and not transform_is_synced(self.transform):
+            sync_tag = " | [Desync - C: Snap]"
 
         status = {
             "text": (
-                "Grab Brush | R: %dpx | Str: %d%%%s | %s | Axis: %s | Lock: %s | %s"
-                "  ([/]: Size | X/Y: Axis | F: Falloff | M: 1D/2D | L: Lock | Tab/S: Smooth | Esc/RMB: Exit)"
+                "Grab Brush | R: %dpx | Str: %d%%%s | %s | Axis: %s | Lock: %s | %s%s"
+                "  ([/]: Size | X/Y: Axis | F: Falloff | M: 1D/2D | L: Lock | C: Sync | Tab/S: Smooth | Esc/RMB: Exit)"
                 % (
                     int(self.radius_px),
                     int(round(self.strength * 100.0)),
@@ -980,6 +1149,7 @@ class FCurveGrabBrushController(object):
                     axis_label,
                     "ON" if self.lock_selected else "OFF",
                     "1D" if self.mode == "1d_time" else "2D",
+                    sync_tag,
                 )
             ),
             "highlight_points": highlights,
@@ -1149,13 +1319,24 @@ class FCurveGrabBrushController(object):
             elif key == "L":
                 self.lock_selected = not self.lock_selected
                 self._save_settings()
+            elif key == "C":
+                if not self.dragging:
+                    self._snap_and_resync_camera()
+                return True
             self._update_overlay()
             return True
 
         if event_type == "mouse_press":
             button = payload.get("button")
             if button == "left":
-                self._ensure_transform()
+                needs_flush = (
+                    self._sync.syncing
+                    or self._sync.navigating
+                    or self._transform_dirty
+                    or self.transform is None
+                )
+                self._sync.cancel_pending()
+                self._ensure_transform(force=needs_flush)
                 self._begin_stroke()
                 self._update_overlay()
                 return True
@@ -1200,8 +1381,8 @@ class FCurveGrabBrushController(object):
                     float(self._cursor_global[1]),
                 )
                 self._apply_drag_update()
-            elif self._transform_dirty:
-                self._ensure_transform()
+            elif self._transform_dirty and not self._sync.syncing:
+                self._ensure_transform(force=True)
                 self._refresh_curve_cache()
             self._update_overlay()
             return True

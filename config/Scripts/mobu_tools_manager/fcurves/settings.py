@@ -6,6 +6,7 @@ from __future__ import absolute_import
 SUPPORTED_FEATHER_MODES = ("bridge", "relax")
 SUPPORTED_SMOOTH_KEYS_MODES = ("hermite", "linear")
 SUPPORTED_BRUSH_MODES = ("2d", "1d_time")
+SUPPORTED_BRUSH_CAMERA_SYNC_MODES = ("auto", "always_frame", "off")
 SUPPORTED_GRAB_FALLOFFS = ("smooth", "sphere", "linear", "sharp")
 SUPPORTED_WARP_INTERPOLATIONS = ("pchip", "catmull_rom", "linear")
 SUPPORTED_WARP_COMMIT_MODES = ("direct", "additive_layer")
@@ -34,6 +35,7 @@ DEFAULTS = {
     "brush_strength": 0.35,
     "brush_lock_selected": True,
     "brush_mode": "2d",
+    "brush_camera_sync": "auto",
     "grab_brush_radius_px": 60,
     "grab_brush_strength": 1.0,
     "grab_brush_falloff": "smooth",
@@ -188,6 +190,14 @@ def validate_fcurves_settings(values=None):
     ).strip().lower()
     if brush_mode not in SUPPORTED_BRUSH_MODES:
         raise ValueError("Brush mode must be '2d' or '1d_time'.")
+
+    brush_camera_sync = str(
+        incoming.get("brush_camera_sync", DEFAULTS["brush_camera_sync"]) or ""
+    ).strip().lower()
+    if brush_camera_sync not in SUPPORTED_BRUSH_CAMERA_SYNC_MODES:
+        raise ValueError(
+            "Brush camera sync must be 'auto', 'always_frame', or 'off'."
+        )
 
     try:
         grab_brush_radius_px = int(
@@ -498,6 +508,7 @@ def validate_fcurves_settings(values=None):
         "brush_strength": round(brush_strength, 4),
         "brush_lock_selected": brush_lock_selected,
         "brush_mode": brush_mode,
+        "brush_camera_sync": brush_camera_sync,
         "grab_brush_radius_px": grab_brush_radius_px,
         "grab_brush_strength": round(grab_brush_strength, 4),
         "grab_brush_falloff": grab_brush_falloff,

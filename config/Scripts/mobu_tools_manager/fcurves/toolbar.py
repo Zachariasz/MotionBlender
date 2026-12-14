@@ -205,6 +205,7 @@ class FCurvesToolbarController(QtCore.QObject):
         self.brush_radius_input = None
         self.brush_strength_input = None
         self.brush_mode_combo = None
+        self.brush_camera_sync_combo = None
         self.grab_brush_lock_check = None
         self.grab_brush_radius_input = None
         self.grab_brush_strength_input = None
@@ -436,6 +437,7 @@ class FCurvesToolbarController(QtCore.QObject):
         self.brush_radius_input = None
         self.brush_strength_input = None
         self.brush_mode_combo = None
+        self.brush_camera_sync_combo = None
         self.grab_brush_lock_check = None
         self.grab_brush_radius_input = None
         self.grab_brush_strength_input = None
@@ -623,6 +625,17 @@ class FCurvesToolbarController(QtCore.QObject):
         brush_mode_combo.addItem("1D Time Band", "1d_time")
         brush_mode_combo.currentIndexChanged.connect(self._commit_settings)
         brush_form.addRow("Reach:", brush_mode_combo)
+
+        brush_sync_combo = QtWidgets.QComboBox(brush_group)
+        brush_sync_combo.addItem("Auto-Snap on Desync", "auto")
+        brush_sync_combo.addItem("Always Frame on Enter", "always_frame")
+        brush_sync_combo.addItem("Off", "off")
+        brush_sync_combo.setToolTip(
+            "Enforce FCurve camera alignment on entering Smooth or Grab Brush "
+            "(press C inside either brush to snap/resync manually)."
+        )
+        brush_sync_combo.currentIndexChanged.connect(self._commit_settings)
+        brush_form.addRow("Camera Sync:", brush_sync_combo)
 
         run_brush_btn = QtWidgets.QPushButton("Toggle Smooth Brush", brush_group)
         run_brush_btn.setFocusPolicy(_qt_value("NoFocus", "FocusPolicy"))
@@ -915,6 +928,7 @@ class FCurvesToolbarController(QtCore.QObject):
         self.brush_radius_input = radius_spin
         self.brush_strength_input = strength_spin
         self.brush_mode_combo = brush_mode_combo
+        self.brush_camera_sync_combo = brush_sync_combo
         self.grab_brush_lock_check = grab_lock_check
         self.grab_brush_radius_input = grab_radius_spin
         self.grab_brush_strength_input = grab_strength_spin
@@ -979,6 +993,12 @@ class FCurvesToolbarController(QtCore.QObject):
             )
             if brush_mode_index >= 0:
                 self.brush_mode_combo.setCurrentIndex(brush_mode_index)
+            if _valid(self.brush_camera_sync_combo):
+                sync_index = self.brush_camera_sync_combo.findData(
+                    str(values.get("brush_camera_sync", "auto"))
+                )
+                if sync_index >= 0:
+                    self.brush_camera_sync_combo.setCurrentIndex(sync_index)
             if _valid(self.grab_brush_lock_check):
                 self.grab_brush_lock_check.setChecked(
                     bool(values["grab_brush_lock_selected"])
@@ -1140,6 +1160,10 @@ class FCurvesToolbarController(QtCore.QObject):
             "brush_strength": float(self.brush_strength_input.value()),
             "brush_mode": str(self.brush_mode_combo.currentData() or "2d"),
         }
+        if _valid(self.brush_camera_sync_combo):
+            payload["brush_camera_sync"] = str(
+                self.brush_camera_sync_combo.currentData() or "auto"
+            )
         if _valid(self.grab_brush_lock_check):
             payload["grab_brush_lock_selected"] = bool(
                 self.grab_brush_lock_check.isChecked()

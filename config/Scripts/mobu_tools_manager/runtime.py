@@ -358,6 +358,43 @@ class FCurveService(object):
         except Exception:
             return self._editor_utility().GetTimeSpan()
 
+    def frame_editor(self, selected_only=False, editor=None):
+        utility = self._editor_utility()
+        try:
+            if editor is not None:
+                return bool(utility.Frame(bool(selected_only), editor))
+        except Exception:
+            pass
+        try:
+            return bool(utility.Frame(bool(selected_only)))
+        except Exception:
+            try:
+                return bool(utility.Frame(bool(selected_only), None))
+            except Exception:
+                return False
+
+    def set_displayed_time_span(self, start_ticks, stop_ticks, editor=None):
+        try:
+            span = self.sdk.FBTimeSpan(
+                self.sdk.FBTime(int(start_ticks)),
+                self.sdk.FBTime(int(stop_ticks)),
+            )
+        except Exception:
+            return False
+        utility = self._editor_utility()
+        try:
+            if editor is not None:
+                return bool(utility.SetTimeSpan(span, editor))
+        except Exception:
+            pass
+        try:
+            return bool(utility.SetTimeSpan(span))
+        except Exception:
+            try:
+                return bool(utility.SetTimeSpan(span, None))
+            except Exception:
+                return False
+
 
 class UIContextService(object):
     WINDOW_CLASSES = (

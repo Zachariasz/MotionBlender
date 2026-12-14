@@ -91,6 +91,7 @@ class SettingsTests(unittest.TestCase):
                 "brush_radius_px": 80,
                 "brush_strength": 0.5,
                 "brush_mode": "1d_time",
+                "brush_camera_sync": "always_frame",
                 "grab_brush_radius_px": 140,
                 "grab_brush_strength": 0.75,
                 "grab_brush_falloff": "sphere",
@@ -109,6 +110,7 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(80, validated["brush_radius_px"])
         self.assertEqual(0.5, validated["brush_strength"])
         self.assertEqual("1d_time", validated["brush_mode"])
+        self.assertEqual("always_frame", validated["brush_camera_sync"])
         self.assertEqual(140, validated["grab_brush_radius_px"])
         self.assertAlmostEqual(0.75, validated["grab_brush_strength"])
         self.assertEqual("sphere", validated["grab_brush_falloff"])
@@ -126,6 +128,8 @@ class SettingsTests(unittest.TestCase):
             validate_fcurves_settings({"flatten_edge_tension": 1.5})
         with self.assertRaises(ValueError):
             validate_fcurves_settings({"brush_radius_px": 5})
+        with self.assertRaises(ValueError):
+            validate_fcurves_settings({"brush_camera_sync": "invalid"})
         with self.assertRaises(ValueError):
             validate_fcurves_settings({"grab_brush_radius_px": 5})
         with self.assertRaises(ValueError):

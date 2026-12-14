@@ -525,12 +525,18 @@ class SmoothBrushTests(unittest.TestCase):
             time_span=(0, 500),
         )
 
-        # Unmodified F / A pass through so user can frame curve while brush is active
+        # Unmodified F / A / Space pass through so user can frame or play while brush is active
         self.assertTrue(
             controller.should_pass_through({"type": "key_press", "key": "F", "shift": False, "control": False, "alt": False})
         )
         self.assertTrue(
             controller.should_pass_through({"type": "key_press", "key": "A", "shift": False, "control": False, "alt": False})
+        )
+        self.assertTrue(
+            controller.should_pass_through({"type": "key_press", "key": " ", "shift": False, "control": False, "alt": False})
+        )
+        self.assertTrue(
+            controller.should_pass_through({"type": "key_release", "key": " ", "shift": False, "control": False, "alt": False})
         )
 
         # Even if _transform_dirty were cleared, span change triggers recapture
@@ -551,6 +557,266 @@ class SmoothBrushTests(unittest.TestCase):
 
         self.assertEqual([True], captures)
         self.assertIs(controller.transform, new_tx)
+
+    def test_start_invalidates_cache_and_stroke_does_not_recapture_on_ocr_sdk_diff(self):
+        states = [
+            KeyState(100, 0.0, False),
+            KeyState(120, 40.0, False),
+            KeyState(140, 0.0, False),
+        ]
+        curve = FakeCurve(states)
+        prop = types.SimpleNamespace(
+            Name="Tx",
+            GetAnimationNode=lambda: types.SimpleNamespace(Nodes=(), FCurve=curve),
+            GetSubMemberCount=lambda: 1,
+        )
+        overlay = FakeOverlay()
+        invalidations = []
+        captures = []
+        eval_calls = []
+
+        surface = types.SimpleNamespace(
+            rect=lambda: types.SimpleNamespace(
+                topLeft=lambda: types.SimpleNamespace(x=lambda: 0, y=lambda: 0),
+                width=lambda: 600,
+                height=lambda: 300,
+            ),
+            mapToGlobal=lambda pt: pt,
+            width=lambda: 600,
+            height=lambda: 300,
+            update=lambda: None,
+        )
+        context = types.SimpleNamespace(
+            fcurves_settings={
+                "brush_radius_px": 50,
+                "brush_strength": 0.5,
+                "brush_lock_selected": True,
+                "brush_mode": "2d",
+                "brush_camera_sync": "auto",
+            },
+            animation_layer=None,
+            fcurves=types.SimpleNamespace(
+                selected_properties=lambda: (prop,),
+                displayed_time_span=lambda _surf: types.SimpleNamespace(
+                    GetStart=lambda: FakeTime(0),
+                    GetStop=lambda: FakeTime(600),
+                ),
+            ),
+            evaluation=types.SimpleNamespace(
+                request_fcurve=lambda: eval_calls.append("eval")
+            ),
+            undo=types.SimpleNamespace(begin=lambda _label: FakeUndoTx([])),
+            overlays=types.SimpleNamespace(
+                claim=lambda owner, rect: overlay,
+                release=lambda owner: None,
+                claim_cursor=lambda owner, surf, style: True,
+                release_cursor=lambda owner: None,
+            ),
+            input=types.SimpleNamespace(
+                cursor_position=lambda: (120.0, 110.0),
+                claim=lambda owner, cb, cancel, surf: None,
+                release=lambda owner: None,
+                mouse_button_down=lambda _btn: False,
+                arm_terminal_guard=lambda _btn: None,
+            ),
+            graph_transforms=types.SimpleNamespace(
+                invalidate_surface=lambda s: invalidations.append(s),
+                put=lambda _s, _t: None,
+            ),
+        )
+
+        # Simulate OCR time_span differing slightly from SDK time_span (0, 600)
+        tx = FakeTransform(x_scale=1.0, y_scale=1.0)
+        tx.sdk_time_span = (0, 600)
+        tx.time_span = (2, 602)
+        tx.is_synced = True
+        tx.local_x_to_time = lambda lx: float(lx)
+
+        controller = FCurveSmoothBrushController(context, surface)
+        with mock.patch(
+            "mobu_tools_manager.fcurves.brush._valid_widget",
+            return_value=True,
+        ), mock.patch(
+            "mobu_tools_manager.fcurves.brush.FCurveViewTransform.capture",
+            side_effect=lambda *_a: captures.append(True) or tx,
+        ):
+            self.assertTrue(controller.start())
+            self.assertEqual(1, len(invalidations))
+            self.assertEqual(1, len(captures))
+
+            # Pressing LMB and dragging repeatedly must NOT recapture while SDK span is unchanged
+            controller.handle_input(
+                {"type": "mouse_press", "button": "left", "cursor": (120.0, 110.0), "shift": False}
+            )
+            with mock.patch(
+                "mobu_tools_manager.fcurves.brush.time.perf_counter",
+                side_effect=[1.0, 1.02, 1.04, 1.06],
+            ):
+                for x in (122.0, 124.0, 126.0):
+                    controller.handle_input(
+                        {"type": "mouse_move", "cursor": (x, 110.0), "shift": False}
+                    )
+            controller.handle_input(
+                {"type": "mouse_release", "button": "left", "cursor": (126.0, 110.0), "shift": False}
+            )
+            self.assertEqual(1, len(captures))
+            controller.stop()
+
+    def test_bisect_pruning_high_dpi_throttle_eval_flush_and_camera_sync(self):
+        # 1. Verify bisect pruning matches full scan on a dense 2000-key curve
+        dense_keys = tuple(
+            (i, i * 10, 50.0 if i == 500 else 0.0, False)
+            for i in range(2000)
+        )
+        dense_times = tuple(k[1] for k in dense_keys)
+        tx = FakeTransform(x_scale=0.1, y_scale=1.0)
+        tx.local_x_to_time = lambda lx: float(lx) / 0.1
+
+        full_updates, full_hl = compute_brush_step_updates(
+            dense_keys, tx, (500.0, 100.0), 40.0, 0.5, lock_selected=False, mode="2d"
+        )
+        pruned_updates, pruned_hl = compute_brush_step_updates(
+            dense_keys,
+            tx,
+            (500.0, 100.0),
+            40.0,
+            0.5,
+            lock_selected=False,
+            mode="2d",
+            key_times=dense_times,
+        )
+        self.assertEqual(full_updates, pruned_updates)
+        self.assertEqual(full_hl, pruned_hl)
+        self.assertIn(500, pruned_updates)
+
+        # 2. Verify Auto-Snap on desync, hotkey C, MMB highlight suppression, and high-DPI throttle
+        states = [
+            KeyState(100, 0.0, False),
+            KeyState(120, 40.0, False),
+            KeyState(140, 0.0, False),
+        ]
+        curve = FakeCurve(states)
+        prop = types.SimpleNamespace(
+            Name="Tx",
+            GetAnimationNode=lambda: types.SimpleNamespace(Nodes=(), FCurve=curve),
+            GetSubMemberCount=lambda: 1,
+        )
+        overlay = FakeOverlay()
+        frame_calls = []
+        eval_calls = []
+        tangent_calls = []
+        surface = types.SimpleNamespace(
+            rect=lambda: types.SimpleNamespace(
+                topLeft=lambda: types.SimpleNamespace(x=lambda: 0, y=lambda: 0),
+                width=lambda: 600,
+                height=lambda: 300,
+            ),
+            mapToGlobal=lambda pt: pt,
+            width=lambda: 600,
+            height=lambda: 300,
+            update=lambda: None,
+        )
+        context = types.SimpleNamespace(
+            fcurves_settings={
+                "brush_radius_px": 50,
+                "brush_strength": 0.5,
+                "brush_lock_selected": False,
+                "brush_mode": "2d",
+                "brush_camera_sync": "auto",
+            },
+            animation_layer=None,
+            fcurves=types.SimpleNamespace(
+                selected_properties=lambda: (prop,),
+                displayed_time_span=lambda _surf: types.SimpleNamespace(
+                    GetStart=lambda: FakeTime(0),
+                    GetStop=lambda: FakeTime(600),
+                ),
+                frame_editor=lambda sel=False: frame_calls.append(bool(sel)) or True,
+            ),
+            evaluation=types.SimpleNamespace(
+                request_fcurve=lambda: eval_calls.append("eval")
+            ),
+            undo=types.SimpleNamespace(begin=lambda _label: FakeUndoTx([])),
+            overlays=types.SimpleNamespace(
+                claim=lambda owner, rect: overlay,
+                release=lambda owner: None,
+                claim_cursor=lambda owner, surf, style: True,
+                release_cursor=lambda owner: None,
+            ),
+            input=types.SimpleNamespace(
+                cursor_position=lambda: (120.0, 110.0),
+                claim=lambda owner, cb, cancel, surf: None,
+                release=lambda owner: None,
+                mouse_button_down=lambda _btn: False,
+                arm_terminal_guard=lambda _btn: None,
+            ),
+            graph_transforms=types.SimpleNamespace(
+                invalidate_surface=lambda _s: None,
+                put=lambda _s, _t: None,
+            ),
+        )
+        desync_tx = FakeTransform(x_scale=1.0, y_scale=1.0)
+        desync_tx.sdk_time_span = (0, 600)
+        desync_tx.is_synced = False
+        desync_tx.snapshot_digest = 111
+
+        controller = FCurveSmoothBrushController(context, surface)
+        with mock.patch(
+            "mobu_tools_manager.fcurves.brush._valid_widget",
+            return_value=True,
+        ), mock.patch(
+            "mobu_tools_manager.fcurves.brush.FCurveViewTransform.capture",
+            return_value=desync_tx,
+        ), mock.patch.object(
+            FCurveSmoothBrushController,
+            "_set_auto_tangent",
+            side_effect=lambda c, idx: tangent_calls.append(idx),
+        ):
+            self.assertTrue(controller.start())
+            # Auto-Snap triggered Frame(False) because desync_tx.is_synced is False
+            self.assertEqual([False], frame_calls)
+            # Manual hotkey C triggers another snap
+            controller.handle_input(
+                {"type": "key_press", "key": "C", "auto_repeat": False, "shift": False}
+            )
+            self.assertEqual([False, False], frame_calls)
+
+            # MMB navigation suppresses highlights while dragging
+            desync_tx.is_synced = True
+            self.assertTrue(
+                controller.should_pass_through({"type": "mouse_press", "button": "middle"})
+            )
+            self.assertEqual((), overlay.statuses[-1]["highlight_points"])
+
+            # LMB cancels navigation, applies stroke with high-DPI throttling & 1x auto-tangent
+            with mock.patch(
+                "mobu_tools_manager.fcurves.brush.time.perf_counter",
+                side_effect=[10.000, 10.005, 10.020],
+            ):
+                controller.handle_input(
+                    {"type": "mouse_press", "button": "left", "cursor": (120.0, 110.0), "shift": False}
+                )
+                val_after_press = states[1].value
+                # Rapid 5ms move is throttled even though dist >= 2px
+                controller.handle_input(
+                    {"type": "mouse_move", "cursor": (125.0, 110.0), "shift": False}
+                )
+                self.assertAlmostEqual(val_after_press, states[1].value)
+                # 20ms later with >=2px motion passes step throttle, still within 33ms eval throttle
+                controller.handle_input(
+                    {"type": "mouse_move", "cursor": (123.0, 110.0), "shift": False}
+                )
+                self.assertLess(states[1].value, val_after_press)
+                self.assertEqual(1, len(eval_calls))
+                # Auto-tangent was deduplicated to 1 call for key index 1 in this stroke
+                self.assertEqual([1], tangent_calls)
+
+            # Release flushes deferred evaluation
+            controller.handle_input(
+                {"type": "mouse_release", "button": "left", "cursor": (123.0, 110.0), "shift": False}
+            )
+            self.assertEqual(2, len(eval_calls))
+            controller.stop()
 
 
 if __name__ == "__main__":

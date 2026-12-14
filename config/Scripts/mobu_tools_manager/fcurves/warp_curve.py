@@ -968,7 +968,7 @@ class FCurveWarpCurveController(object):
             self.transform = None
             return
         if self._transform_dirty or self.transform is None or force:
-            if self._transform_dirty:
+            if self._transform_dirty or force:
                 try:
                     self.context.graph_transforms.invalidate_surface(
                         self.surface

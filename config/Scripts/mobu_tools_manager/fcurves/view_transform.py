@@ -7,6 +7,7 @@ import math
 
 
 AXIS_LABEL_WIDTH = 41
+X_AXIS_LABEL_WIDTH = 84
 AXIS_LABEL_HEIGHT = 8
 OCR_MAX_SCORE = 0.75
 MARKER_DENSITY_RADIUS = 3
@@ -148,27 +149,46 @@ def _grid_layout(snapshot):
     return tuple(major_rows), _median_spacing(all_rows)
 
 
-def _font_resources(font, cache):
+def _resolve_render_font(QtGui, font, aliased=False):
+    if not aliased or font is None:
+        return font
     try:
-        key = font.toString()
+        render_font = QtGui.QFont(font)
+        strategy_ns = getattr(QtGui.QFont, "StyleStrategy", QtGui.QFont)
+        no_aa = getattr(strategy_ns, "NoAntialias", None)
+        if no_aa is not None:
+            render_font.setStyleStrategy(no_aa)
+        hint_ns = getattr(QtGui.QFont, "HintingPreference", QtGui.QFont)
+        default_hint = getattr(hint_ns, "PreferDefaultHinting", None)
+        if default_hint is not None:
+            render_font.setHintingPreference(default_hint)
+        return render_font
     except Exception:
-        key = str(font)
+        return font
+
+
+def _font_resources(font, cache, aliased=False):
+    try:
+        key = (font.toString(), bool(aliased))
+    except Exception:
+        key = (str(font), bool(aliased))
     cached = cache.font_resources.get(key)
     if cached is not None:
         return cached
     QtGui = _qt_gui()
+    render_font = _resolve_render_font(QtGui, font, aliased=aliased)
     image_format = (
         QtGui.QImage.Format.Format_RGB32
         if hasattr(QtGui.QImage, "Format")
         else QtGui.QImage.Format_RGB32
     )
-    metrics = QtGui.QFontMetrics(font)
+    metrics = QtGui.QFontMetrics(render_font)
     glyph_masks = {}
     for character in "-0123456789.":
         image = QtGui.QImage(12, AXIS_LABEL_HEIGHT, image_format)
         image.fill(QtGui.QColor(41, 41, 41))
         painter = QtGui.QPainter(image)
-        painter.setFont(font)
+        painter.setFont(render_font)
         painter.setPen(QtGui.QColor(199, 199, 199))
         painter.drawText(0, AXIS_LABEL_HEIGHT, character)
         painter.end()
@@ -183,32 +203,48 @@ def _font_resources(font, cache):
     return cached
 
 
-def _render_label_mask(text, font, metrics, cache, align_right=True):
+def _render_label_mask(
+    text,
+    font,
+    metrics,
+    cache,
+    align_right=True,
+    width=None,
+    aliased=False,
+):
+    image_width = int(width) if width is not None else AXIS_LABEL_WIDTH
     try:
         font_key = font.toString()
     except Exception:
         font_key = str(font)
-    key = (font_key, text) if align_right else (font_key, ("left", text))
+    if align_right and image_width == AXIS_LABEL_WIDTH and not aliased:
+        key = (font_key, text)
+    else:
+        key = (
+            font_key,
+            ("right" if align_right else "left", image_width, bool(aliased), text),
+        )
     cached = cache.label_masks.get(key)
     if cached is not None:
         return cached
     QtGui = _qt_gui()
+    render_font = _resolve_render_font(QtGui, font, aliased=aliased)
     image_format = (
         QtGui.QImage.Format.Format_RGB32
         if hasattr(QtGui.QImage, "Format")
         else QtGui.QImage.Format_RGB32
     )
     image = QtGui.QImage(
-        AXIS_LABEL_WIDTH,
+        image_width,
         AXIS_LABEL_HEIGHT,
         image_format,
     )
     image.fill(QtGui.QColor(41, 41, 41))
     painter = QtGui.QPainter(image)
-    painter.setFont(font)
+    painter.setFont(render_font)
     painter.setPen(QtGui.QColor(199, 199, 199))
     draw_x = (
-        AXIS_LABEL_WIDTH - metrics.horizontalAdvance(text)
+        image_width - metrics.horizontalAdvance(text)
         if align_right
         else 0
     )
@@ -221,19 +257,26 @@ def _render_label_mask(text, font, metrics, cache, align_right=True):
     mask = {
         (image_x, image_y)
         for image_y in range(AXIS_LABEL_HEIGHT)
-        for image_x in range(AXIS_LABEL_WIDTH)
+        for image_x in range(image_width)
         if image.pixelColor(image_x, image_y).red() > 90
     }
     cache.label_masks[key] = mask
     return mask
 
 
-def _label_mask(text, font, metrics, cache):
-    return _render_label_mask(text, font, metrics, cache, align_right=True)
+def _label_mask(text, font, metrics, cache, aliased=False):
+    return _render_label_mask(
+        text,
+        font,
+        metrics,
+        cache,
+        align_right=True,
+        aliased=aliased,
+    )
 
 
-def _nearby_label_candidates(font, anchor_values, cache):
-    metrics, _glyph_masks = _font_resources(font, cache)
+def _nearby_label_candidates(font, anchor_values, cache, aliased=False):
+    metrics, _glyph_masks = _font_resources(font, cache, aliased=aliased)
     labels = set()
     for anchor in anchor_values:
         try:
@@ -265,9 +308,47 @@ def _nearby_label_candidates(font, anchor_values, cache):
         except Exception:
             continue
         candidates.append(
-            (text, value, _label_mask(text, font, metrics, cache))
+            (text, value, _label_mask(text, font, metrics, cache, aliased=aliased))
         )
     return candidates
+
+
+def _mask_is_aliased(snapshot, start_x, start_y, mask):
+    if not mask or len(mask) < 4:
+        return False
+    image, raw, bytes_per_line = snapshot
+    img_w = int(image.width())
+    img_h = int(image.height())
+    raw_len = len(raw)
+    if raw_len <= 0 or bytes_per_line <= 0:
+        return False
+    bright = 0
+    total = 0
+    for local_x, local_y in mask:
+        sample_x = int(start_x) + int(local_x)
+        sample_y = int(start_y) + int(local_y)
+        if sample_x < 0 or sample_x >= img_w or sample_y < 0 or sample_y >= img_h:
+            continue
+        offset = (sample_y * bytes_per_line) + (sample_x * 4)
+        if offset + 2 >= raw_len:
+            continue
+        total += 1
+        if raw[offset] >= 175:
+            bright += 1
+    return total >= 4 and (float(bright) / float(total)) >= 0.85
+
+
+def _trim_x_label_mask(mask, min_gap=4, max_lead=10):
+    if not mask:
+        return set()
+    xs = sorted({point[0] for point in mask})
+    if xs[0] > max_lead:
+        return set()
+    for idx in range(len(xs) - 1):
+        if xs[idx + 1] - xs[idx] > min_gap:
+            cutoff = xs[idx]
+            return {point for point in mask if point[0] <= cutoff}
+    return mask
 
 
 def _extract_greyscale_mask(snapshot, start_x, start_y, max_width, max_height, x_limit=None):
@@ -314,10 +395,20 @@ def _axis_row_mask(snapshot, image_y):
 
 
 def _row_candidates(snapshot, rows, widget, anchors, cache):
-    labels = _nearby_label_candidates(widget.font(), anchors, cache)
+    actuals = [_axis_row_mask(snapshot, image_y) for image_y in rows]
+    aliased = any(
+        _mask_is_aliased(snapshot, 0, int(image_y) - 3, actual)
+        for image_y, actual in zip(rows, actuals)
+        if actual
+    )
+    labels = _nearby_label_candidates(
+        widget.font(),
+        anchors,
+        cache,
+        aliased=aliased,
+    )
     result = []
-    for image_y in rows:
-        actual = _axis_row_mask(snapshot, image_y)
+    for actual in actuals:
         scored = []
         for text, value, candidate in labels:
             union = actual | candidate
@@ -364,19 +455,24 @@ def _zero_axis_row(snapshot):
 
 def _direct_row_candidates(snapshot, rows, font, cache):
     """Read numeric axis row labels directly by right-to-left glyph matching."""
-    metrics, _glyph_masks = _font_resources(font, cache)
+    actuals = [_axis_row_mask(snapshot, image_y) for image_y in rows]
+    aliased = any(
+        _mask_is_aliased(snapshot, 0, int(image_y) - 3, actual)
+        for image_y, actual in zip(rows, actuals)
+        if actual
+    )
+    metrics, glyph_masks = _font_resources(font, cache, aliased=aliased)
     result = []
-    for image_y in rows:
-        actual = _axis_row_mask(snapshot, image_y)
+    for actual in actuals:
         if not actual:
             result.append([])
             continue
         min_actual_x = min(point[0] for point in actual)
-        beam = [("", 0, 0)]
-        completed = {}
+        beam = [("", AXIS_LABEL_WIDTH, 0)]
+        completed_best = {}
         for _step in range(9):
             next_beam = []
-            for suffix, _left_x, _err in beam:
+            for suffix, prev_left_x, _err in beam:
                 if suffix.startswith("-"):
                     continue
                 for ch in "0123456789.-":
@@ -389,62 +485,65 @@ def _direct_row_candidates(snapshot, rows, font, cache):
                     candidate_text = ch + suffix
                     advance = int(metrics.horizontalAdvance(candidate_text))
                     left_x = AXIS_LABEL_WIDTH - advance
-                    if left_x < 0 or advance <= 0:
+                    if left_x < 0 or advance <= 0 or left_x >= prev_left_x:
                         continue
-                    prev_advance = (
-                        int(metrics.horizontalAdvance(suffix))
-                        if suffix
-                        else 0
-                    )
-                    prev_left_x = AXIS_LABEL_WIDTH - prev_advance
-                    if left_x >= prev_left_x:
-                        continue
-                    candidate_mask = _label_mask(
-                        candidate_text,
-                        font,
-                        metrics,
-                        cache,
-                    )
                     slice_actual = {
                         point
                         for point in actual
                         if left_x <= point[0] < prev_left_x
                     }
                     slice_cand = {
-                        point
-                        for point in candidate_mask
-                        if left_x <= point[0] < prev_left_x
+                        (gx + left_x, gy)
+                        for gx, gy in glyph_masks[ch]
+                        if left_x <= gx + left_x < prev_left_x
                     }
-                    slice_err = len(slice_actual ^ slice_cand)
-                    total_err = _err + slice_err
+                    total_err = _err + len(slice_actual ^ slice_cand)
                     if (
                         candidate_text != "-"
                         and not candidate_text.startswith(".")
                         and not candidate_text.startswith("-.")
+                        and left_x <= min_actual_x + 5
                     ):
-                        union = actual | candidate_mask
-                        full_score = float(
-                            len(actual ^ candidate_mask)
-                        ) / max(1.0, float(len(union)))
-                        if full_score <= OCR_MAX_SCORE:
-                            try:
-                                val = float(candidate_text)
-                            except Exception:
-                                val = None
-                            if val is not None and math.isfinite(val):
-                                existing = completed.get(candidate_text)
-                                if existing is None or full_score < existing[0]:
-                                    completed[candidate_text] = (
-                                        full_score,
-                                        val,
-                                        candidate_text,
-                                    )
+                        prev_best = completed_best.get(candidate_text)
+                        if prev_best is None or total_err < prev_best:
+                            completed_best[candidate_text] = total_err
                     if left_x > max(0, min_actual_x - 4):
                         next_beam.append((candidate_text, left_x, total_err))
             if not next_beam:
                 break
             next_beam.sort(key=lambda item: (item[2], -len(item[0])))
-            beam = next_beam[:16]
+            beam = next_beam[:10]
+
+        completed = {}
+        ranked = sorted(
+            completed_best.items(),
+            key=lambda item: (item[1], -len(item[0]), item[0]),
+        )[:32]
+        for candidate_text, _approx_err in ranked:
+            candidate_mask = _label_mask(
+                candidate_text,
+                font,
+                metrics,
+                cache,
+                aliased=aliased,
+            )
+            union = actual | candidate_mask
+            full_score = float(len(actual ^ candidate_mask)) / max(
+                1.0, float(len(union))
+            )
+            if full_score <= OCR_MAX_SCORE:
+                try:
+                    val = float(candidate_text)
+                except Exception:
+                    val = None
+                if val is not None and math.isfinite(val):
+                    existing = completed.get(candidate_text)
+                    if existing is None or full_score < existing[0]:
+                        completed[candidate_text] = (
+                            full_score,
+                            val,
+                            candidate_text,
+                        )
         result.append(sorted(completed.values())[:24])
     return result
 
@@ -463,8 +562,13 @@ def _rescore_direct_hypotheses(
     spacing = _median_spacing(rows)
     if spacing is None or spacing <= 0.0:
         return hypotheses
-    metrics, _glyph_masks = _font_resources(font, cache)
     actual_masks = [_axis_row_mask(snapshot, image_y) for image_y in rows]
+    aliased = any(
+        _mask_is_aliased(snapshot, 0, int(image_y) - 3, actual)
+        for image_y, actual in zip(rows, actual_masks)
+        if actual
+    )
+    metrics, _glyph_masks = _font_resources(font, cache, aliased=aliased)
     non_empty = sum(1 for mask in actual_masks if mask)
     if non_empty < 3:
         return hypotheses
@@ -503,7 +607,13 @@ def _rescore_direct_hypotheses(
             for text in _axis_label_texts(predicted, increment):
                 if metrics.horizontalAdvance(text) > AXIS_LABEL_WIDTH:
                     continue
-                cand_mask = _label_mask(text, font, metrics, cache)
+                cand_mask = _label_mask(
+                    text,
+                    font,
+                    metrics,
+                    cache,
+                    aliased=aliased,
+                )
                 union = actual | cand_mask
                 score = float(len(actual ^ cand_mask)) / max(
                     1.0,
@@ -611,27 +721,60 @@ def _time_grid_columns(snapshot, width, height):
 def _direct_x_candidates(snapshot, cols, font, cache, scale_x=1.0, scale_y=1.0):
     """Read bottom time-ruler frame labels via left-to-right glyph beam search."""
     image, _raw, _bpl = snapshot
-    metrics, _glyph_masks = _font_resources(font, cache)
     ruler_top = int(image.height()) - int(round(31.0 * scale_y))
     x_limit = int(image.width()) - max(18, int(round(22.0 * scale_x)))
     text_offset = max(4, int(round(5.0 * scale_x)))
-    result = []
+    min_gap = max(4, int(round(4.0 * scale_x)))
+    max_lead = max(10, int(round(10.0 * scale_x)))
+
+    raw_masks = []
     for col_x in cols:
-        actual = _extract_greyscale_mask(
+        start_x = int(col_x) + text_offset
+        available_width = x_limit - start_x
+        if available_width <= 4:
+            raw_masks.append((start_x, set(), True))
+            continue
+        raw_actual = _extract_greyscale_mask(
             snapshot,
-            int(col_x) + text_offset,
+            start_x,
             ruler_top,
-            AXIS_LABEL_WIDTH,
+            X_AXIS_LABEL_WIDTH,
             AXIS_LABEL_HEIGHT,
             x_limit=x_limit,
         )
-        if not actual:
+        actual = _trim_x_label_mask(raw_actual, min_gap=min_gap, max_lead=max_lead)
+        max_raw_x = max((point[0] for point in actual), default=-1)
+        is_clipped = (
+            available_width < X_AXIS_LABEL_WIDTH
+            and max_raw_x >= available_width - 3
+        )
+        raw_masks.append((start_x, actual, is_clipped))
+
+    aliased = any(
+        _mask_is_aliased(snapshot, start_x, ruler_top, actual)
+        for start_x, actual, is_clipped in raw_masks
+        if actual and not is_clipped
+    ) or any(
+        _mask_is_aliased(snapshot, start_x, ruler_top, actual)
+        for start_x, actual, _is_clipped in raw_masks
+        if actual
+    )
+    metrics, glyph_masks = _font_resources(font, cache, aliased=aliased)
+
+    unclipped_count = sum(
+        1
+        for _sx, actual, is_clipped in raw_masks
+        if actual and not is_clipped
+    )
+    result = []
+    for _start_x, actual, is_clipped in raw_masks:
+        if not actual or (is_clipped and unclipped_count >= 2):
             result.append([])
             continue
         max_actual_x = max(point[0] for point in actual)
         beam = [("", 0, 0)]
-        completed = {}
-        for _step in range(8):
+        completed_best = {}
+        for _step in range(12):
             next_beam = []
             for prefix, prev_adv, _err in beam:
                 for ch in "-0123456789.":
@@ -641,54 +784,70 @@ def _direct_x_candidates(snapshot, cols, font, cache, scale_x=1.0, scale_y=1.0):
                     elif ch == ".":
                         if not prefix or prefix == "-" or "." in prefix:
                             continue
-                    elif prefix in ("0", "-0"):
+                    elif prefix in ("0", "-0") and ch != ".":
                         continue
                     candidate_text = prefix + ch
                     advance = int(metrics.horizontalAdvance(candidate_text))
-                    if advance <= prev_adv or advance > AXIS_LABEL_WIDTH:
+                    if advance <= prev_adv or advance > X_AXIS_LABEL_WIDTH:
                         continue
-                    candidate_mask = _render_label_mask(
-                        candidate_text,
-                        font,
-                        metrics,
-                        cache,
-                        align_right=False,
-                    )
                     slice_actual = {
                         point
                         for point in actual
                         if prev_adv <= point[0] < advance
                     }
                     slice_cand = {
-                        point
-                        for point in candidate_mask
-                        if prev_adv <= point[0] < advance
+                        (gx + prev_adv, gy)
+                        for gx, gy in glyph_masks[ch]
+                        if prev_adv <= gx + prev_adv < advance
                     }
                     total_err = _err + len(slice_actual ^ slice_cand)
-                    if candidate_text not in ("-", ".") and not candidate_text.endswith("."):
-                        union = actual | candidate_mask
-                        full_score = float(len(actual ^ candidate_mask)) / max(
-                            1.0, float(len(union))
-                        )
-                        if full_score <= OCR_MAX_SCORE:
-                            try:
-                                val = float(candidate_text)
-                            except Exception:
-                                val = None
-                            if val is not None and math.isfinite(val):
-                                existing = completed.get(candidate_text)
-                                if existing is None or full_score < existing[0]:
-                                    completed[candidate_text] = (
-                                        full_score,
-                                        val,
-                                        candidate_text,
-                                    )
-                    if advance <= min(AXIS_LABEL_WIDTH, max_actual_x + 4):
+                    if (
+                        candidate_text not in ("-", ".")
+                        and not candidate_text.endswith(".")
+                        and advance >= max_actual_x - 5
+                    ):
+                        prev_err = completed_best.get(candidate_text)
+                        if prev_err is None or total_err < prev_err:
+                            completed_best[candidate_text] = total_err
+                    if advance <= min(X_AXIS_LABEL_WIDTH, max_actual_x + 4):
                         next_beam.append((candidate_text, advance, total_err))
             if not next_beam:
                 break
             next_beam.sort(key=lambda item: (item[2], -len(item[0])))
-            beam = next_beam[:16]
+            beam = next_beam[:8]
+
+        completed = {}
+        ranked = sorted(
+            completed_best.items(),
+            key=lambda item: (item[1], -len(item[0]), item[0]),
+        )[:32]
+        for candidate_text, _approx_err in ranked:
+            candidate_mask = _render_label_mask(
+                candidate_text,
+                font,
+                metrics,
+                cache,
+                align_right=False,
+                width=X_AXIS_LABEL_WIDTH,
+                aliased=aliased,
+            )
+            union = actual | candidate_mask
+            full_score = float(len(actual ^ candidate_mask)) / max(
+                1.0, float(len(union))
+            )
+            if full_score <= OCR_MAX_SCORE:
+                try:
+                    val = float(candidate_text)
+                except Exception:
+                    val = None
+                if val is not None and math.isfinite(val):
+                    existing = completed.get(candidate_text)
+                    if existing is None or full_score < existing[0]:
+                        completed[candidate_text] = (
+                            full_score,
+                            val,
+                            candidate_text,
+                        )
         result.append(sorted(completed.values())[:24])
     return result
 
@@ -874,11 +1033,18 @@ def _guided_axis_scale(snapshot, rows, widget, anchors, cache, guide_y):
         or not anchors
     ):
         return None
-    metrics, _glyph_masks = _font_resources(widget.font(), cache)
-    actual_masks = [
-        _axis_row_mask(snapshot, image_y)
-        for image_y in rows
-    ]
+    actuals = [_axis_row_mask(snapshot, image_y) for image_y in rows]
+    aliased = any(
+        _mask_is_aliased(snapshot, 0, int(image_y) - 3, actual)
+        for image_y, actual in zip(rows, actuals)
+        if actual
+    )
+    metrics, _glyph_masks = _font_resources(
+        widget.font(),
+        cache,
+        aliased=aliased,
+    )
+    actual_masks = actuals
     best = None
     for anchor in anchors:
         try:
@@ -909,6 +1075,7 @@ def _guided_axis_scale(snapshot, rows, widget, anchors, cache, guide_y):
                             widget.font(),
                             metrics,
                             cache,
+                            aliased=aliased,
                         )
                         union = actual | candidate
                         label_scores.append(
@@ -1832,6 +1999,147 @@ def _ticks_per_second(context):
     return float(_frame_ticks(context))
 
 
+def _snapshot_digest(snapshot):
+    """Compute a fast fingerprint over sampled plot/ruler pixels for repaint checks."""
+    if not snapshot:
+        return None
+    image, raw, bytes_per_line = snapshot
+    raw_len = len(raw)
+    if raw_len <= 0 or bytes_per_line <= 0:
+        return None
+    width = int(image.width())
+    height = int(image.height())
+    if width <= 4 or height <= 4:
+        return None
+    sample_xs = _evenly_spaced(4, width - 2, 16)
+    sample_ys = _evenly_spaced(4, height - 2, 12)
+    chunks = bytearray()
+    for iy in sample_ys:
+        row_offset = iy * bytes_per_line
+        for ix in sample_xs:
+            offset = row_offset + (ix * 4)
+            if offset + 2 < raw_len:
+                chunks.append(raw[offset])
+                chunks.append(raw[offset + 1])
+                chunks.append(raw[offset + 2])
+    return hash(bytes(chunks))
+
+
+def verify_curve_alignment(
+    snapshot,
+    transform,
+    records,
+    scale_x=1.0,
+    scale_y=1.0,
+    max_samples=40,
+    search_radius_px=3,
+):
+    """Verify projected visible key coordinates against rendered curve pixels.
+
+    Returns ``(hit_ratio, checked_count)``.  ``hit_ratio`` is ``None`` when
+    fewer than one key projects inside the plot area or the snapshot has no
+    pixel buffer.
+    """
+    if not snapshot or transform is None or not records:
+        return None, 0
+    image, raw, bytes_per_line = snapshot
+    raw_len = len(raw)
+    if raw_len <= 0 or bytes_per_line <= 0:
+        return None, 0
+    img_w = int(image.width())
+    img_h = int(image.height())
+    if img_w <= 4 or img_h <= 4:
+        return None, 0
+
+    plot_left, plot_top, plot_right, plot_bottom = transform.plot_rect
+    inset_l = float(plot_left) + 2.0
+    inset_r = float(plot_right) - 2.0
+    inset_t = float(plot_top) + 2.0
+    inset_b = float(plot_bottom) - 2.0
+    if inset_r <= inset_l or inset_b <= inset_t:
+        return None, 0
+
+    visible_points = []
+    for record in records:
+        curve = getattr(record, "curve", None)
+        if curve is None:
+            continue
+        try:
+            keys = curve.Keys
+            count = len(keys)
+        except Exception:
+            continue
+        for idx in range(count):
+            try:
+                ticks = int(curve.KeyGetTime(idx).Get())
+            except Exception:
+                try:
+                    ticks = int(keys[idx].Time.Get())
+                except Exception:
+                    continue
+            try:
+                val = float(curve.KeyGetValue(idx))
+            except Exception:
+                try:
+                    val = float(keys[idx].Value)
+                except Exception:
+                    continue
+            if not math.isfinite(val):
+                continue
+            px, py = transform.key_local_point(ticks, val)
+            if inset_l <= px <= inset_r and inset_t <= py <= inset_b:
+                visible_points.append((float(px), float(py)))
+
+    if not visible_points:
+        return None, 0
+
+    if len(visible_points) > max_samples:
+        step = float(len(visible_points) - 1) / float(max_samples - 1)
+        sampled = [
+            visible_points[int(round(i * step))] for i in range(max_samples)
+        ]
+    else:
+        sampled = visible_points
+
+    rad_x = max(2, int(round(float(search_radius_px) * float(scale_x))))
+    rad_y = max(2, int(round(float(search_radius_px) * float(scale_y))))
+    hits = 0
+    checked = 0
+    for px, py in sampled:
+        cx = int(round(px * float(scale_x)))
+        cy = int(round(py * float(scale_y)))
+        if cx < 0 or cx >= img_w or cy < 0 or cy >= img_h:
+            continue
+        checked += 1
+        y_lo = max(0, cy - rad_y)
+        y_hi = min(img_h - 1, cy + rad_y)
+        x_lo = max(0, cx - rad_x)
+        x_hi = min(img_w - 1, cx + rad_x)
+        matched = False
+        for iy in range(y_lo, y_hi + 1):
+            row_offset = iy * bytes_per_line
+            for ix in range(x_lo, x_hi + 1):
+                offset = row_offset + (ix * 4)
+                if offset + 2 >= raw_len:
+                    continue
+                red = raw[offset]
+                green = raw[offset + 1]
+                blue = raw[offset + 2]
+                c_max = max(red, green, blue)
+                c_min = min(red, green, blue)
+                if (c_max - c_min) >= 25 or c_min >= 180:
+                    matched = True
+                    break
+            if matched:
+                break
+        if matched:
+            hits += 1
+
+    if checked == 0:
+        return None, 0
+    return float(hits) / float(checked), checked
+
+
 class FCurveViewTransform(object):
     def __init__(
         self,
@@ -1843,6 +2151,12 @@ class FCurveViewTransform(object):
         time_span=None,
         value_at_y_zero=0.0,
         derivative_scale=None,
+        sdk_time_span=None,
+        x_calibrated=False,
+        y_calibrated=False,
+        alignment_score=None,
+        alignment_checked=0,
+        snapshot_digest=None,
     ):
         self.ticks_per_pixel = float(ticks_per_pixel)
         self.value_per_pixel = float(value_per_pixel)
@@ -1850,11 +2164,31 @@ class FCurveViewTransform(object):
         self.plot_rect = tuple(plot_rect)
         self.signature = signature
         self.time_span = tuple(time_span or (0, 0))
+        self.sdk_time_span = (
+            tuple(sdk_time_span)
+            if sdk_time_span is not None
+            else self.time_span
+        )
         self.value_at_y_zero = float(value_at_y_zero)
         self.derivative_scale = max(
             0.000001,
             float(derivative_scale or self.value_per_pixel),
         )
+        self.x_calibrated = bool(x_calibrated)
+        self.y_calibrated = bool(y_calibrated)
+        self.alignment_score = (
+            float(alignment_score) if alignment_score is not None else None
+        )
+        self.alignment_checked = int(alignment_checked or 0)
+        self.snapshot_digest = snapshot_digest
+
+    @property
+    def is_synced(self):
+        if self.alignment_checked >= 2:
+            if self.alignment_score is None or self.alignment_score < 0.60:
+                return False
+            return True
+        return bool(self.x_calibrated and self.y_calibrated)
 
     def time_to_local_x(self, time_ticks):
         start, stop = self.time_span
@@ -1897,15 +2231,23 @@ class FCurveViewTransform(object):
         return self.value_at_y_zero - (float(local_y) * self.value_per_pixel)
 
     @classmethod
-    def capture(cls, context, widget, records, key_snapshots):
+    def capture(
+        cls,
+        context,
+        widget,
+        records,
+        key_snapshots,
+        force_refresh=False,
+    ):
         try:
             time_span_object = context.fcurves.displayed_time_span(widget)
-            time_span = (
+            sdk_time_span = (
                 int(time_span_object.GetStart().Get()),
                 int(time_span_object.GetStop().Get()),
             )
         except Exception:
-            time_span = (0, _frame_ticks(context))
+            sdk_time_span = (0, _frame_ticks(context))
+        time_span = sdk_time_span
         property_signature = tuple(
             sorted(id(record.property) for record in records)
         )
@@ -1923,15 +2265,16 @@ class FCurveViewTransform(object):
             int(raw_width),
             int(raw_height),
             dpr,
-            time_span,
+            sdk_time_span,
             property_signature,
             id(context.animation_layer),
             context.surface_generation(widget),
         )
         cache = context.graph_transforms
-        cached = cache.get(widget, signature)
-        if cached is not None:
-            return cached
+        if not force_refresh:
+            cached = cache.get(widget, signature)
+            if cached is not None:
+                return cached
 
         surface_proxy = _SurfaceProxy(raw_width, raw_height, widget_font)
         cache.note_expensive_capture()
@@ -1949,6 +2292,7 @@ class FCurveViewTransform(object):
         plot_bottom = max(plot_top + 1.0, height - max(34.0, height * 0.15))
         image_scale_x = float(image.width()) / width
         image_scale_y = float(image.height()) / height
+        x_calibrated = False
         calibrated_x = _x_axis_time_span(
             snapshot,
             width,
@@ -1971,6 +2315,7 @@ class FCurveViewTransform(object):
             )
             if calibrated_span[1] > calibrated_span[0]:
                 time_span = calibrated_span
+                x_calibrated = True
         visible_ticks = abs(float(time_span[1] - time_span[0]))
         ticks_per_pixel = visible_ticks / max(1.0, plot_right - plot_left)
 
@@ -2001,9 +2346,11 @@ class FCurveViewTransform(object):
             )
         image_scale_y = float(image.height()) / height
         value_at_y_zero = None
+        y_calibrated = False
         if value_calibration is not None:
             image_value_per_pixel, value_at_y_zero = value_calibration
             value_per_pixel = image_value_per_pixel * image_scale_y
+            y_calibrated = True
         else:
             value_per_pixel = None
         if value_per_pixel is None:
@@ -2015,8 +2362,10 @@ class FCurveViewTransform(object):
             )
             if isinstance(value_calibration, (tuple, list)):
                 value_per_pixel, value_at_y_zero = value_calibration
-            else:
+                y_calibrated = True
+            elif value_calibration is not None:
                 value_per_pixel = value_calibration
+                y_calibrated = True
         if value_per_pixel is None:
             value_calibration = _single_row_minor_scale(
                 snapshot,
@@ -2030,6 +2379,7 @@ class FCurveViewTransform(object):
             if value_calibration is not None:
                 image_value_per_pixel, value_at_y_zero = value_calibration
                 value_per_pixel = image_value_per_pixel * image_scale_y
+                y_calibrated = True
         if value_per_pixel is None:
             value_per_pixel = _fallback_value_scale(
                 records,
@@ -2066,6 +2416,7 @@ class FCurveViewTransform(object):
             _ticks_per_second(context)
             / max(0.000001, ticks_per_pixel)
         )
+        digest = _snapshot_digest(snapshot)
         transform = cls(
             ticks_per_pixel,
             value_per_pixel,
@@ -2075,6 +2426,19 @@ class FCurveViewTransform(object):
             time_span,
             value_at_y_zero,
             derivative_scale,
+            sdk_time_span=sdk_time_span,
+            x_calibrated=x_calibrated,
+            y_calibrated=y_calibrated,
+            snapshot_digest=digest,
         )
+        alignment_score, alignment_checked = verify_curve_alignment(
+            snapshot,
+            transform,
+            records,
+            scale_x=image_scale_x,
+            scale_y=image_scale_y,
+        )
+        transform.alignment_score = alignment_score
+        transform.alignment_checked = alignment_checked
         cache.put(widget, transform)
         return transform

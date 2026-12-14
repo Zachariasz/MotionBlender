@@ -515,8 +515,10 @@ class GrabBrushControllerTests(unittest.TestCase):
         controller.transform = FakeTransform()
         controller.transform.plot_rect = (50.0, 4.0, 580.0, 266.0)
 
-        # Idle: Ctrl+LMB, MMB, A, outside plot_rect pass through; F does NOT pass through
+        # Idle: Ctrl+LMB, MMB, A, Space, outside plot_rect pass through; F does NOT pass through
         self.assertTrue(controller.should_pass_through({"type": "key_press", "key": "A"}))
+        self.assertTrue(controller.should_pass_through({"type": "key_press", "key": " "}))
+        self.assertTrue(controller.should_pass_through({"type": "key_release", "key": " "}))
         self.assertFalse(controller.should_pass_through({"type": "key_press", "key": "F"}))
         self.assertTrue(controller.should_pass_through({"type": "mouse_press", "button": "middle"}))
         self.assertTrue(
@@ -562,6 +564,105 @@ class GrabBrushControllerTests(unittest.TestCase):
         self.assertIs(controller.transform, expected_tx)
         self.assertIs(controller.surface, new_surface)
         self.assertIn(("rebind", new_surface), releases)
+
+    def test_grab_brush_bisect_pruning_camera_sync_and_eval_throttle(self):
+        # 1. Verify bisect pruning matches full scan on dense 1500-key curve
+        dense_keys = tuple(
+            (i, i * 10, 0.0, False) for i in range(1500)
+        )
+        dense_times = tuple(k[1] for k in dense_keys)
+        tx = FakeTransform(x_scale=0.1, y_scale=1.0)
+        tx.local_x_to_time = lambda lx: float(lx) / 0.1
+        w_full, hl_full = capture_grab_weights(
+            dense_keys, tx, (500.0, 150.0), 40.0, 1.0, lock_selected=False
+        )
+        w_pruned, hl_pruned = capture_grab_weights(
+            dense_keys,
+            tx,
+            (500.0, 150.0),
+            40.0,
+            1.0,
+            lock_selected=False,
+            key_times=dense_times,
+        )
+        self.assertEqual(w_full, w_pruned)
+        self.assertEqual(hl_full, hl_pruned)
+        self.assertIn(500, w_pruned)
+
+        # 2. Verify cache invalidation, Auto-Snap, C hotkey, MMB highlight hide, and throttled eval
+        states = [
+            KeyState(100, 0.0, False),
+            KeyState(120, 0.0, False),
+            KeyState(140, 0.0, False),
+        ]
+        curve = FakeCurve(states)
+        prop = types.SimpleNamespace(
+            Name="Tx",
+            GetAnimationNode=lambda: types.SimpleNamespace(Nodes=(), FCurve=curve),
+            GetSubMemberCount=lambda: 1,
+        )
+        overlay = FakeOverlay()
+        eval_calls = []
+        frame_calls = []
+        invalidations = []
+        ctx = _make_context(prop, overlay=overlay, eval_calls=eval_calls)
+        ctx.fcurves_settings["brush_camera_sync"] = "auto"
+        ctx.fcurves.frame_editor = lambda sel=False: frame_calls.append(bool(sel)) or True
+        ctx.graph_transforms.invalidate_surface = lambda s: invalidations.append(s)
+
+        surface = _make_surface()
+        surface.update = lambda: None
+        desync_tx = FakeTransform(x_scale=1.0, y_scale=1.0)
+        desync_tx.sdk_time_span = (0, 600)
+        desync_tx.is_synced = False
+        desync_tx.snapshot_digest = 222
+
+        controller = FCurveGrabBrushController(ctx, surface)
+        with mock.patch(
+            "mobu_tools_manager.fcurves.grab_brush._valid_widget",
+            return_value=True,
+        ), mock.patch(
+            "mobu_tools_manager.fcurves.grab_brush.FCurveViewTransform.capture",
+            return_value=desync_tx,
+        ), mock.patch(
+            "mobu_tools_manager.fcurves.grab_brush._make_fb_time",
+            side_effect=FakeTime,
+        ):
+            self.assertTrue(controller.start())
+            self.assertEqual(1, len(invalidations))
+            self.assertEqual([False], frame_calls)
+
+            controller.handle_input(
+                {"type": "key_press", "key": "C", "auto_repeat": False, "shift": False}
+            )
+            self.assertEqual([False, False], frame_calls)
+
+            desync_tx.is_synced = True
+            self.assertTrue(
+                controller.should_pass_through({"type": "mouse_press", "button": "middle"})
+            )
+            self.assertEqual((), overlay.statuses[-1]["highlight_points"])
+
+            with mock.patch(
+                "mobu_tools_manager.fcurves.grab_brush.time.perf_counter",
+                side_effect=[5.000, 5.010],
+            ):
+                controller.handle_input(
+                    {"type": "mouse_press", "button": "left", "cursor": (120.0, 150.0), "shift": False}
+                )
+                controller.handle_input(
+                    {"type": "mouse_move", "cursor": (120.0, 130.0), "shift": False}
+                )
+                controller.handle_input(
+                    {"type": "mouse_move", "cursor": (120.0, 120.0), "shift": False}
+                )
+                # Second move within 33ms deferred eval until release
+                self.assertEqual(1, len(eval_calls))
+            controller.handle_input(
+                {"type": "mouse_release", "button": "left", "cursor": (120.0, 120.0), "shift": False}
+            )
+            self.assertEqual(2, len(eval_calls))
+            controller.stop()
 
 
 if __name__ == "__main__":

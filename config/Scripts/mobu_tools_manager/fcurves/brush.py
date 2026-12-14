@@ -2,11 +2,20 @@
 
 from __future__ import absolute_import
 
+import bisect
 import math
 import time
 
 from .discovery import displayed_curve_records, find_visible_fcurve_surface
 from .snapshots import _key_selected, _key_value
+from .view_sync import (
+    DEFAULT_SETTLE_MS,
+    SUPPORTED_CAMERA_SYNC_MODES,
+    WHEEL_SETTLE_MS,
+    CameraSyncController,
+    transform_is_synced,
+    transform_sdk_span,
+)
 from .view_transform import FCurveViewTransform
 
 
@@ -31,13 +40,16 @@ MIN_RADIUS_PX = 10
 MAX_RADIUS_PX = 250
 RADIUS_STEP_PX = 5
 MIN_STEP_DISTANCE_PX = 2.0
-MIN_STEP_INTERVAL_S = 0.025
+MIN_STEP_INTERVAL_S = 0.016
+HOLD_STEP_INTERVAL_S = 0.030
+EVAL_THROTTLE_S = 0.033
 EPSILON = 1e-6
 
 HOVER_COLOR = (95, 195, 255, 225)
 PAINT_COLOR = (90, 235, 145, 240)
 
 _ACTIVE_BRUSH = None
+_AUTO_TANGENT_MODE = None
 
 
 def _clamp(value, minimum, maximum):
@@ -71,6 +83,38 @@ def _local_cursor_in_rect(global_cursor, rect):
     return float(global_cursor[0]) - float(gx), float(global_cursor[1]) - float(gy)
 
 
+def _auto_tangent_mode():
+    global _AUTO_TANGENT_MODE
+    if _AUTO_TANGENT_MODE is None:
+        try:
+            from pyfbsdk import FBTangentMode
+
+            _AUTO_TANGENT_MODE = FBTangentMode.kFBTangentModeAuto
+        except Exception:
+            return None
+    return _AUTO_TANGENT_MODE
+
+
+def _visible_key_index_bounds(curve_keys, key_times, transform, cx, radius):
+    count = len(curve_keys)
+    if count < 3:
+        return 1, 1
+    local_x_to_time = getattr(transform, "local_x_to_time", None)
+    if key_times is None or not callable(local_x_to_time):
+        return 1, count - 1
+    try:
+        t_a = float(local_x_to_time(cx - radius - 2.0))
+        t_b = float(local_x_to_time(cx + radius + 2.0))
+    except Exception:
+        return 1, count - 1
+    if not (math.isfinite(t_a) and math.isfinite(t_b)):
+        return 1, count - 1
+    t_lo, t_hi = (t_a, t_b) if t_a <= t_b else (t_b, t_a)
+    start_pos = max(1, bisect.bisect_left(key_times, t_lo) - 1)
+    end_pos = min(count - 1, bisect.bisect_right(key_times, t_hi) + 1)
+    return start_pos, end_pos
+
+
 def compute_brush_step_updates(
     curve_keys,
     transform,
@@ -79,6 +123,7 @@ def compute_brush_step_updates(
     strength,
     lock_selected=True,
     mode="2d",
+    key_times=None,
 ):
     """Compute relaxed values for keys on one curve inside the brush reach.
 
@@ -96,9 +141,19 @@ def compute_brush_step_updates(
     strength = _clamp(strength, 0.0, 1.0)
     mode = str(mode or "2d").lower()
 
+    start_pos, end_pos = _visible_key_index_bounds(
+        curve_keys,
+        key_times,
+        transform,
+        cx,
+        radius,
+    )
+    if start_pos >= end_pos:
+        return {}, ()
+
     updates = {}
     highlights = []
-    for pos in range(1, count - 1):
+    for pos in range(start_pos, end_pos):
         index, time_ticks, value, selected = curve_keys[pos]
         if lock_selected and selected:
             continue
@@ -112,11 +167,11 @@ def compute_brush_step_updates(
         if dist_sq > radius_sq:
             continue
 
-        highlights.append((float(px), float(py)))
         normalized = dist_sq / radius_sq
         falloff = (1.0 - normalized) ** 2
         alpha = strength * falloff
         if alpha <= EPSILON:
+            highlights.append((float(px), float(py)))
             continue
 
         _pi, prev_t, prev_v, _ps = curve_keys[pos - 1]
@@ -125,11 +180,16 @@ def compute_brush_step_updates(
         dt_right = abs(float(next_t - time_ticks))
         denom = dt_left + dt_right
         if denom <= EPSILON:
+            highlights.append((float(px), float(py)))
             continue
         target = ((dt_right * float(prev_v)) + (dt_left * float(next_v))) / denom
         new_value = float(value) + (alpha * (target - float(value)))
         if abs(new_value - float(value)) > EPSILON:
             updates[int(index)] = float(new_value)
+            _upx, upy = transform.key_local_point(time_ticks, new_value)
+            highlights.append((float(px), float(upy)))
+        else:
+            highlights.append((float(px), float(py)))
 
     return updates, tuple(highlights)
 
@@ -165,6 +225,7 @@ class FCurveSmoothBrushController(object):
         self.lock_selected = True
         self.mode = "2d"
         self.auto_tangents = True
+        self.camera_sync = "auto"
         self.records = ()
         self.transform = initial_transform
         self._initial_transform = initial_transform
@@ -173,6 +234,9 @@ class FCurveSmoothBrushController(object):
         self._overlay = None
         self._cursor_claimed = False
         self._stroke_undo = None
+        self._stroke_dirty_eval = False
+        self._stroke_auto_tangent_done = set()
+        self._last_eval_time = 0.0
         self._last_paint_cursor = None
         self._last_paint_time = 0.0
         self._cursor_global = (
@@ -183,8 +247,10 @@ class FCurveSmoothBrushController(object):
         self._has_initial_cursor = initial_cursor is not None
         self._shift_down = False
         self._snapshot_cache = {}
+        self._snapshot_times = {}
         self._native_drag_active = False
-        self._refresh_timer = None
+        self._middle_drag_active = False
+        self._sync = CameraSyncController(self._on_delayed_refresh)
         self._capturing_snapshot = False
         self._observer_attached = False
         self._last_layer_id = None
@@ -205,6 +271,12 @@ class FCurveSmoothBrushController(object):
         mode = str(settings.get("brush_mode", "2d") or "2d").lower()
         self.mode = mode if mode in ("2d", "1d_time") else "2d"
         self.auto_tangents = bool(settings.get("feather_auto_tangents", True))
+        camera_sync = str(
+            settings.get("brush_camera_sync", "auto") or "auto"
+        ).strip().lower()
+        self.camera_sync = (
+            camera_sync if camera_sync in SUPPORTED_CAMERA_SYNC_MODES else "auto"
+        )
 
     def _save_settings(self):
         if self.manager is not None and hasattr(
@@ -251,6 +323,22 @@ class FCurveSmoothBrushController(object):
             _, self._last_layer_id = self._current_view_state()
         else:
             self._ensure_transform(force=True)
+            if self.records:
+                prev_digest = getattr(self.transform, "snapshot_digest", None)
+                should_snap = (
+                    self.camera_sync == "always_frame"
+                    or (
+                        self.camera_sync == "auto"
+                        and not transform_is_synced(self.transform)
+                    )
+                )
+                if should_snap:
+                    self._sync.trigger_camera_snap(
+                        self.context,
+                        surface=self.surface,
+                        selected_only=False,
+                        previous_digest=prev_digest,
+                    )
         self._overlay = self.context.overlays.claim(self, self._overlay_rect)
         try:
             self._cursor_claimed = bool(
@@ -291,6 +379,7 @@ class FCurveSmoothBrushController(object):
         self.painting = False
         self.pending_right_exit = False
         self._native_drag_active = False
+        self._middle_drag_active = False
         if self._observer_attached:
             ui_ctx = getattr(self.context, "ui_context", None)
             rem_obs = getattr(ui_ctx, "remove_event_observer", None)
@@ -321,35 +410,23 @@ class FCurveSmoothBrushController(object):
             _ACTIVE_BRUSH = None
 
     def _stop_refresh_timer(self):
-        timer = self._refresh_timer
-        self._refresh_timer = None
-        if timer is not None:
-            try:
-                timer.stop()
-                timer.deleteLater()
-            except Exception:
-                pass
+        self._sync.stop()
 
-    def _schedule_transform_refresh(self, delay_ms=45):
+    def _schedule_transform_refresh(
+        self,
+        delay_ms=DEFAULT_SETTLE_MS,
+        keep_navigating=False,
+    ):
         self._transform_dirty = True
         if not self.active:
             return
-        try:
-            try:
-                from PySide6 import QtCore
-            except ImportError:
-                from PySide2 import QtCore
-        except Exception:
-            return
-        if self._refresh_timer is None:
-            timer = QtCore.QTimer()
-            timer.setSingleShot(True)
-            timer.timeout.connect(self._on_delayed_refresh)
-            self._refresh_timer = timer
-        try:
-            self._refresh_timer.start(int(delay_ms))
-        except Exception:
-            pass
+        prev_digest = getattr(self.transform, "snapshot_digest", None)
+        self._sync.schedule_settle(
+            delay_ms=delay_ms,
+            previous_digest=prev_digest,
+            allow_retry=True,
+            keep_navigating=keep_navigating,
+        )
 
     def _on_ui_event(self, watched, event):
         if not self.active or self._capturing_snapshot or self.painting:
@@ -375,18 +452,37 @@ class FCurveSmoothBrushController(object):
                 or "FrameAll" in acc_name
                 or "FCurve" in cls_name
             ):
-                self._schedule_transform_refresh(50)
+                delay = WHEEL_SETTLE_MS if ename == "Wheel" else 50
+                self._schedule_transform_refresh(delay)
         except Exception:
             pass
         return False
 
     def _on_delayed_refresh(self):
-        if not self.active:
+        if not self.active or self.painting:
             return
         self._transform_dirty = True
         self._ensure_transform(force=True)
         self._refresh_curve_cache()
+        new_digest = getattr(self.transform, "snapshot_digest", None)
+        self._sync.finish_or_retry(new_digest)
         self._update_overlay()
+
+    def _snap_and_resync_camera(self):
+        prev_digest = getattr(self.transform, "snapshot_digest", None)
+        self._transform_dirty = True
+        if self._sync.trigger_camera_snap(
+            self.context,
+            surface=self.surface,
+            selected_only=False,
+            previous_digest=prev_digest,
+        ):
+            self._update_overlay()
+            return True
+        self._ensure_transform(force=True)
+        self._refresh_curve_cache()
+        self._update_overlay()
+        return False
 
     def _cursor_outside_plot(self, payload):
         cursor = payload.get("cursor") or self._cursor_global
@@ -404,42 +500,86 @@ class FCurveSmoothBrushController(object):
     def should_pass_through(self, payload):
         event_type = payload.get("type")
         button = payload.get("button")
+        prev_digest = getattr(self.transform, "snapshot_digest", None)
         if event_type in ("key_press", "key_release"):
             key = str(payload.get("key") or "").upper()
+            if (
+                not self.painting
+                and key in (" ", "SPACE")
+                and not payload.get("control")
+                and not payload.get("alt")
+                and not payload.get("meta")
+            ):
+                return True
             if (
                 key in ("F", "A")
                 and not payload.get("control")
                 and not payload.get("alt")
                 and not payload.get("shift")
             ):
-                self._schedule_transform_refresh(60)
+                if event_type == "key_press":
+                    self._schedule_transform_refresh(60, keep_navigating=True)
+                    self._update_overlay()
+                else:
+                    self._schedule_transform_refresh(60)
                 return True
         if event_type in ("mouse_press", "mouse_move", "mouse_release"):
             if button == "middle" or self.context.input.mouse_button_down("middle"):
-                self._schedule_transform_refresh()
+                if event_type == "mouse_release" and button == "middle":
+                    self._middle_drag_active = False
+                    self._schedule_transform_refresh(DEFAULT_SETTLE_MS)
+                else:
+                    was_nav = self._sync.navigating
+                    self._middle_drag_active = True
+                    self._transform_dirty = True
+                    self._sync.begin_navigation(prev_digest)
+                    if not was_nav:
+                        self._update_overlay()
                 return True
+            if self._middle_drag_active:
+                self._middle_drag_active = False
+                self._schedule_transform_refresh(DEFAULT_SETTLE_MS)
             if not self.painting and (
                 payload.get("control") or payload.get("alt")
             ):
                 if event_type == "mouse_press":
                     self._native_drag_active = True
+                    self._transform_dirty = True
+                    self._sync.begin_navigation(prev_digest)
+                    self._update_overlay()
                 elif event_type == "mouse_release":
                     self._native_drag_active = False
-                self._schedule_transform_refresh()
+                    self._schedule_transform_refresh(DEFAULT_SETTLE_MS)
+                elif self._native_drag_active:
+                    self._transform_dirty = True
+                    self._sync.begin_navigation(prev_digest)
+                else:
+                    self._schedule_transform_refresh(DEFAULT_SETTLE_MS)
                 return True
             if not self.painting and event_type == "mouse_press" and button == "left":
                 if self._cursor_outside_plot(payload):
                     self._native_drag_active = True
-                    self._schedule_transform_refresh()
+                    self._transform_dirty = True
+                    self._sync.begin_navigation(prev_digest)
+                    self._update_overlay()
                     return True
             if self._native_drag_active:
                 if event_type == "mouse_release":
                     self._native_drag_active = False
-                self._schedule_transform_refresh()
+                    self._schedule_transform_refresh(DEFAULT_SETTLE_MS)
+                else:
+                    self._transform_dirty = True
+                    self._sync.begin_navigation(prev_digest)
                 return True
         if event_type == "wheel":
             if not payload.get("shift"):
-                self._schedule_transform_refresh()
+                was_nav = self._sync.navigating
+                self._schedule_transform_refresh(
+                    WHEEL_SETTLE_MS,
+                    keep_navigating=True,
+                )
+                if not was_nav:
+                    self._update_overlay()
                 return True
         return False
 
@@ -458,10 +598,12 @@ class FCurveSmoothBrushController(object):
             self.transform = None
             return
         span_tuple, layer_id = self._current_view_state()
+        last_sdk_span = transform_sdk_span(self.transform)
         if (
             self.transform is not None
             and span_tuple is not None
-            and span_tuple != getattr(self.transform, "time_span", None)
+            and last_sdk_span is not None
+            and span_tuple != last_sdk_span
         ):
             force = True
             self._transform_dirty = True
@@ -470,7 +612,7 @@ class FCurveSmoothBrushController(object):
             self._transform_dirty = True
             self._refresh_curve_cache()
         if self._transform_dirty or self.transform is None or force:
-            if self._transform_dirty:
+            if self._transform_dirty or force:
                 try:
                     self.context.graph_transforms.invalidate_surface(
                         self.surface
@@ -519,6 +661,7 @@ class FCurveSmoothBrushController(object):
     def _refresh_curve_cache(self):
         self.records = displayed_curve_records(self.context)
         cache = {}
+        times_cache = {}
         for record in self.records:
             curve = record.curve
             try:
@@ -526,17 +669,22 @@ class FCurveSmoothBrushController(object):
             except Exception:
                 continue
             entries = []
+            times = []
             for idx in range(key_count):
+                t_ticks = _key_time_ticks(curve, idx)
                 entries.append(
                     [
                         idx,
-                        _key_time_ticks(curve, idx),
+                        t_ticks,
                         _key_value(curve, idx),
                         _key_selected(curve, idx),
                     ]
                 )
+                times.append(t_ticks)
             cache[record] = entries
+            times_cache[record] = tuple(times)
         self._snapshot_cache = cache
+        self._snapshot_times = times_cache
 
     def _begin_stroke(self):
         self._end_stroke(commit=True)
@@ -546,10 +694,19 @@ class FCurveSmoothBrushController(object):
             if record.property is not None:
                 self._stroke_undo.add_property(record.property)
         self.painting = True
+        self._stroke_dirty_eval = False
+        self._stroke_auto_tangent_done = set()
+        self._last_eval_time = 0.0
         self._last_paint_cursor = None
         self._last_paint_time = 0.0
 
     def _end_stroke(self, commit=True):
+        if self._stroke_dirty_eval:
+            self._stroke_dirty_eval = False
+            try:
+                self.context.evaluation.request_fcurve()
+            except Exception:
+                pass
         if self._stroke_undo is not None:
             try:
                 if commit:
@@ -560,33 +717,50 @@ class FCurveSmoothBrushController(object):
                 pass
             self._stroke_undo = None
         self.painting = False
+        self._stroke_auto_tangent_done = set()
         self._last_paint_cursor = None
 
     @staticmethod
     def _set_auto_tangent(curve, index):
+        mode = _auto_tangent_mode()
+        if mode is None:
+            return
         try:
-            from pyfbsdk import FBTangentMode
-
             curve.KeySetTangentBreak(index, False)
-            curve.KeySetTangentMode(index, FBTangentMode.kFBTangentModeAuto)
+            curve.KeySetTangentMode(index, mode)
         except Exception:
             pass
 
+    def _request_throttled_eval(self, now):
+        if (now - self._last_eval_time) >= EVAL_THROTTLE_S:
+            self._last_eval_time = now
+            self._stroke_dirty_eval = False
+            self.context.evaluation.request_fcurve()
+        else:
+            self._stroke_dirty_eval = True
+            if _valid_widget(self.surface):
+                try:
+                    self.surface.update()
+                except Exception:
+                    pass
+
     def _apply_brush_at(self, global_cursor, force=False):
-        self._ensure_transform()
         if self.transform is None or self._overlay_rect is None:
-            return False
+            return False, None
         now = time.perf_counter()
         if not force and self._last_paint_cursor is not None:
+            elapsed = now - self._last_paint_time
+            if elapsed < MIN_STEP_INTERVAL_S:
+                return False, None
             dist = math.hypot(
                 float(global_cursor[0]) - float(self._last_paint_cursor[0]),
                 float(global_cursor[1]) - float(self._last_paint_cursor[1]),
             )
             if (
                 dist < MIN_STEP_DISTANCE_PX
-                and (now - self._last_paint_time) < MIN_STEP_INTERVAL_S
+                and elapsed < HOLD_STEP_INTERVAL_S
             ):
-                return False
+                return False, None
         self._last_paint_cursor = (
             float(global_cursor[0]),
             float(global_cursor[1]),
@@ -601,8 +775,9 @@ class FCurveSmoothBrushController(object):
             self.strength * 0.25 if self._shift_down else self.strength
         )
         any_changed = False
+        all_highlights = []
         for record, entries in self._snapshot_cache.items():
-            updates, _highlights = compute_brush_step_updates(
+            updates, curve_highlights = compute_brush_step_updates(
                 entries,
                 self.transform,
                 local_cursor,
@@ -610,10 +785,14 @@ class FCurveSmoothBrushController(object):
                 effective_strength,
                 lock_selected=self.lock_selected,
                 mode=self.mode,
+                key_times=self._snapshot_times.get(record),
             )
+            if curve_highlights:
+                all_highlights.extend(curve_highlights)
             if not updates:
                 continue
             curve = record.curve
+            curve_id = id(curve)
             began = False
             try:
                 try:
@@ -632,7 +811,10 @@ class FCurveSmoothBrushController(object):
                         curve.Keys[index].Value = new_value
                     entries[index][2] = float(new_value)
                     if self.auto_tangents:
-                        self._set_auto_tangent(curve, index)
+                        tan_key = (curve_id, index)
+                        if tan_key not in self._stroke_auto_tangent_done:
+                            self._set_auto_tangent(curve, index)
+                            self._stroke_auto_tangent_done.add(tan_key)
                 any_changed = True
             finally:
                 if began:
@@ -644,14 +826,14 @@ class FCurveSmoothBrushController(object):
                         except Exception:
                             pass
         if any_changed:
-            self.context.evaluation.request_fcurve()
-        return any_changed
+            self._request_throttled_eval(now)
+        return any_changed, tuple(all_highlights)
 
     def _collect_highlights(self, local_cursor):
-        if self.transform is None:
+        if self.transform is None or self._sync.suppress_highlights:
             return ()
         highlights = []
-        for entries in self._snapshot_cache.values():
+        for record, entries in self._snapshot_cache.items():
             _updates, curve_highlights = compute_brush_step_updates(
                 entries,
                 self.transform,
@@ -660,12 +842,13 @@ class FCurveSmoothBrushController(object):
                 0.0,
                 lock_selected=self.lock_selected,
                 mode=self.mode,
+                key_times=self._snapshot_times.get(record),
             )
             if curve_highlights:
                 highlights.extend(curve_highlights)
         return tuple(highlights)
 
-    def _update_overlay(self, repaint_immediately=False):
+    def _update_overlay(self, repaint_immediately=False, highlights=None):
         if self._overlay is None or self._overlay_rect is None:
             return
         local_x, local_y = _local_cursor_in_rect(
@@ -673,20 +856,32 @@ class FCurveSmoothBrushController(object):
             self._overlay_rect,
         )
         color = PAINT_COLOR if self.painting else HOVER_COLOR
-        highlights = self._collect_highlights((local_x, local_y))
+        if self._sync.suppress_highlights:
+            resolved_highlights = ()
+        elif highlights is not None:
+            resolved_highlights = tuple(highlights)
+        else:
+            resolved_highlights = self._collect_highlights((local_x, local_y))
+
+        sync_tag = ""
+        if self._sync.syncing:
+            sync_tag = " | [Syncing...]"
+        elif self.transform is not None and not transform_is_synced(self.transform):
+            sync_tag = " | [Desync - C: Snap]"
 
         status = {
             "text": (
-                "Smooth Brush | R: %dpx | Str: %d%% | Lock Sel: %s | Mode: %s"
-                "  ([/]: Size | L: Lock | X: 1D/2D | Tab/G: Grab | Esc/RMB: Exit)"
+                "Smooth Brush | R: %dpx | Str: %d%% | Lock Sel: %s | Mode: %s%s"
+                "  ([/]: Size | L: Lock | X: 1D/2D | C: Sync | Tab/G: Grab | Esc/RMB: Exit)"
                 % (
                     int(self.radius_px),
                     int(round(self.strength * (25.0 if self._shift_down else 100.0))),
                     "ON" if self.lock_selected else "OFF",
                     "1D" if self.mode == "1d_time" else "2D",
+                    sync_tag,
                 )
             ),
-            "highlight_points": highlights,
+            "highlight_points": resolved_highlights,
         }
         if self.mode == "1d_time" and self.transform is not None:
             _pl, plot_top, _pr, plot_bottom = self.transform.plot_rect
@@ -780,16 +975,29 @@ class FCurveSmoothBrushController(object):
             elif key == "X":
                 self.mode = "1d_time" if self.mode == "2d" else "2d"
                 self._save_settings()
+            elif key == "C":
+                self._snap_and_resync_camera()
+                return True
             self._update_overlay()
             return True
 
         if event_type == "mouse_press":
             button = payload.get("button")
             if button == "left":
-                self._ensure_transform()
+                needs_flush = (
+                    self._sync.syncing
+                    or self._sync.navigating
+                    or self._transform_dirty
+                    or self.transform is None
+                )
+                self._sync.cancel_pending()
+                self._ensure_transform(force=needs_flush)
                 self._begin_stroke()
-                self._apply_brush_at(self._cursor_global, force=True)
-                self._update_overlay()
+                _changed, step_highlights = self._apply_brush_at(
+                    self._cursor_global,
+                    force=True,
+                )
+                self._update_overlay(highlights=step_highlights)
                 return True
             if button == "right":
                 self.pending_right_exit = True
@@ -809,9 +1017,13 @@ class FCurveSmoothBrushController(object):
 
         if event_type == "mouse_move":
             if self.painting:
-                self._apply_brush_at(self._cursor_global)
-            elif self._transform_dirty:
-                self._ensure_transform()
+                _changed, step_highlights = self._apply_brush_at(
+                    self._cursor_global
+                )
+                self._update_overlay(highlights=step_highlights)
+                return True
+            if self._transform_dirty and not self._sync.syncing:
+                self._ensure_transform(force=True)
                 self._refresh_curve_cache()
             self._update_overlay()
             return True
