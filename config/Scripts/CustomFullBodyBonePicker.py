@@ -2,9 +2,11 @@
 
 Provides interactive IK/FK selection, auxiliary effector controls, adaptive
 rig element resolution (including neck, fingers, toe base, and toe tips),
-global effector influence presets (Reach T/R, Pull, Pin T/R), and
-a lossless Walk-In-Place / Root Motion toggle synchronized between the picker
-toolbar and the native Character Controls window across MotionBuilder 2024-2027.
+per-foot Ankle <-> Toe IK Reach T/R toggle buttons (with Shift+Click dual-foot
+sync and auto-selection), global effector influence presets (Reach T/R, Pull,
+Pin T/R), and a lossless Walk-In-Place / Root Motion toggle synchronized between
+the picker toolbar and the native Character Controls window across
+MotionBuilder 2024-2027.
 """
 
 from pyfbsdk import *
@@ -85,6 +87,26 @@ INFLUENCE_PRESET_BOTTOM_MARGIN = 13.0
 INFLUENCE_PRESET_MAX_ROWS = 8
 INFLUENCE_PRESET_MATCH_EPSILON = 0.5
 INFLUENCE_PRESET_FULL_BODY_IDS = (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 13, 14, 15)
+FOOT_TOE_TOGGLE_SPECS = (
+    {
+        "side": "left",
+        "label": "Left",
+        "ankle_id": 1,
+        "toe_ids": (11, 33, 37, 32),
+        "center": (146.0, 366.0),
+    },
+    {
+        "side": "right",
+        "label": "Right",
+        "ankle_id": 2,
+        "toe_ids": (12, 39, 43, 38),
+        "center": (104.0, 366.0),
+    },
+)
+FOOT_TOE_TOGGLE_WIDTH = 16.0
+FOOT_TOE_TOGGLE_HEIGHT = 12.0
+FOOT_TOE_TOGGLE_HIT_PAD = 2.0
+FOOT_TOE_REACH_ACTIVE_THRESHOLD = 0.5
 WALK_IN_PLACE_PROPERTY_NAME = "MTM Walk In Place State"
 WALK_IN_PLACE_STATE_VERSION = 1
 CHARACTER_CONTROLS_WIP_CONTAINER_NAME = "mobu_tools_manager_character_controls_wip_container"
@@ -1707,6 +1729,41 @@ def restore_character_controls_keying_mode(character, mode):
             pass
 
 
+def select_models(character, models, additive=False):
+    if character is None:
+        return False
+    unique = unique_models(models)
+    if not unique:
+        return False
+    keying_mode = get_character_controls_keying_mode(character)
+    if keying_mode is None:
+        keying_mode = normalize_keying_mode(read_character_keying_mode(character))
+    if keying_mode is None:
+        try:
+            keying_mode = FBCharacterKeyingMode.kFBCharacterKeyingFullBody
+        except Exception:
+            pass
+    character_controls_visibility = capture_character_controls_visibility()
+    try:
+        if not additive:
+            clear_model_selection()
+        for model in unique:
+            try:
+                model.Transformable = True
+            except Exception:
+                pass
+            try:
+                model.Selected = True
+            except Exception:
+                pass
+        make_model_last_selected(unique[-1])
+        evaluate_scene()
+        restore_character_controls_keying_mode(character, keying_mode)
+    finally:
+        restore_character_controls_visibility(character_controls_visibility)
+    return True
+
+
 def select_items(items, additive=False):
     character = get_current_character()
     if character is None:
@@ -2851,6 +2908,200 @@ def influence_preset_dot_positions(presets, background_left, background_top):
         cursor += col_count
         col_index += 1
     return positions
+
+
+def foot_toe_toggle_spec_for_side(side):
+    normalized = str(side or "").strip().lower()
+    for spec in FOOT_TOE_TOGGLE_SPECS:
+        if spec.get("side") == normalized:
+            return spec
+    return None
+
+
+def foot_toe_toggle_rects(background_left, background_top):
+    half_w = float(FOOT_TOE_TOGGLE_WIDTH) * 0.5
+    half_h = float(FOOT_TOE_TOGGLE_HEIGHT) * 0.5
+    rects = []
+    for spec in FOOT_TOE_TOGGLE_SPECS:
+        cx, cy = spec["center"]
+        left = float(background_left) + float(cx) - half_w
+        top = float(background_top) + float(cy) - half_h
+        rects.append((spec, (left, top, float(FOOT_TOE_TOGGLE_WIDTH), float(FOOT_TOE_TOGGLE_HEIGHT))))
+    return rects
+
+
+def resolve_foot_toe_effector_models(character, side):
+    spec = foot_toe_toggle_spec_for_side(side)
+    if character is None or spec is None:
+        return None, None
+    ankle_model = get_character_toe_effector_model(character, spec["ankle_id"])
+    toe_model = None
+    for toe_id in spec["toe_ids"]:
+        candidate = get_character_toe_effector_model(character, toe_id)
+        if candidate is None:
+            continue
+        if ankle_model is not None and same_component(candidate, ankle_model):
+            continue
+        toe_model = candidate
+        break
+    return ankle_model, toe_model
+
+
+def _effector_reach_pair(model):
+    if model is None:
+        return 0.0, 0.0
+    reach_t_prop = find_property(model, "IK Reach Translation")
+    reach_r_prop = find_property(model, "IK Reach Rotation")
+    reach_t = clamp(property_float(reach_t_prop), 0.0, 100.0) if is_property_accessible(reach_t_prop) else 0.0
+    reach_r = clamp(property_float(reach_r_prop), 0.0, 100.0) if is_property_accessible(reach_r_prop) else 0.0
+    return reach_t, reach_r
+
+
+def foot_toe_ik_state(ankle_model, toe_model):
+    if ankle_model is None or toe_model is None:
+        return "unavailable"
+    ankle_t, ankle_r = _effector_reach_pair(ankle_model)
+    toe_t, toe_r = _effector_reach_pair(toe_model)
+    ankle_active = max(ankle_t, ankle_r) > float(FOOT_TOE_REACH_ACTIVE_THRESHOLD)
+    toe_active = max(toe_t, toe_r) > float(FOOT_TOE_REACH_ACTIVE_THRESHOLD)
+    if ankle_active and not toe_active:
+        return "foot"
+    if toe_active and not ankle_active:
+        return "toe"
+    if ankle_active and toe_active:
+        return "both"
+    return "none"
+
+
+def next_foot_toe_ik_target(ankle_model, toe_model):
+    state = foot_toe_ik_state(ankle_model, toe_model)
+    if state == "unavailable":
+        return None
+    if state == "foot":
+        return "toe"
+    if state == "toe":
+        return "foot"
+    if state == "both":
+        ankle_t, ankle_r = _effector_reach_pair(ankle_model)
+        toe_t, toe_r = _effector_reach_pair(toe_model)
+        if max(toe_t, toe_r) > max(ankle_t, ankle_r):
+            return "foot"
+        return "toe"
+    return "foot"
+
+
+def apply_foot_toe_ik_switch(character, side, both_feet=False):
+    empty_result = {"applied": False, "target": None, "sides": [], "selected_models": []}
+    if character is None:
+        return empty_result
+
+    clicked_spec = foot_toe_toggle_spec_for_side(side)
+    clicked_side = clicked_spec["side"] if clicked_spec is not None else "left"
+    ordered_sides = ("left", "right") if both_feet else (clicked_side,)
+
+    resolved = []
+    clicked_pair = None
+    for side_name in ordered_sides:
+        ankle_model, toe_model = resolve_foot_toe_effector_models(character, side_name)
+        if ankle_model is None or toe_model is None:
+            continue
+        pair = (side_name, ankle_model, toe_model)
+        resolved.append(pair)
+        if side_name == clicked_side:
+            clicked_pair = pair
+
+    if not resolved:
+        return empty_result
+
+    primary_pair = clicked_pair if clicked_pair is not None else resolved[0]
+    target_mode = next_foot_toe_ik_target(primary_pair[1], primary_pair[2])
+    if target_mode not in ("foot", "toe"):
+        return empty_result
+
+    ankle_value = 0.0 if target_mode == "toe" else 100.0
+    toe_value = 100.0 if target_mode == "toe" else 0.0
+
+    undo_manager = None
+    undo_transaction_open = False
+    try:
+        candidate_undo = FBUndoManager()
+        if (
+            candidate_undo is not None
+            and hasattr(candidate_undo, "TransactionBegin")
+            and hasattr(candidate_undo, "TransactionEnd")
+        ):
+            already_open = bool(
+                hasattr(candidate_undo, "TransactionIsOpen") and candidate_undo.TransactionIsOpen()
+            )
+            if not already_open:
+                candidate_undo.TransactionBegin("Switch Foot / Toe IK")
+                undo_manager = candidate_undo
+                undo_transaction_open = True
+    except Exception:
+        undo_manager = None
+        undo_transaction_open = False
+
+    scene = None
+    scene_transaction_open = False
+    if not undo_transaction_open:
+        try:
+            scene = FBSystem().Scene
+        except Exception:
+            scene = None
+        if scene is not None and hasattr(scene, "TransactionBegin") and hasattr(scene, "TransactionEnd"):
+            try:
+                scene.TransactionBegin("Switch Foot / Toe IK")
+                scene_transaction_open = True
+            except Exception:
+                scene_transaction_open = False
+
+    activated_models = []
+    applied_sides = []
+    try:
+        # Order pairs so the clicked side is last and becomes the primary
+        # last-selected manipulator target when switching both feet.
+        selection_ordered = [pair for pair in resolved if pair[0] != primary_pair[0]] + [primary_pair]
+        for side_name, ankle_model, toe_model in selection_ordered:
+            for prop_name in ("IK Reach Translation", "IK Reach Rotation"):
+                ankle_prop = find_property(ankle_model, prop_name)
+                if is_property_accessible(ankle_prop):
+                    if undo_manager is not None and hasattr(undo_manager, "TransactionAddProperty"):
+                        try:
+                            undo_manager.TransactionAddProperty(ankle_prop)
+                        except Exception:
+                            pass
+                    set_property_float(ankle_prop, ankle_value)
+                toe_prop = find_property(toe_model, prop_name)
+                if is_property_accessible(toe_prop):
+                    if undo_manager is not None and hasattr(undo_manager, "TransactionAddProperty"):
+                        try:
+                            undo_manager.TransactionAddProperty(toe_prop)
+                        except Exception:
+                            pass
+                    set_property_float(toe_prop, toe_value)
+            applied_sides.append(side_name)
+            activated_models.append(toe_model if target_mode == "toe" else ankle_model)
+
+        if not select_models(character, activated_models, additive=False):
+            evaluate_scene()
+    finally:
+        if undo_transaction_open:
+            try:
+                undo_manager.TransactionEnd()
+            except Exception:
+                pass
+        if scene_transaction_open:
+            try:
+                scene.TransactionEnd()
+            except Exception:
+                pass
+
+    return {
+        "applied": True,
+        "target": target_mode,
+        "sides": applied_sides,
+        "selected_models": activated_models,
+    }
 
 
 def selected_picker_models(character):
@@ -5143,6 +5394,8 @@ class FullBodyPickerWidget(QtWidgets.QWidget):
         self.active_influence_preset_id = None
         self.hover_influence_preset_id = None
         self.pressed_influence_preset_id = None
+        self.hover_foot_toe_side = None
+        self.pressed_foot_toe_side = None
         self.influence_preset_menu = None
         self.influence_preset_menu_actions = {}
         self.influence_preset_context_id = None
@@ -7660,6 +7913,7 @@ class FullBodyPickerWidget(QtWidgets.QWidget):
         else:
             painter.drawPixmap(target.toRect(), self.background_pixmap)
         self.draw_items(painter)
+        self.draw_foot_toe_toggles(painter)
         self.draw_influence_presets(painter)
         self.draw_box_selection(painter)
         painter.end()
@@ -8166,6 +8420,119 @@ class FullBodyPickerWidget(QtWidgets.QWidget):
                 painter.setPen(QtGui.QPen(QtGui.QColor(24, 24, 24), 1.0))
             painter.drawEllipse(center, radius, radius)
 
+    def foot_toe_toggle_button_rects(self):
+        return foot_toe_toggle_rects(
+            self.logical_background_left(),
+            self.logical_background_top(),
+        )
+
+    def foot_toe_toggle_hit_test(self, point):
+        pad = float(FOOT_TOE_TOGGLE_HIT_PAD)
+        for spec, (left, top, width, height) in self.foot_toe_toggle_button_rects():
+            rect = QtCore.QRectF(left - pad, top - pad, width + pad * 2.0, height + pad * 2.0)
+            if rect.contains(point):
+                return spec
+        return None
+
+    def foot_toe_toggle_tooltip(self, spec, character=None):
+        if spec is None:
+            return ""
+        if character is None:
+            character = get_current_character()
+        label = spec.get("label", "")
+        ankle_model, toe_model = resolve_foot_toe_effector_models(character, spec.get("side"))
+        state = foot_toe_ik_state(ankle_model, toe_model)
+        if state == "unavailable":
+            return "%s Foot / Toe IK toggle (unavailable on current rig)" % label
+        target = next_foot_toe_ik_target(ankle_model, toe_model)
+        target_label = "Toe IK" if target == "toe" else "Foot IK"
+        state_labels = {
+            "foot": "Foot IK active",
+            "toe": "Toe IK active",
+            "both": "Foot + Toe IK active",
+            "none": "Foot & Toe IK off",
+        }
+        return "%s %s -> Switch to %s (Shift+Click: Both)" % (
+            label,
+            state_labels.get(state, "Foot / Toe IK"),
+            target_label,
+        )
+
+    def toggle_foot_toe_ik(self, side, both_feet=False):
+        character = get_current_character()
+        if character is None:
+            return False
+        try:
+            result = apply_foot_toe_ik_switch(character, side, both_feet=both_feet)
+            applied = bool(result.get("applied"))
+        except Exception:
+            FBMessageBox(TOOL_NAME, traceback.format_exc(), "OK")
+            return False
+        self.refresh_bake_ui()
+        self.refresh_toolbar_ui()
+        self.refresh_slider_ui()
+        self.update()
+        return applied
+
+    def draw_foot_toe_toggles(self, painter):
+        character = get_current_character()
+        for spec, (left, top, width, height) in self.foot_toe_toggle_button_rects():
+            side = spec.get("side")
+            ankle_model, toe_model = resolve_foot_toe_effector_models(character, side)
+            state = foot_toe_ik_state(ankle_model, toe_model)
+            available = state != "unavailable"
+            is_hovered = available and side == self.hover_foot_toe_side
+            is_pressed = available and side == self.pressed_foot_toe_side
+            rect = QtCore.QRectF(left, top, width, height)
+
+            if not available:
+                fill_color = QtGui.QColor(32, 32, 32, 70)
+                border_color = QtGui.QColor(72, 72, 72, 70)
+                arrow_color = QtGui.QColor(135, 135, 135, 70)
+                border_width = 0.9
+            elif is_pressed:
+                fill_color = QtGui.QColor(26, 46, 68)
+                border_color = QtGui.QColor(70, 232, 248)
+                arrow_color = QtGui.QColor(235, 248, 255)
+                border_width = 1.3
+            elif state == "toe":
+                fill_color = QtGui.QColor(38, 70, 102)
+                border_color = QtGui.QColor(70, 232, 248) if is_hovered else QtGui.QColor(56, 156, 255)
+                arrow_color = QtGui.QColor(245, 252, 255) if is_hovered else QtGui.QColor(180, 224, 255)
+                border_width = 1.4 if is_hovered else 1.25
+            elif state == "foot":
+                fill_color = QtGui.QColor(52, 60, 68) if is_hovered else QtGui.QColor(44, 50, 56)
+                border_color = QtGui.QColor(70, 232, 248) if is_hovered else QtGui.QColor(132, 146, 160)
+                arrow_color = QtGui.QColor(245, 252, 255) if is_hovered else QtGui.QColor(222, 226, 232)
+                border_width = 1.4 if is_hovered else 1.0
+            else:
+                fill_color = QtGui.QColor(48, 48, 48) if is_hovered else QtGui.QColor(36, 36, 36)
+                border_color = QtGui.QColor(70, 232, 248) if is_hovered else QtGui.QColor(88, 88, 88)
+                arrow_color = QtGui.QColor(235, 245, 250) if is_hovered else QtGui.QColor(160, 160, 160)
+                border_width = 1.3 if is_hovered else 0.95
+
+            painter.setBrush(fill_color)
+            painter.setPen(QtGui.QPen(border_color, border_width))
+            painter.drawRoundedRect(rect, 3.5, 3.5)
+
+            cx = rect.center().x()
+            cy = rect.center().y()
+            arrow_pen = QtGui.QPen(arrow_color, 1.15, QtCore.Qt.SolidLine, QtCore.Qt.RoundCap, QtCore.Qt.RoundJoin)
+            painter.setPen(arrow_pen)
+            painter.setBrush(QtCore.Qt.NoBrush)
+
+            # Top right-pointing arrow (Foot -> Toe)
+            y_top = cy - 2.1
+            painter.drawLine(QtCore.QPointF(cx - 4.0, y_top), QtCore.QPointF(cx + 3.8, y_top))
+            painter.drawLine(QtCore.QPointF(cx + 1.8, y_top - 1.7), QtCore.QPointF(cx + 3.8, y_top))
+            painter.drawLine(QtCore.QPointF(cx + 1.8, y_top + 1.7), QtCore.QPointF(cx + 3.8, y_top))
+
+            # Bottom left-pointing arrow (Toe -> Foot)
+            y_bot = cy + 2.1
+            painter.drawLine(QtCore.QPointF(cx + 4.0, y_bot), QtCore.QPointF(cx - 3.8, y_bot))
+            painter.drawLine(QtCore.QPointF(cx - 1.8, y_bot - 1.7), QtCore.QPointF(cx - 3.8, y_bot))
+            painter.drawLine(QtCore.QPointF(cx - 1.8, y_bot + 1.7), QtCore.QPointF(cx - 3.8, y_bot))
+
     def shift_pressed(self, event=None):
         try:
             if event is not None and event.modifiers() & QtCore.Qt.ShiftModifier:
@@ -8197,13 +8564,20 @@ class FullBodyPickerWidget(QtWidgets.QWidget):
                     self.box_selecting = True
                     self.hover_item = None
                     self.hover_influence_preset_id = None
+                    self.hover_foot_toe_side = None
                 self.update()
                 return
-        preset = self.influence_preset_hit_test(point) if self.point_in_bone_ui(point) else None
+        in_bone_ui = self.point_in_bone_ui(point)
+        preset = self.influence_preset_hit_test(point) if in_bone_ui else None
         if preset is not None:
             preset_id = preset.get("id")
-            if self.hover_influence_preset_id != preset_id or self.hover_item is not None:
+            if (
+                self.hover_influence_preset_id != preset_id
+                or self.hover_foot_toe_side is not None
+                or self.hover_item is not None
+            ):
                 self.hover_influence_preset_id = preset_id
+                self.hover_foot_toe_side = None
                 self.hover_item = None
                 self.update()
             try:
@@ -8215,9 +8589,31 @@ class FullBodyPickerWidget(QtWidgets.QWidget):
             except Exception:
                 pass
             return
+        foot_toe_spec = self.foot_toe_toggle_hit_test(point) if in_bone_ui else None
+        if foot_toe_spec is not None:
+            side = foot_toe_spec.get("side")
+            if (
+                self.hover_foot_toe_side != side
+                or self.hover_influence_preset_id is not None
+                or self.hover_item is not None
+            ):
+                self.hover_foot_toe_side = side
+                self.hover_influence_preset_id = None
+                self.hover_item = None
+                self.update()
+            try:
+                QtWidgets.QToolTip.showText(
+                    self.slider_popup_global_point(event),
+                    self.foot_toe_toggle_tooltip(foot_toe_spec),
+                    self,
+                )
+            except Exception:
+                pass
+            return
         changed = False
-        if self.hover_influence_preset_id is not None:
+        if self.hover_influence_preset_id is not None or self.hover_foot_toe_side is not None:
             self.hover_influence_preset_id = None
+            self.hover_foot_toe_side = None
             changed = True
             try:
                 QtWidgets.QToolTip.hideText()
@@ -8232,8 +8628,9 @@ class FullBodyPickerWidget(QtWidgets.QWidget):
 
     def leaveEvent(self, event):
         self.hover_item = None
-        if self.hover_influence_preset_id is not None:
+        if self.hover_influence_preset_id is not None or self.hover_foot_toe_side is not None:
             self.hover_influence_preset_id = None
+            self.hover_foot_toe_side = None
             try:
                 QtWidgets.QToolTip.hideText()
             except Exception:
@@ -8243,6 +8640,9 @@ class FullBodyPickerWidget(QtWidgets.QWidget):
     def mousePressEvent(self, event):
         point = self.event_point(event)
         if event.button() == QtCore.Qt.MiddleButton:
+            if self.point_in_bone_ui(point) and self.foot_toe_toggle_hit_test(point) is not None:
+                event.accept()
+                return
             item = self.hit_test(point) if self.point_in_bone_ui(point) else None
             if item is not None and item.get("kind") == "ik":
                 try:
@@ -8261,6 +8661,9 @@ class FullBodyPickerWidget(QtWidgets.QWidget):
                     event.accept()
                 except Exception:
                     FBMessageBox(TOOL_NAME, traceback.format_exc(), "OK")
+                return
+            if self.point_in_bone_ui(point) and self.foot_toe_toggle_hit_test(point) is not None:
+                event.accept()
                 return
             item = self.hit_test(point) if self.point_in_bone_ui(point) else None
             if item is not None and item.get("kind") in ("ik", "aux_effector", "aux_pivot"):
@@ -8294,6 +8697,15 @@ class FullBodyPickerWidget(QtWidgets.QWidget):
             self.pressed_influence_preset_id = preset.get("id")
             event.accept()
             return
+        foot_toe_spec = self.foot_toe_toggle_hit_test(point)
+        if foot_toe_spec is not None:
+            self.close_effector_slider_popup()
+            if self.influence_preset_menu is not None and self.influence_preset_menu.isVisible():
+                self.influence_preset_menu.hide()
+            self.pressed_foot_toe_side = foot_toe_spec.get("side")
+            self.update()
+            event.accept()
+            return
         press_item = self.hit_test(point)
         if press_item is None:
             self.close_effector_slider_popup()
@@ -8310,6 +8722,16 @@ class FullBodyPickerWidget(QtWidgets.QWidget):
             released_preset = self.influence_preset_hit_test(self.event_point(event))
             if released_preset is not None and released_preset.get("id") == pressed_id:
                 self.apply_influence_preset_by_id(pressed_id)
+            event.accept()
+            return
+        if event.button() == QtCore.Qt.LeftButton and self.pressed_foot_toe_side is not None:
+            pressed_side = self.pressed_foot_toe_side
+            self.pressed_foot_toe_side = None
+            released_spec = self.foot_toe_toggle_hit_test(self.event_point(event))
+            if released_spec is not None and released_spec.get("side") == pressed_side:
+                self.toggle_foot_toe_ik(pressed_side, both_feet=self.shift_pressed(event))
+            else:
+                self.update()
             event.accept()
             return
         if event.button() != QtCore.Qt.LeftButton or self.drag_start is None:

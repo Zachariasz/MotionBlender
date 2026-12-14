@@ -573,6 +573,8 @@ The picker toolbar includes a lossless **Walk-In-Place / Root Motion** toggle bu
 
 The bottom-right corner of the picker canvas renders a minimalist vertical column of global **Effector Influence Preset** dots (3 defaults: **Feet & Hips**, **Full Body IK**, and **All 0% (FK)**), stored across scenes in `<UserConfigPath>/MotionBuilderToolsManager/full_body_picker_influence_presets.json`. Left-clicking a dot applies its `IK Reach Translation`, `IK Reach Rotation`, `IK Pull`, `Pin T`, and `Pin R` values across all default IK effectors inside a single undo transaction and highlights the matching dot with a blue outer ring; right-clicking any dot opens a context menu with **Save to this one**, **Add Preset**, **Rename...**, and **Delete** (guarded so at least one preset remains).
 
+Beside each foot (symmetrically flanking the bottom-center Reference effector), two compact **Foot ↔ Toe IK** toggle buttons switch `IK Reach Translation` and `IK Reach Rotation` (`100% ↔ 0%`) between **Ankle** (`1`/`2`) and **Toe Base** (`11`/`12`, falling back to Toe Tip `33`/`39` when Toe Base is absent) inside a single undo transaction, preserving `IK Pull`, pinning, and the active Character Controls keying mode while automatically selecting the newly activated effector. `Shift+Click` on either button switches and selects both feet simultaneously, synchronizing them to the clicked side's next target state.
+
 ### Fast Render (video)
 
 **Fast Render** (`animation.render_side_front`, implemented in `features/render_two_cameras.py`)

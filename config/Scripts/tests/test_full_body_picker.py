@@ -2853,6 +2853,328 @@ class FullBodyPickerTests(unittest.TestCase):
             self.assertFalse(del_fn(canvas, "preset_1"))
             self.assertEqual(len(canvas.influence_presets), 1)
 
+    def _build_foot_toe_toggle_namespace(self, fake_system=None, fake_undo_manager=None):
+        eval_calls = []
+        selected_calls = []
+        last_selected = []
+        restored_keying = []
+
+        class _FakeEffectorSetID(object):
+            FBEffectorSetDefault = 0
+
+        ns = {
+            "FOOT_TOE_TOGGLE_SPECS": (
+                {
+                    "side": "left",
+                    "label": "Left",
+                    "ankle_id": 1,
+                    "toe_ids": (11, 33, 37, 32),
+                    "center": (146.0, 366.0),
+                },
+                {
+                    "side": "right",
+                    "label": "Right",
+                    "ankle_id": 2,
+                    "toe_ids": (12, 39, 43, 38),
+                    "center": (104.0, 366.0),
+                },
+            ),
+            "FOOT_TOE_TOGGLE_WIDTH": 16.0,
+            "FOOT_TOE_TOGGLE_HEIGHT": 12.0,
+            "FOOT_TOE_TOGGLE_HIT_PAD": 2.0,
+            "FOOT_TOE_REACH_ACTIVE_THRESHOLD": 0.5,
+            "FBEffectorSetID": _FakeEffectorSetID,
+            "FBUndoManager": lambda: fake_undo_manager,
+            "FBSystem": lambda: fake_system if fake_system is not None else types.SimpleNamespace(Scene=None),
+            "effector_id_from_int": lambda v: int(v),
+            "same_component": lambda a, b: a is b,
+            "unique_models": lambda models: list(dict.fromkeys([m for m in models if m is not None])),
+            "get_character_controls_keying_mode": lambda character: "full_body",
+            "normalize_keying_mode": lambda mode: mode,
+            "read_character_keying_mode": lambda character: "full_body",
+            "capture_character_controls_visibility": lambda: False,
+            "restore_character_controls_visibility": lambda vis: None,
+            "restore_character_controls_keying_mode": lambda character, mode: restored_keying.append(mode),
+            "clear_model_selection": lambda: selected_calls.append("clear"),
+            "make_model_last_selected": lambda model: last_selected.append(model),
+            "evaluate_scene": lambda: eval_calls.append(True),
+        }
+        _load_functions(
+            PICKER_PATH,
+            (
+                "clamp",
+                "find_property",
+                "is_property_accessible",
+                "property_range",
+                "property_float",
+                "set_property_float",
+                "get_character_toe_effector_model",
+                "select_models",
+                "foot_toe_toggle_spec_for_side",
+                "foot_toe_toggle_rects",
+                "resolve_foot_toe_effector_models",
+                "_effector_reach_pair",
+                "foot_toe_ik_state",
+                "next_foot_toe_ik_target",
+                "apply_foot_toe_ik_switch",
+                "distance_to_segment",
+            ),
+            ns,
+        )
+        return ns, eval_calls, selected_calls, last_selected, restored_keying
+
+    def _make_fake_foot_toe_rig(self, include_left_toe_base=True, include_right_toe_base=True, include_toe_tips=True):
+        class _FakeProp(object):
+            def __init__(self, name, value=0.0):
+                self._name = name
+                self._value = float(value)
+
+            def GetName(self):
+                return self._name
+
+            def GetMin(self):
+                return 0.0
+
+            def GetMax(self):
+                return 100.0
+
+            @property
+            def Data(self):
+                return self._value
+
+            @Data.setter
+            def Data(self, value):
+                self._value = float(value)
+
+        class _FakePropList(list):
+            def Find(self, name):
+                for prop in self:
+                    if prop.GetName() == name:
+                        return prop
+                return None
+
+        class _FakeEffectorModel(object):
+            def __init__(self, name, reach_t=0.0, reach_r=0.0, pull=0.0):
+                self.Name = name
+                self.Selected = False
+                self.Transformable = False
+                self.PropertyList = _FakePropList([
+                    _FakeProp("IK Reach Translation", reach_t),
+                    _FakeProp("IK Reach Rotation", reach_r),
+                    _FakeProp("IK Pull", pull),
+                ])
+
+        class _FakeCharacterRig(object):
+            def __init__(self, models_by_id):
+                self.models_by_id = dict(models_by_id)
+                self.pin_t = {}
+                self.pin_r = {}
+
+            def GetEffectorModel(self, effector_id, set_id=0):
+                return self.models_by_id.get(int(effector_id))
+
+            def IsTranslationPin(self, effector_id):
+                return bool(self.pin_t.get(int(effector_id), False))
+
+            def IsRotationPin(self, effector_id):
+                return bool(self.pin_r.get(int(effector_id), False))
+
+        models = {
+            1: _FakeEffectorModel("LeftAnkle", reach_t=100.0, reach_r=100.0, pull=25.0),
+            2: _FakeEffectorModel("RightAnkle", reach_t=100.0, reach_r=100.0, pull=40.0),
+        }
+        if include_left_toe_base:
+            models[11] = _FakeEffectorModel("LeftToeBase", reach_t=0.0, reach_r=0.0, pull=10.0)
+        if include_right_toe_base:
+            models[12] = _FakeEffectorModel("RightToeBase", reach_t=0.0, reach_r=0.0, pull=15.0)
+        if include_toe_tips:
+            models[33] = _FakeEffectorModel("LeftToeTip", reach_t=0.0, reach_r=0.0, pull=5.0)
+            models[39] = _FakeEffectorModel("RightToeTip", reach_t=0.0, reach_r=0.0, pull=5.0)
+        rig = _FakeCharacterRig(models)
+        rig.pin_t[1] = True
+        rig.pin_r[11] = True
+        return rig, models
+
+    def test_foot_toe_toggle_switches_ankle_and_toe_reach_and_selects_active(self):
+        tx_events = []
+
+        class _FakeUndoManager(object):
+            def __init__(self):
+                self._open = False
+
+            def TransactionIsOpen(self):
+                return self._open
+
+            def TransactionBegin(self, label):
+                self._open = True
+                tx_events.append(("begin", label))
+
+            def TransactionAddProperty(self, prop):
+                tx_events.append(("prop", prop.GetName()))
+
+            def TransactionEnd(self):
+                self._open = False
+                tx_events.append(("end",))
+
+        ns, eval_calls, selected_calls, last_selected, restored_keying = self._build_foot_toe_toggle_namespace(
+            fake_undo_manager=_FakeUndoManager()
+        )
+        rig, models = self._make_fake_foot_toe_rig()
+
+        # First click on Left: Foot (100/100) -> Toe (100/100)
+        res1 = ns["apply_foot_toe_ik_switch"](rig, "left", both_feet=False)
+        self.assertTrue(res1["applied"])
+        self.assertEqual(res1["target"], "toe")
+        self.assertEqual(res1["sides"], ["left"])
+        self.assertEqual(
+            tx_events,
+            [
+                ("begin", "Switch Foot / Toe IK"),
+                ("prop", "IK Reach Translation"),
+                ("prop", "IK Reach Translation"),
+                ("prop", "IK Reach Rotation"),
+                ("prop", "IK Reach Rotation"),
+                ("end",),
+            ],
+        )
+        self.assertEqual(models[1].PropertyList.Find("IK Reach Translation").Data, 0.0)
+        self.assertEqual(models[1].PropertyList.Find("IK Reach Rotation").Data, 0.0)
+        self.assertEqual(models[11].PropertyList.Find("IK Reach Translation").Data, 100.0)
+        self.assertEqual(models[11].PropertyList.Find("IK Reach Rotation").Data, 100.0)
+        # Right foot, Pull, and Pins remain untouched
+        self.assertEqual(models[2].PropertyList.Find("IK Reach Translation").Data, 100.0)
+        self.assertEqual(models[12].PropertyList.Find("IK Reach Translation").Data, 0.0)
+        self.assertEqual(models[1].PropertyList.Find("IK Pull").Data, 25.0)
+        self.assertEqual(models[11].PropertyList.Find("IK Pull").Data, 10.0)
+        self.assertTrue(rig.IsTranslationPin(1))
+        self.assertTrue(rig.IsRotationPin(11))
+        # Newly active LeftToeBase selected and keying mode restored
+        self.assertTrue(models[11].Selected)
+        self.assertTrue(models[11].Transformable)
+        self.assertEqual(last_selected[-1], models[11])
+        self.assertEqual(restored_keying, ["full_body"])
+        self.assertEqual(len(eval_calls), 1)
+        self.assertEqual(selected_calls, ["clear"])
+
+        # Second click on Left: Toe (100/100) -> Foot (100/100)
+        res2 = ns["apply_foot_toe_ik_switch"](rig, "left", both_feet=False)
+        self.assertTrue(res2["applied"])
+        self.assertEqual(res2["target"], "foot")
+        self.assertEqual(models[1].PropertyList.Find("IK Reach Translation").Data, 100.0)
+        self.assertEqual(models[1].PropertyList.Find("IK Reach Rotation").Data, 100.0)
+        self.assertEqual(models[11].PropertyList.Find("IK Reach Translation").Data, 0.0)
+        self.assertEqual(models[11].PropertyList.Find("IK Reach Rotation").Data, 0.0)
+        self.assertTrue(models[1].Selected)
+        self.assertEqual(last_selected[-1], models[1])
+
+    def test_foot_toe_toggle_shift_click_syncs_both_feet_and_selects_both(self):
+        ns, _, _, last_selected, _ = self._build_foot_toe_toggle_namespace()
+        rig, models = self._make_fake_foot_toe_rig()
+
+        # Put feet out of sync: Left on Foot IK, Right on Toe IK
+        models[2].PropertyList.Find("IK Reach Translation").Data = 0.0
+        models[2].PropertyList.Find("IK Reach Rotation").Data = 0.0
+        models[12].PropertyList.Find("IK Reach Translation").Data = 100.0
+        models[12].PropertyList.Find("IK Reach Rotation").Data = 100.0
+
+        # Shift+Click on Left (Foot active) -> syncs BOTH feet to Toe IK and selects both
+        res = ns["apply_foot_toe_ik_switch"](rig, "left", both_feet=True)
+        self.assertTrue(res["applied"])
+        self.assertEqual(res["target"], "toe")
+        self.assertEqual(set(res["sides"]), {"left", "right"})
+        for ankle_id, toe_id in ((1, 11), (2, 12)):
+            self.assertEqual(models[ankle_id].PropertyList.Find("IK Reach Translation").Data, 0.0)
+            self.assertEqual(models[ankle_id].PropertyList.Find("IK Reach Rotation").Data, 0.0)
+            self.assertEqual(models[toe_id].PropertyList.Find("IK Reach Translation").Data, 100.0)
+            self.assertEqual(models[toe_id].PropertyList.Find("IK Reach Rotation").Data, 100.0)
+        self.assertTrue(models[11].Selected)
+        self.assertTrue(models[12].Selected)
+        # Clicked side (left) becomes last-selected primary manipulator target
+        self.assertEqual(last_selected[-1], models[11])
+
+    def test_foot_toe_toggle_falls_back_to_toe_tip_when_toe_base_missing(self):
+        ns, _, _, last_selected, _ = self._build_foot_toe_toggle_namespace()
+        rig, models = self._make_fake_foot_toe_rig(
+            include_left_toe_base=False,
+            include_right_toe_base=False,
+            include_toe_tips=True,
+        )
+
+        res = ns["apply_foot_toe_ik_switch"](rig, "right", both_feet=False)
+        self.assertTrue(res["applied"])
+        self.assertEqual(res["target"], "toe")
+        self.assertEqual(models[2].PropertyList.Find("IK Reach Translation").Data, 0.0)
+        self.assertEqual(models[2].PropertyList.Find("IK Reach Rotation").Data, 0.0)
+        self.assertEqual(models[39].PropertyList.Find("IK Reach Translation").Data, 100.0)
+        self.assertEqual(models[39].PropertyList.Find("IK Reach Rotation").Data, 100.0)
+        self.assertEqual(last_selected[-1], models[39])
+
+    def test_foot_toe_toggle_handles_mixed_and_fk_states_deterministically(self):
+        ns, _, _, _, _ = self._build_foot_toe_toggle_namespace()
+        rig, models = self._make_fake_foot_toe_rig()
+
+        # Both 0% (FK) -> activates Foot IK
+        models[1].PropertyList.Find("IK Reach Translation").Data = 0.0
+        models[1].PropertyList.Find("IK Reach Rotation").Data = 0.0
+        self.assertEqual(ns["foot_toe_ik_state"](models[1], models[11]), "none")
+        self.assertEqual(ns["next_foot_toe_ik_target"](models[1], models[11]), "foot")
+
+        # Both 100% -> switches to Toe IK
+        models[1].PropertyList.Find("IK Reach Translation").Data = 100.0
+        models[11].PropertyList.Find("IK Reach Translation").Data = 100.0
+        self.assertEqual(ns["foot_toe_ik_state"](models[1], models[11]), "both")
+        self.assertEqual(ns["next_foot_toe_ik_target"](models[1], models[11]), "toe")
+
+        # Both > 0 with Toe stronger -> switches to Foot IK
+        models[1].PropertyList.Find("IK Reach Translation").Data = 20.0
+        models[1].PropertyList.Find("IK Reach Rotation").Data = 20.0
+        models[11].PropertyList.Find("IK Reach Translation").Data = 80.0
+        self.assertEqual(ns["next_foot_toe_ik_target"](models[1], models[11]), "foot")
+
+    def test_foot_toe_toggle_unavailable_rig_is_safe_noop(self):
+        ns, eval_calls, selected_calls, _, _ = self._build_foot_toe_toggle_namespace()
+        rig, _ = self._make_fake_foot_toe_rig(
+            include_left_toe_base=False,
+            include_right_toe_base=False,
+            include_toe_tips=False,
+        )
+
+        self.assertFalse(ns["apply_foot_toe_ik_switch"](None, "left")["applied"])
+        self.assertFalse(ns["apply_foot_toe_ik_switch"](rig, "left", both_feet=True)["applied"])
+        self.assertEqual(eval_calls, [])
+        self.assertEqual(selected_calls, [])
+
+    def test_foot_toe_toggle_layout_clears_foot_effectors_and_reference(self):
+        ns, _, _, _, _ = self._build_foot_toe_toggle_namespace()
+        rects = ns["foot_toe_toggle_rects"](0.0, 0.0)
+        self.assertEqual(len(rects), 2)
+
+        reference = (125.0, 360.0)
+        ankles = {"left": (152.0, 338.0), "right": (98.0, 338.0)}
+        toes = {"left": (173.0, 367.0), "right": (77.0, 367.0)}
+        fk_feet = {
+            "left": ((152.0, 338.0), (173.0, 367.0)),
+            "right": ((98.0, 338.0), (77.0, 367.0)),
+        }
+
+        for spec, (left, top, width, height) in rects:
+            side = spec["side"]
+            cx = left + width * 0.5
+            cy = top + height * 0.5
+            # Symmetric around x=125 and within canvas bounds
+            self.assertGreaterEqual(left, 0.0)
+            self.assertLessEqual(left + width, 250.0)
+            self.assertLessEqual(top + height, 380.0)
+            # Clear of Reference, Ankle, Toe Base, and FK Foot segment
+            ref_dist = ((cx - reference[0]) ** 2 + (cy - reference[1]) ** 2) ** 0.5
+            ankle_dist = ((cx - ankles[side][0]) ** 2 + (cy - ankles[side][1]) ** 2) ** 0.5
+            toe_dist = ((cx - toes[side][0]) ** 2 + (cy - toes[side][1]) ** 2) ** 0.5
+            fk_dist = ns["distance_to_segment"](cx, cy, fk_feet[side][0], fk_feet[side][1])
+            self.assertGreater(ref_dist, 18.0)
+            self.assertGreater(ankle_dist, 24.0)
+            self.assertGreater(toe_dist, 24.0)
+            self.assertGreater(fk_dist, 16.0)
+
 
 if __name__ == "__main__":
     unittest.main()
