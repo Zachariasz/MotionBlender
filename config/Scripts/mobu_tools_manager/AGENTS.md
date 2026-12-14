@@ -134,6 +134,12 @@ Read the transform/FCurve migration standard before changing these semantics.
 - Use the runtime's existing `QApplication` and shared event observer.
 - Identify native controls by exact signatures and treat them as volatile.
 - Parent one owned container to a stable pane, never to a native toolbar row.
+- Never call `QWidget.winId()` on MotionBuilder alien child widgets (especially
+  `QOpenGLWidget` panes such as `ViewerWithRightBar`, `FCurve`, or `TimeCursor`);
+  calling `winId()` forces `WA_NativeWindow` promotion up the parent chain and
+  permanently breaks sibling `QOpenGLWidget` overlay/marquee rendering (such as
+  the FCurves selection box) for the lifetime of `Mainboard`. Read only
+  `widget.window().internalWinId()` on the already-native top-level window.
 - Manager-owned toolbar buttons that invoke commands must use Qt `NoFocus`
   unless keyboard focus is an explicit, tested part of their design. This keeps
   Return/Enter in MotionBuilder's active context instead of replaying a prior

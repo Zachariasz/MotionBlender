@@ -64,6 +64,7 @@ from .trajectory import (
     _tangent_mode_enum,
     current_local_time_ticks,
     local_cursor_in_rect,
+    valid_widget,
 )
 
 
@@ -922,6 +923,7 @@ class FootPinController(MotionPathBrushBase):
     handles_wheel = False
     wheel_requires_shift = False
     wheel_exclusive = False
+    claim_blank_cursor = False
     operation_name = "viewer_foot_pin"
     undo_label = "3D Foot Pin"
     palette = FOOT_PIN_PALETTE
@@ -965,6 +967,9 @@ class FootPinController(MotionPathBrushBase):
         self._drag_start_pin_xz = None
         self._drag_start_floor_y = None
         self._timeline_overlay = None
+        self._external_drag_active = False
+        self._external_drag_button = None
+        self._brush_circle_visible = False
 
         # Axis-constrained precision move (X/Z slide, Y = manual Floor Y)
         self._axis_move_axis = None
@@ -1032,6 +1037,79 @@ class FootPinController(MotionPathBrushBase):
             }
         )
 
+    def _surface_is_visible(self):
+        if self.surface is None or not valid_widget(self.surface):
+            return True
+        is_vis = getattr(self.surface, "isVisible", None)
+        if callable(is_vis):
+            try:
+                return bool(is_vis())
+            except Exception:
+                return True
+        return True
+
+    def _cursor_in_viewer(self, cursor):
+        if not self._surface_is_visible() or self._overlay_rect is None:
+            return False
+        if cursor is None:
+            return True
+        rx, ry, rw, rh = (
+            float(self._overlay_rect[0]),
+            float(self._overlay_rect[1]),
+            float(self._overlay_rect[2]),
+            float(self._overlay_rect[3]),
+        )
+        if rw <= 0.0 or rh <= 0.0:
+            return False
+        cx, cy = float(cursor[0]), float(cursor[1])
+        return rx <= cx <= (rx + rw) and ry <= cy <= (ry + rh)
+
+    def _cursor_in_timeline(self, cursor):
+        if cursor is None or self._timeline_overlay is None:
+            return False
+        try:
+            return bool(self._timeline_overlay.contains_global_point(cursor))
+        except Exception:
+            return False
+
+    @staticmethod
+    def _is_external_context(payload):
+        return bool(
+            payload.get("popup_or_modal")
+            or payload.get("outside_surface_window")
+        )
+
+    def native_wheel_scope_rects(self):
+        if self._is_stroking():
+            return None
+        if not self._surface_is_visible() or self._overlay_rect is None:
+            return ()
+        return (tuple(int(v) for v in self._overlay_rect),)
+
+    def _on_overlay_rect_changed(self):
+        self._sync_wheel_ownership()
+
+    def _on_surface_visibility_changed(self, visible):
+        if not visible and self._overlay is not None:
+            try:
+                self._overlay.hide()
+            except Exception:
+                pass
+        self._sync_wheel_ownership()
+
+    def _on_ui_event(self, watched, event):
+        super(FootPinController, self)._on_ui_event(watched, event)
+        if not self.active or self._is_stroking():
+            return False
+        try:
+            etype = event.type()
+            ename = str(getattr(etype, "name", etype))
+        except Exception:
+            return False
+        if ename in ("Wheel", "MouseButtonRelease"):
+            self._schedule_projection_refresh(45)
+        return False
+
     def _sync_wheel_ownership(self):
         if self.staged:
             self.handles_wheel = True
@@ -1084,6 +1162,8 @@ class FootPinController(MotionPathBrushBase):
             self._cancel_range_settle_timer()
             self._dragging_timeline_handle = None
             self._hovered_timeline_handle = None
+            self._external_drag_active = False
+            self._external_drag_button = None
             self._clear_axis_move_state()
             self.handles_wheel = False
             self.wheel_requires_shift = False
@@ -1178,6 +1258,9 @@ class FootPinController(MotionPathBrushBase):
         self._drag_start_hit_xz = None
         self._drag_start_pin_xz = None
         self._drag_start_floor_y = None
+        self._external_drag_active = False
+        self._external_drag_button = None
+        self._brush_circle_visible = False
         self._clear_axis_move_state()
         self._ghost_screen_points = {}
 
@@ -1962,6 +2045,12 @@ class FootPinController(MotionPathBrushBase):
         self._update_timeline_overlay()
         if self._overlay is None or self._overlay_rect is None:
             return
+        if not self._surface_is_visible():
+            try:
+                self._overlay.hide()
+            except Exception:
+                pass
+            return
         local_x, local_y = local_cursor_in_rect(
             self._cursor_global,
             self._overlay_rect,
@@ -2069,7 +2158,10 @@ class FootPinController(MotionPathBrushBase):
         if self._axis_move_axis is not None:
             status["axis"] = self._axis_move_axis
             status["axis_line"] = axis_line
-        if self.mode == "brush":
+        self._brush_circle_visible = False
+        if self.mode == "brush" and (
+            self.painting or self._cursor_in_viewer(self._cursor_global)
+        ):
             color = PAINT_COLOR if self.painting else HOVER_COLOR
             status["brush_circle"] = (
                 float(local_x),
@@ -2077,6 +2169,7 @@ class FootPinController(MotionPathBrushBase):
                 float(self.radius_px),
                 color,
             )
+            self._brush_circle_visible = True
 
         self._overlay.update(status)
         if not self._overlay.widget.isVisible():
@@ -2088,24 +2181,78 @@ class FootPinController(MotionPathBrushBase):
         if self._axis_move_axis is not None or self._dragging_timeline_handle is not None:
             return False
         event_type = payload.get("type")
-        if (
-            self.mode == "click_range"
-            and self.staged
-            and not self._is_stroking()
-            and self._timeline_overlay is not None
-            and event_type in ("mouse_press", "mouse_move", "mouse_release")
-        ):
-            cursor = payload.get("cursor")
-            if cursor is not None:
-                if self._timeline_overlay.hit_test_handle(cursor) is not None:
-                    return False
-                if (
-                    event_type == "mouse_press"
-                    and payload.get("button") == "left"
-                    and self._timeline_overlay.contains_global_point(cursor)
-                ):
+        button = payload.get("button")
+        cursor = payload.get("cursor")
+        if cursor is None:
+            cursor = self._cursor_global
+
+        if self.pending_right_exit and event_type == "mouse_release" and button == "right":
+            return False
+
+        if self._is_stroking():
+            return False
+
+        if self._external_drag_active:
+            if event_type == "mouse_press":
+                self._external_drag_active = False
+                self._external_drag_button = None
+            elif event_type == "mouse_move":
+                if payload.get("any_button_down") is False:
+                    self._external_drag_active = False
+                    self._external_drag_button = None
+                else:
                     return True
+            elif event_type == "mouse_release":
+                if (
+                    self._external_drag_button is None
+                    or button == self._external_drag_button
+                ):
+                    self._external_drag_active = False
+                    self._external_drag_button = None
+                    self._schedule_projection_refresh(40)
+                return True
+            elif event_type == "context_menu":
+                return True
+
+        external_ctx = self._is_external_context(payload)
+        in_viewer = (not external_ctx) and self._cursor_in_viewer(cursor)
+
+        if event_type in ("mouse_press", "mouse_move", "mouse_release", "context_menu"):
+            if (
+                not external_ctx
+                and self.mode == "click_range"
+                and self.staged
+                and self._timeline_overlay is not None
+                and cursor is not None
+                and event_type in ("mouse_press", "mouse_move", "mouse_release")
+            ):
+                hit_handle = self._timeline_overlay.hit_test_handle(cursor)
+                if hit_handle is not None:
+                    if event_type == "mouse_press" and button == "left":
+                        return False
+                    if event_type == "mouse_move":
+                        return False
+                elif self._hovered_timeline_handle is not None:
+                    self._hovered_timeline_handle = None
+                    self._update_timeline_overlay()
+
+            if not in_viewer:
+                if cursor is not None:
+                    self._cursor_global = (float(cursor[0]), float(cursor[1]))
+                if event_type == "mouse_move":
+                    if self.mode == "brush" and self._brush_circle_visible:
+                        self._update_overlay()
+                elif event_type == "mouse_press":
+                    self._external_drag_active = True
+                    self._external_drag_button = button
+                elif event_type == "mouse_release":
+                    self._schedule_projection_refresh(45)
+                return True
+
         if event_type == "wheel":
+            if not in_viewer:
+                self._schedule_projection_refresh(45)
+                return True
             if self.staged:
                 return False
             if self.mode == "brush":
@@ -2115,16 +2262,25 @@ class FootPinController(MotionPathBrushBase):
                 return False
             self._schedule_projection_refresh()
             return True
-        if (
-            not self._is_stroking()
-            and event_type in ("key_press", "key_release")
-            and str(payload.get("key") or "").upper() in ("F", "A")
-            and not payload.get("control")
-            and not payload.get("alt")
-            and not payload.get("shift")
-        ):
-            self._schedule_projection_refresh(60)
-            return True
+
+        if event_type in ("key_press", "key_release"):
+            if payload.get("focus_blocked") or payload.get("popup_or_modal"):
+                return True
+            key = str(payload.get("key") or "").upper()
+            in_timeline = (not external_ctx) and self._cursor_in_timeline(cursor)
+            if not in_viewer and not in_timeline:
+                if key in ("ESCAPE", "ESC", "ENTER", "RETURN"):
+                    return False
+                return True
+            if (
+                key in ("F", "A")
+                and not payload.get("control")
+                and not payload.get("alt")
+                and not payload.get("shift")
+            ):
+                self._schedule_projection_refresh(60)
+                return True
+
         return super(FootPinController, self).should_pass_through(payload)
 
     def _switch_mode(self):

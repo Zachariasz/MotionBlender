@@ -32,6 +32,8 @@ class MotionPathBrushBase(object):
 
     handles_wheel = True
     wheel_requires_shift = True
+    pass_through_space = True
+    claim_blank_cursor = True
     operation_name = "motion_path_brush"
     undo_label = "3D Motion Path Brush"
     palette = SMOOTH_PALETTE
@@ -235,15 +237,18 @@ class MotionPathBrushBase(object):
                 )
 
         self._overlay = self.context.overlays.claim(self, self._overlay_rect)
-        try:
-            self._cursor_claimed = bool(
-                self.context.overlays.claim_cursor(
-                    self,
-                    self.surface,
-                    "brush",
+        if self.claim_blank_cursor:
+            try:
+                self._cursor_claimed = bool(
+                    self.context.overlays.claim_cursor(
+                        self,
+                        self.surface,
+                        "brush",
+                    )
                 )
-            )
-        except Exception:
+            except Exception:
+                self._cursor_claimed = False
+        else:
             self._cursor_claimed = False
         self.context.input.claim(
             self,
@@ -251,8 +256,10 @@ class MotionPathBrushBase(object):
             self.stop,
             self.surface,
         )
-        ui_ctx = getattr(self.context, "ui_context", None)
-        add_obs = getattr(ui_ctx, "add_event_observer", None)
+        add_obs = getattr(self.context, "add_ui_event_observer", None)
+        if not callable(add_obs):
+            ui_ctx = getattr(self.context, "ui_context", None)
+            add_obs = getattr(ui_ctx, "add_event_observer", None)
         if callable(add_obs) and not self._observer_attached:
             try:
                 add_obs(self._on_ui_event)
@@ -262,6 +269,8 @@ class MotionPathBrushBase(object):
         self.active = True
         self._sync_camera_and_projection(force=True)
         self._update_overlay(repaint_immediately=True)
+        if self._is_playing():
+            self._schedule_projection_refresh(33)
         return True
 
     def stop(self):
@@ -273,8 +282,10 @@ class MotionPathBrushBase(object):
         self._native_drag_active = False
         self._native_drag_button = None
         if self._observer_attached:
-            ui_ctx = getattr(self.context, "ui_context", None)
-            rem_obs = getattr(ui_ctx, "remove_event_observer", None)
+            rem_obs = getattr(self.context, "remove_ui_event_observer", None)
+            if not callable(rem_obs):
+                ui_ctx = getattr(self.context, "ui_context", None)
+                rem_obs = getattr(ui_ctx, "remove_event_observer", None)
             if callable(rem_obs):
                 try:
                     rem_obs(self._on_ui_event)
@@ -346,6 +357,13 @@ class MotionPathBrushBase(object):
         except Exception:
             pass
 
+    def _on_overlay_rect_changed(self):
+        return None
+
+    def _on_surface_visibility_changed(self, visible):
+        del visible
+        return None
+
     def _on_ui_event(self, watched, event):
         if not self.active or self._is_stroking():
             return False
@@ -354,31 +372,63 @@ class MotionPathBrushBase(object):
             ename = str(getattr(etype, "name", etype))
         except Exception:
             return False
-        if ename not in ("Wheel", "MouseButtonRelease", "Resize", "MouseMove"):
+        if ename not in (
+            "Wheel",
+            "MouseButtonRelease",
+            "Resize",
+            "Move",
+            "Show",
+            "Hide",
+            "MouseMove",
+        ):
             return False
         if ename == "MouseMove" and not self._native_drag_active:
+            return False
+        if not valid_widget(watched):
             return False
         try:
             acc_name = ""
             if hasattr(watched, "accessibleName"):
-                acc_name = str(watched.accessibleName() or "")
-            if (
+                acc_name = str(watched.accessibleName() or "").strip().lower()
+            is_viewer_surface = (
                 watched is self.surface
-                or acc_name in ("Viewer", "3D Viewer", "Display")
-            ):
-                if ename == "MouseMove":
+                or acc_name in ("viewerwithrightbar", "viewer", "3d viewer")
+            )
+            if is_viewer_surface:
+                if ename == "Hide" and watched is self.surface:
+                    self._on_surface_visibility_changed(False)
+                elif ename == "Show" and watched is self.surface:
+                    self._on_surface_visibility_changed(True)
+                    self._schedule_projection_refresh(30)
+                elif ename == "MouseMove":
                     self._schedule_live_camera_refresh(16)
+                elif ename in ("Resize", "Move"):
+                    self._schedule_projection_refresh(30)
                 else:
                     self._schedule_projection_refresh(45)
         except Exception:
             pass
         return False
 
+    def _is_playing(self):
+        try:
+            player = getattr(self.context, "player_control", None)
+            return bool(player is not None and getattr(player, "IsPlaying", False))
+        except Exception:
+            return False
+
+    def _resume_playback_refresh_if_playing(self):
+        if self.active and not self._is_stroking() and self._is_playing():
+            self._schedule_projection_refresh(33)
+
     def _on_delayed_refresh(self):
         if not self.active or self._is_stroking():
             return
-        self._sync_camera_and_projection(force=True)
+        playing = self._is_playing()
+        self._sync_camera_and_projection(force=not playing)
         self._update_overlay()
+        if playing:
+            self._schedule_projection_refresh(33)
 
     def should_pass_through(self, payload):
         event_type = payload.get("type")
@@ -395,6 +445,15 @@ class MotionPathBrushBase(object):
                             pass
                 return True
             if not self._is_stroking():
+                if (
+                    self.pass_through_space
+                    and key in (" ", "SPACE")
+                    and not payload.get("control")
+                    and not payload.get("alt")
+                    and not payload.get("meta")
+                ):
+                    self._schedule_projection_refresh(33)
+                    return True
                 if (
                     key in ("F", "A")
                     and not payload.get("control")
@@ -478,6 +537,10 @@ class MotionPathBrushBase(object):
             self._overlay_rect = tuple(int(v) for v in rect)
             if self._overlay is not None:
                 self._overlay.set_rect(self._overlay_rect)
+            try:
+                self._on_overlay_rect_changed()
+            except Exception:
+                pass
             force = True
 
         vp_sig = tuple(round(float(v), 6) for v in vp) if vp is not None else None

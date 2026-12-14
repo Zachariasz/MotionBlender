@@ -1292,6 +1292,7 @@ class _WindowsWheelCapture(object):
     WH_MOUSE_LL = 14
     WM_MOUSEWHEEL = 0x020A
     HC_ACTION = 0
+    GA_ROOT = 2
 
     def __init__(self, callback):
         self.callback = callback
@@ -1354,6 +1355,13 @@ class _WindowsWheelCapture(object):
                 ctypes.POINTER(wintypes.DWORD),
             ]
             self.user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+            self.user32.WindowFromPoint.argtypes = [Point]
+            self.user32.WindowFromPoint.restype = wintypes.HWND
+            self.user32.GetAncestor.argtypes = [
+                wintypes.HWND,
+                wintypes.UINT,
+            ]
+            self.user32.GetAncestor.restype = wintypes.HWND
             self.hook = self.user32.SetWindowsHookExW(
                 self.WH_MOUSE_LL,
                 self.hook_callback,
@@ -1414,8 +1422,31 @@ class _WindowsWheelCapture(object):
                 delta = ctypes.c_short(
                     (int(event.mouseData) >> 16) & 0xFFFF
                 ).value
-                if delta and bool(self.callback(int(delta))):
-                    return 1
+                if delta:
+                    cursor_pt = (int(event.pt.x), int(event.pt.y))
+                    cursor_root_hwnd = 0
+                    try:
+                        hwnd = self.user32.WindowFromPoint(event.pt)
+                        if hwnd:
+                            root_hwnd = self.user32.GetAncestor(
+                                hwnd,
+                                self.GA_ROOT,
+                            )
+                            cursor_root_hwnd = int(root_hwnd or hwnd)
+                    except Exception:
+                        cursor_root_hwnd = 0
+                    try:
+                        handled = bool(
+                            self.callback(
+                                int(delta),
+                                cursor_pt,
+                                cursor_root_hwnd,
+                            )
+                        )
+                    except TypeError:
+                        handled = bool(self.callback(int(delta)))
+                    if handled:
+                        return 1
         except Exception:
             pass
         return self.user32.CallNextHookEx(
@@ -1509,6 +1540,9 @@ class InputRouter(object):
         self._native_wheel_started = False
         self._owner_wheel_mode = None
         self._owner_wheel_exclusive = False
+        self._owner_wheel_rects = None
+        self._owner_wheel_logical_rects = None
+        self._owner_wheel_root_hwnd = 0
         self._last_owner_native_wheel_time = 0.0
 
     def start(self):
@@ -1603,7 +1637,7 @@ class InputRouter(object):
             if clear_observers:
                 self._native_wheel_observers = {}
 
-    def _capture_native_wheel(self, delta):
+    def _capture_native_wheel(self, delta, cursor_pt=None, cursor_root_hwnd=None):
         """Run inside the Win32 hook; enqueue primitive values only."""
         delta = int(delta)
         if not delta:
@@ -1615,19 +1649,35 @@ class InputRouter(object):
             )
             owner_mode = self._owner_wheel_mode
             owner_exclusive = bool(getattr(self, "_owner_wheel_exclusive", False))
+            owner_rects = getattr(self, "_owner_wheel_rects", None)
+            owner_root_hwnd = int(getattr(self, "_owner_wheel_root_hwnd", 0) or 0)
         shift_down = bool(self.virtual_keys_are_down((0x10, 0xA0, 0xA1)))
         ctrl_down = bool(self.virtual_keys_are_down((0x11, 0xA2, 0xA3)))
         alt_down = bool(self.virtual_keys_are_down((0x12, 0xA4, 0xA5)))
+        owner_in_scope = True
+        if owner_rects is not None:
+            if len(owner_rects) == 0:
+                owner_in_scope = False
+            elif cursor_pt is not None:
+                px = float(cursor_pt[0])
+                py = float(cursor_pt[1])
+                owner_in_scope = any(
+                    x0 <= px <= x1 and y0 <= py <= y1
+                    for (x0, y0, x1, y1) in owner_rects
+                )
+                if owner_in_scope and owner_root_hwnd and cursor_root_hwnd:
+                    owner_in_scope = int(cursor_root_hwnd) == owner_root_hwnd
         matched = []
         if not owner_exclusive:
             for token, virtual_keys in registrations:
                 if self.virtual_keys_are_down(virtual_keys):
                     matched.append(int(token))
         owner_matched = False
-        if owner_mode == "all":
-            owner_matched = True
-        elif owner_mode == "shift" and shift_down:
-            owner_matched = True
+        if owner_in_scope:
+            if owner_mode == "all":
+                owner_matched = True
+            elif owner_mode == "shift" and shift_down:
+                owner_matched = True
         if not owner_exclusive and not owner_matched and not matched:
             return False
         if owner_exclusive and not owner_matched:
@@ -1846,6 +1896,129 @@ class InputRouter(object):
         if callback is None or current is callback:
             self.motion_path_launcher = None
 
+    @staticmethod
+    def _surface_win32_mapping(surface):
+        """Return (root_hwnd, win32_client_rect, qt_client_rect) without calling winId().
+
+        IMPORTANT: Never call QWidget.winId() on an alien child widget (especially
+        MotionBuilder's QOpenGLWidget panes like ViewerWithRightBar). Doing so forces
+        Qt to promote the widget and its ancestors to native Win32 child windows
+        (WA_NativeWindow), which permanently breaks sibling QOpenGLWidget overlay/marquee
+        rendering (e.g. the FCurves selection box) for the lifetime of Mainboard.
+        Read-only internalWinId() on the already-native top-level window is safe.
+        """
+        if surface is None or os.name != "nt":
+            return 0, None, None
+        window_fn = getattr(surface, "window", None)
+        top_win = None
+        if callable(window_fn):
+            try:
+                top_win = window_fn()
+            except Exception:
+                top_win = None
+        if top_win is None:
+            return 0, None, None
+        internal_id_fn = getattr(top_win, "internalWinId", None)
+        if not callable(internal_id_fn):
+            return 0, None, None
+        try:
+            root_hwnd = int(internal_id_fn())
+        except Exception:
+            return 0, None, None
+        if not root_hwnd:
+            return 0, None, None
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            user32 = ctypes.windll.user32
+            client_rect = wintypes.RECT()
+            origin = wintypes.POINT(0, 0)
+            has_client = bool(
+                user32.GetClientRect(
+                    wintypes.HWND(root_hwnd),
+                    ctypes.byref(client_rect),
+                )
+            )
+            has_origin = bool(
+                user32.ClientToScreen(
+                    wintypes.HWND(root_hwnd),
+                    ctypes.byref(origin),
+                )
+            )
+            if not (has_client and has_origin):
+                return root_hwnd, None, None
+            win32_rect = (
+                float(origin.x + client_rect.left),
+                float(origin.y + client_rect.top),
+                float(origin.x + client_rect.right),
+                float(origin.y + client_rect.bottom),
+            )
+            qt_rect = None
+            try:
+                qrect = top_win.rect()
+                top_left = top_win.mapToGlobal(qrect.topLeft())
+                qw = float(qrect.width())
+                qh = float(qrect.height())
+                if qw > 0.0 and qh > 0.0:
+                    qt_rect = (
+                        float(top_left.x()),
+                        float(top_left.y()),
+                        qw,
+                        qh,
+                    )
+            except Exception:
+                qt_rect = None
+            return root_hwnd, win32_rect, qt_rect
+        except Exception:
+            return root_hwnd, None, None
+
+    def _resolve_owner_wheel_scope(self):
+        if self.owner is None:
+            return None, None, 0
+        scope_fn = getattr(self.owner, "native_wheel_scope_rects", None)
+        if not callable(scope_fn):
+            return None, None, 0
+        try:
+            raw_rects = scope_fn()
+        except Exception:
+            return None, None, 0
+        if raw_rects is None:
+            return None, None, 0
+        logical_bounds = []
+        for item in raw_rects:
+            if item is None or len(item) < 4:
+                continue
+            rx, ry, rw, rh = (
+                float(item[0]),
+                float(item[1]),
+                float(item[2]),
+                float(item[3]),
+            )
+            if rw <= 0.0 or rh <= 0.0:
+                continue
+            logical_bounds.append((rx, ry, rx + rw, ry + rh))
+        if not logical_bounds:
+            return (), (), 0
+        root_hwnd, win32_rect, qt_rect = self._surface_win32_mapping(self.surface)
+        if win32_rect is not None and qt_rect is not None:
+            wx0, wy0, wx1, wy1 = win32_rect
+            qx0, qy0, qw, qh = qt_rect
+            sx = (wx1 - wx0) / qw if qw > 0.0 else 1.0
+            sy = (wy1 - wy0) / qh if qh > 0.0 else 1.0
+            phys_bounds = tuple(
+                (
+                    wx0 + (x0 - qx0) * sx,
+                    wy0 + (y0 - qy0) * sy,
+                    wx0 + (x1 - qx0) * sx,
+                    wy0 + (y1 - qy0) * sy,
+                )
+                for (x0, y0, x1, y1) in logical_bounds
+            )
+        else:
+            phys_bounds = tuple(logical_bounds)
+        return phys_bounds, tuple(logical_bounds), int(root_hwnd)
+
     def _update_owner_wheel_mode(self):
         lock = getattr(self, "_native_wheel_lock", None)
         if lock is None:
@@ -1858,9 +2031,16 @@ class InputRouter(object):
         if handles_wheel:
             new_mode = "shift" if requires_shift else "all"
         exclusive = bool(handles_wheel and getattr(self.owner, "wheel_exclusive", False))
+        if new_mode is not None:
+            phys_rects, logical_rects, root_hwnd = self._resolve_owner_wheel_scope()
+        else:
+            phys_rects, logical_rects, root_hwnd = None, None, 0
         with lock:
             self._owner_wheel_mode = new_mode
             self._owner_wheel_exclusive = exclusive
+            self._owner_wheel_rects = phys_rects
+            self._owner_wheel_logical_rects = logical_rects
+            self._owner_wheel_root_hwnd = root_hwnd
             has_observers = bool(self._native_wheel_observers)
         if new_mode is not None:
             self._ensure_native_wheel_capture()
@@ -1871,8 +2051,27 @@ class InputRouter(object):
         if self.owner is owner:
             self._update_owner_wheel_mode()
 
-    def owner_claims_exclusive_wheel(self):
-        return bool(self.owner is not None and getattr(self, "_owner_wheel_exclusive", False))
+    def owner_claims_exclusive_wheel(self, cursor_pt=None):
+        if self.owner is None or not getattr(self, "_owner_wheel_exclusive", False):
+            return False
+        logical_rects = getattr(self, "_owner_wheel_logical_rects", None)
+        if logical_rects is None:
+            return True
+        if len(logical_rects) == 0:
+            return False
+        pt = cursor_pt
+        if pt is None:
+            try:
+                pt = self.cursor_position()
+            except Exception:
+                pt = None
+        if pt is None:
+            return True
+        px, py = float(pt[0]), float(pt[1])
+        return any(
+            x0 <= px <= x1 and y0 <= py <= y1
+            for (x0, y0, x1, y1) in logical_rects
+        )
 
     def has_active_owner(self):
         return bool(self.owner is not None and self.callback is not None)
@@ -1891,6 +2090,7 @@ class InputRouter(object):
     def rebind_surface(self, owner, surface):
         if self.owner is owner and surface is not None:
             self.surface = surface
+            self._update_owner_wheel_mode()
             return True
         return False
 
@@ -2093,6 +2293,14 @@ class InputRouter(object):
                 payload["button"] = self._button_name(event.button())
             except Exception:
                 payload["button"] = "other"
+            if event_type == "mouse_move":
+                try:
+                    no_btn = self._enum(self.QtCore.Qt, "MouseButton", "NoButton")
+                    buttons = event.buttons()
+                    if no_btn is not None:
+                        payload["any_button_down"] = bool(buttons != no_btn)
+                except Exception:
+                    pass
         elif event_type == "wheel":
             try:
                 angle_delta = event.angleDelta()
@@ -2588,6 +2796,50 @@ class InputRouter(object):
         self._qt_event_mapping_cache = (qt_core, mapping)
         return mapping
 
+    def _popup_or_modal_active(self):
+        application = getattr(self.QtWidgets, "QApplication", None)
+        if application is None:
+            return False
+        instance = None
+        try:
+            instance = application.instance()
+        except Exception:
+            pass
+        for owner in (application, instance):
+            if owner is None:
+                continue
+            for method_name in ("activeModalWidget", "activePopupWidget"):
+                method = getattr(owner, method_name, None)
+                if not callable(method):
+                    continue
+                try:
+                    if method() is not None:
+                        return True
+                except Exception:
+                    pass
+        return False
+
+    def _is_outside_surface_window(self, watched):
+        if watched is None or self.surface is None:
+            return False
+        try:
+            watched_win = watched.window()
+            surface_win = self.surface.window()
+            if watched_win is None or surface_win is None:
+                return False
+            return watched_win is not surface_win
+        except Exception:
+            return False
+
+    def _enrich_owner_payload(self, payload, event_type, watched):
+        payload["popup_or_modal"] = self._popup_or_modal_active()
+        payload["outside_surface_window"] = self._is_outside_surface_window(watched)
+        if event_type in ("key_press", "key_release"):
+            payload["focus_blocked"] = self._shortcut_focus_is_blocked()
+        else:
+            payload["focus_blocked"] = False
+        return payload
+
     def handle_qt_event(self, watched, event):
         event_type = self._qt_event_mapping().get(event.type())
         if event_type is None:
@@ -2668,7 +2920,11 @@ class InputRouter(object):
             ):
                 return True
             return False
-        payload = self._payload(event_type, event)
+        payload = self._enrich_owner_payload(
+            self._payload(event_type, event),
+            event_type,
+            watched,
+        )
         if event_type == "wheel" and not getattr(
             self.owner,
             "handles_wheel",
