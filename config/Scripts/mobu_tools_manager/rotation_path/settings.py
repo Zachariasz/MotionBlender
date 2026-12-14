@@ -6,7 +6,8 @@ from __future__ import absolute_import
 SUPPORTED_DISPLAY_MODES = ("ribbon", "triads", "xyz_trails", "ribbon_triads")
 SUPPORTED_SPACE_MODES = ("world", "pivot", "local")
 SUPPORTED_AIM_AXES = ("auto", "x", "y", "z", "-x", "-y", "-z")
-SUPPORTED_COLOR_MODES = ("track", "angular_speed")
+SUPPORTED_COLOR_MODES = ("track", "angular_speed", "glitch")
+GLITCH_THRESHOLD_PRESETS = (4.0, 8.0, 15.0, 25.0)
 SUPPORTED_EDIT_MODES = ("view", "grab", "smooth")
 SUPPORTED_GRAB_MODES = ("swing", "twist")
 SUPPORTED_FALLOFFS = ("smooth", "sphere", "linear", "sharp")
@@ -37,6 +38,7 @@ AIM_AXIS_LABELS = {
 COLOR_MODE_LABELS = {
     "track": "Track",
     "angular_speed": "Speed",
+    "glitch": "Glitch",
 }
 
 EDIT_MODE_LABELS = {
@@ -68,6 +70,7 @@ DEFAULTS = {
     "triad_step": 4,
     "triads_on_keys_only": False,
     "color_mode": "track",
+    "glitch_threshold_deg": 8.0,
     "show_key_markers": True,
     "show_frame_numbers": False,
     "brush_radius_px": 75,
@@ -187,6 +190,21 @@ def validate_rotation_path_settings(values=None):
             % ", ".join(SUPPORTED_COLOR_MODES)
         )
 
+    try:
+        glitch_threshold_deg = float(
+            incoming.get(
+                "glitch_threshold_deg", DEFAULTS["glitch_threshold_deg"]
+            )
+        )
+    except (TypeError, ValueError):
+        raise ValueError(
+            "Rotation path glitch_threshold_deg must be a number."
+        )
+    if glitch_threshold_deg < 1.0 or glitch_threshold_deg > 90.0:
+        raise ValueError(
+            "Rotation path glitch_threshold_deg must be between 1.0 and 90.0."
+        )
+
     show_key_markers = _coerce_bool(
         incoming.get("show_key_markers", DEFAULTS["show_key_markers"]),
         DEFAULTS["show_key_markers"],
@@ -256,6 +274,7 @@ def validate_rotation_path_settings(values=None):
         "triad_step": triad_step,
         "triads_on_keys_only": triads_on_keys_only,
         "color_mode": color_mode,
+        "glitch_threshold_deg": round(glitch_threshold_deg, 2),
         "show_key_markers": show_key_markers,
         "show_frame_numbers": show_frame_numbers,
         "brush_radius_px": brush_radius_px,

@@ -4,6 +4,7 @@ from __future__ import absolute_import
 
 from .settings import (
     DEFAULTS,
+    GLITCH_THRESHOLD_PRESETS,
     SUPPORTED_AIM_AXES,
     SUPPORTED_COLOR_MODES,
     SUPPORTED_DISPLAY_MODES,
@@ -13,6 +14,7 @@ from .settings import (
 
 __all__ = (
     "DEFAULTS",
+    "GLITCH_THRESHOLD_PRESETS",
     "SUPPORTED_AIM_AXES",
     "SUPPORTED_COLOR_MODES",
     "SUPPORTED_DISPLAY_MODES",

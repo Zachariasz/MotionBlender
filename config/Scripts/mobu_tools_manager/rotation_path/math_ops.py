@@ -9,6 +9,7 @@ EPSILON = 1e-8
 DEFAULT_BONE_LENGTH = 15.0
 MIN_BONE_LENGTH = 2.0
 DEFAULT_SPEED_MAX_DEG = 15.0
+DEFAULT_GLITCH_THRESHOLD_DEG = 8.0
 
 IDENTITY_MAT3 = (
     (1.0, 0.0, 0.0),
@@ -248,6 +249,268 @@ def angular_speed_color(speed_deg, max_ref_deg=DEFAULT_SPEED_MAX_DEG, alpha=235)
     return (r, g, b, int(clamp(alpha, 0, 255)))
 
 
+def mat3_log_deg(r_delta):
+    """Return shortest-arc 3D rotation vector (rx, ry, rz) in degrees for ``r_delta``."""
+    w, x, y, z = mat3_to_quat(r_delta)
+    if w < 0.0:
+        w, x, y, z = -w, -x, -y, -z
+    sin_half = math.sqrt(max(0.0, x * x + y * y + z * z))
+    if sin_half <= EPSILON:
+        return (0.0, 0.0, 0.0)
+    angle_deg = 2.0 * math.degrees(math.atan2(sin_half, w))
+    scale = angle_deg / sin_half
+    return (x * scale, y * scale, z * scale)
+
+
+def _median(values):
+    ordered = sorted(values)
+    n = len(ordered)
+    if n == 0:
+        return 0.0
+    mid = n // 2
+    if n % 2 == 1:
+        return float(ordered[mid])
+    return 0.5 * (float(ordered[mid - 1]) + float(ordered[mid]))
+
+
+def _median_vec3(vectors):
+    return (
+        _median([v[0] for v in vectors]),
+        _median([v[1] for v in vectors]),
+        _median([v[2] for v in vectors]),
+    )
+
+
+def compute_rotation_glitch_scores(
+    effective_rotations,
+    sample_times=None,
+    frame_ticks=1,
+    local_eulers=None,
+    local_rotations=None,
+):
+    """Compute per-segment glitch severity (deg/frame) via SO(3) + Euler outlier detection.
+
+    Combines:
+      1. Space-frame SO(3) angular-velocity vector residual against a symmetric
+         local neighborhood median — stays ~0 deg on fast constant-speed arcs
+         and smooth ramps while pinpointing 1-frame spikes, steps, freezes,
+         direction kinks, twist pops, and mocap jitter without leaking into
+         adjacent flat segments.
+      2. Optional Euler FCurve gimbal/wrap excess when ``local_eulers`` is
+         supplied — flags 180/360 deg Euler branch flips even when the 3D SO(3)
+         pose at integer frames barely changes.
+
+    Returns:
+        ``(segment_scores, sample_scores)`` where ``segment_scores`` has length
+        ``max(0, count - 1)`` and ``sample_scores`` has length ``count``.
+    """
+    count = len(effective_rotations)
+    if count == 0:
+        return (), ()
+    if count == 1:
+        return (), (0.0,)
+
+    seg_count = count - 1
+    ft = float(max(1, int(frame_ticks or 1)))
+    has_times = sample_times is not None and len(sample_times) >= count
+
+    omegas = []
+    for i in range(seg_count):
+        if has_times:
+            dt_f = float(sample_times[i + 1] - sample_times[i]) / ft
+            dt_f = max(0.25, dt_f)
+        else:
+            dt_f = 1.0
+        r_delta = mat3_mul(
+            effective_rotations[i + 1],
+            mat3_transpose(effective_rotations[i]),
+        )
+        rv = mat3_log_deg(r_delta)
+        inv_dt = 1.0 / dt_f
+        omegas.append((rv[0] * inv_dt, rv[1] * inv_dt, rv[2] * inv_dt))
+
+    so3_scores = []
+    if seg_count == 1:
+        so3_scores.append(0.0)
+    else:
+        for i in range(seg_count):
+            if i == 0:
+                d_adj = vec_len(vec_sub(omegas[0], omegas[1]))
+                if seg_count >= 3:
+                    med = _median_vec3(omegas[1 : min(seg_count, 4)])
+                    d_med = vec_len(vec_sub(omegas[0], med))
+                    so3_scores.append(min(d_adj, d_med))
+                else:
+                    so3_scores.append(d_adj)
+            elif i == seg_count - 1:
+                d_adj = vec_len(vec_sub(omegas[i], omegas[i - 1]))
+                if seg_count >= 3:
+                    med = _median_vec3(omegas[max(0, i - 3) : i])
+                    d_med = vec_len(vec_sub(omegas[i], med))
+                    so3_scores.append(min(d_adj, d_med))
+                else:
+                    so3_scores.append(d_adj)
+            else:
+                radius = min(3, i, (seg_count - 1) - i)
+                neighbors = [
+                    omegas[j]
+                    for j in range(i - radius, i + radius + 1)
+                    if j != i
+                ]
+                med = _median_vec3(neighbors)
+                so3_scores.append(vec_len(vec_sub(omegas[i], med)))
+
+    has_eulers = local_eulers is not None and len(local_eulers) >= count
+    has_local_rots = (
+        local_rotations is not None and len(local_rotations) >= count
+    )
+    seg_scores = []
+    for i in range(seg_count):
+        score = so3_scores[i]
+        if has_eulers:
+            e0 = local_eulers[i]
+            e1 = local_eulers[i + 1]
+            if e0 is not None and e1 is not None:
+                max_euler_step = max(
+                    abs(float(e1[0]) - float(e0[0])),
+                    abs(float(e1[1]) - float(e0[1])),
+                    abs(float(e1[2]) - float(e0[2])),
+                )
+                if (
+                    has_local_rots
+                    and local_rotations[i] is not None
+                    and local_rotations[i + 1] is not None
+                ):
+                    geo_ref = geodesic_angle_deg(
+                        local_rotations[i], local_rotations[i + 1]
+                    )
+                else:
+                    geo_ref = geodesic_angle_deg(
+                        effective_rotations[i], effective_rotations[i + 1]
+                    )
+                euler_excess = max(
+                    0.0, max_euler_step - max(geo_ref * 1.5, 45.0)
+                )
+                if euler_excess > score:
+                    score = euler_excess
+        seg_scores.append(score)
+
+    sample_scores = [0.0] * count
+    for i in range(count):
+        left = seg_scores[i - 1] if i > 0 else 0.0
+        right = seg_scores[i] if i < seg_count else 0.0
+        sample_scores[i] = max(left, right)
+
+    return tuple(seg_scores), tuple(sample_scores)
+
+
+def find_glitch_peak_indices(segment_scores, threshold_deg=DEFAULT_GLITCH_THRESHOLD_DEG):
+    """Identify deduplicated sample indices representing glitch peaks.
+
+    - Isolated hot segment ``i`` (e.g. step/snap/Euler wrap): marks vertex ``i + 1``.
+    - Pair of adjacent hot segments ``(i, i + 1)`` (e.g. 1-frame spike/kink):
+      marks the shared apex vertex ``i + 1``.
+    - Longer contiguous hot run (e.g. sustained jitter): marks local vertex
+      maxima within the run (always at least the strongest vertex).
+
+    Returns:
+        tuple of ``(sample_index, peak_score_deg)`` pairs sorted by index.
+    """
+    seg_count = len(segment_scores)
+    if seg_count == 0:
+        return ()
+    thresh = max(0.5, float(threshold_deg))
+    peaks = []
+    i = 0
+    while i < seg_count:
+        if segment_scores[i] < thresh:
+            i += 1
+            continue
+        run_start = i
+        while i < seg_count and segment_scores[i] >= thresh:
+            i += 1
+        run_end = i - 1  # inclusive segment index
+        run_len = run_end - run_start + 1
+
+        if run_len == 1:
+            peaks.append((run_start + 1, float(segment_scores[run_start])))
+        elif run_len == 2:
+            peaks.append(
+                (
+                    run_start + 1,
+                    float(
+                        max(
+                            segment_scores[run_start],
+                            segment_scores[run_end],
+                        )
+                    ),
+                )
+            )
+        else:
+            # Interior vertices of the hot run: run_start + 1 .. run_end
+            v_scores = []
+            for v in range(run_start + 1, run_end + 1):
+                s_val = 0.5 * (
+                    float(segment_scores[v - 1]) + float(segment_scores[v])
+                )
+                v_scores.append((v, s_val))
+            found = []
+            for k, (v, s_val) in enumerate(v_scores):
+                prev_s = v_scores[k - 1][1] if k > 0 else -1.0
+                next_s = v_scores[k + 1][1] if k + 1 < len(v_scores) else -1.0
+                if s_val >= prev_s and s_val > next_s:
+                    found.append(
+                        (
+                            v,
+                            float(
+                                max(segment_scores[v - 1], segment_scores[v])
+                            ),
+                        )
+                    )
+            if not found and v_scores:
+                best_v, _best_s = max(v_scores, key=lambda pair: pair[1])
+                found.append(
+                    (
+                        best_v,
+                        float(
+                            max(
+                                segment_scores[best_v - 1],
+                                segment_scores[best_v],
+                            )
+                        ),
+                    )
+                )
+            peaks.extend(found)
+    return tuple(peaks)
+
+
+def glitch_severity_color(
+    score_deg,
+    threshold_deg=DEFAULT_GLITCH_THRESHOLD_DEG,
+    alpha=240,
+):
+    """Map glitch score (deg/frame) to slate-blue (clean) -> amber -> crimson-magenta."""
+    thresh = max(1.0, float(threshold_deg))
+    score = max(0.0, float(score_deg))
+    low = thresh * 0.35
+    high = thresh * 2.0
+    if score <= low:
+        r, g, b = 75, 140, 195
+    elif score <= thresh:
+        u = clamp((score - low) / max(EPSILON, thresh - low), 0.0, 1.0)
+        # Muted slate-blue (75, 140, 195) -> Warm Amber (255, 195, 45)
+        r = int(round(75 + (255 - 75) * u))
+        g = int(round(140 + (195 - 140) * u))
+        b = int(round(195 + (45 - 195) * u))
+    else:
+        u = clamp((score - thresh) / max(EPSILON, high - thresh), 0.0, 1.0)
+        # Warm Amber (255, 195, 45) -> Vivid Crimson-Magenta (255, 35, 85)
+        r = 255
+        g = int(round(195 + (35 - 195) * u))
+        b = int(round(45 + (85 - 45) * u))
+    return (r, g, b, int(clamp(alpha, 0, 255)))
+
+
 def find_nearest_sample_index(sample_times, target_ticks):
     """Return index in sorted ``sample_times`` closest to ``target_ticks``."""
     if not sample_times:
@@ -287,6 +550,9 @@ def compute_rotation_geometry(
     length=DEFAULT_BONE_LENGTH,
     ribbon_width_ratio=0.22,
     triad_scale=0.35,
+    sample_times=None,
+    frame_ticks=1,
+    local_eulers=None,
 ):
     """Build 3D visualization primitives for a bone's sampled rotation track.
 
@@ -321,6 +587,9 @@ def compute_rotation_geometry(
             "triads": (),
             "axis_trails": {"x": (), "y": (), "z": ()},
             "angular_speeds_deg": (),
+            "glitch_scores_deg": (),
+            "glitch_segment_scores_deg": (),
+            "glitch_sample_scores_deg": (),
             "effective_rotations": (),
         }
 
@@ -342,6 +611,7 @@ def compute_rotation_geometry(
 
     anchors = []
     effective_rots = []
+    local_rots = []
     tip_points = []
     ribbon_left = []
     ribbon_right = []
@@ -371,6 +641,12 @@ def compute_rotation_geometry(
 
         anchors.append(anchor)
         effective_rots.append(r_eff)
+        if has_parents and parent_rotations[i] is not None:
+            local_rots.append(
+                mat3_mul(mat3_transpose(parent_rotations[i]), r_world)
+            )
+        else:
+            local_rots.append(r_world)
 
         aim_w = mat3_mul_vec(r_eff, aim_vec)
         up_w = mat3_mul_vec(r_eff, up_vec)
@@ -414,6 +690,18 @@ def compute_rotation_geometry(
         else:
             speeds.append(0.0)
 
+    seg_glitches, sample_glitches = compute_rotation_glitch_scores(
+        effective_rots,
+        sample_times=sample_times,
+        frame_ticks=frame_ticks,
+        local_eulers=local_eulers,
+        local_rotations=local_rots,
+    )
+    if seg_glitches:
+        glitch_padded = tuple(seg_glitches) + (seg_glitches[-1],)
+    else:
+        glitch_padded = (0.0,) * count
+
     return {
         "anchors": tuple(anchors),
         "tip_points": tuple(tip_points),
@@ -426,6 +714,9 @@ def compute_rotation_geometry(
             "z": tuple(trail_z),
         },
         "angular_speeds_deg": tuple(speeds),
+        "glitch_scores_deg": glitch_padded,
+        "glitch_segment_scores_deg": seg_glitches,
+        "glitch_sample_scores_deg": sample_glitches,
         "effective_rotations": tuple(effective_rots),
     }
 

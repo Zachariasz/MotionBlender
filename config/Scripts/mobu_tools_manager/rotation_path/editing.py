@@ -166,6 +166,7 @@ class RotationEditTarget(object):
                     key_map_by_sample.setdefault(s_idx, {})[axis] = k_idx
 
         orig_world_rots = list(self.track.world_rotations)
+        orig_local_eulers = list(getattr(self.track, "local_eulers", ()) or ())
         orig_lcl_deg = {}
         orig_lcl_mat = {}
         left_rots = {}
@@ -187,6 +188,7 @@ class RotationEditTarget(object):
             "curves": curves_snap,
             "key_map": key_map_by_sample,
             "orig_world_rots": orig_world_rots,
+            "orig_local_eulers": orig_local_eulers,
             "orig_lcl_deg": orig_lcl_deg,
             "orig_lcl_mat": orig_lcl_mat,
             "left_rots": left_rots,
@@ -237,6 +239,13 @@ class RotationEditTarget(object):
 
             # Update cached track rotation immediately for 60Hz overlay feedback
             self.track.world_rotations[s_idx] = new_w_rot
+            local_eulers = getattr(self.track, "local_eulers", None)
+            if local_eulers is not None and s_idx < len(local_eulers):
+                local_eulers[s_idx] = (
+                    float(new_deg[0]),
+                    float(new_deg[1]),
+                    float(new_deg[2]),
+                )
 
         any_written = False
         t_enum = _tangent_mode_enum()
@@ -295,4 +304,12 @@ class RotationEditTarget(object):
         orig_world = snap.get("orig_world_rots")
         if orig_world and len(orig_world) == len(self.track.world_rotations):
             self.track.world_rotations[:] = orig_world
+        orig_eulers = snap.get("orig_local_eulers")
+        local_eulers = getattr(self.track, "local_eulers", None)
+        if (
+            orig_eulers
+            and local_eulers is not None
+            and len(orig_eulers) == len(local_eulers)
+        ):
+            local_eulers[:] = orig_eulers
         return True

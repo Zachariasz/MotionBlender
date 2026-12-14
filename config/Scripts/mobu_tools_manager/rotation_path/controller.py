@@ -15,6 +15,7 @@ from ..motion_path.math_ops import (
 from ..motion_path.trajectory import (
     capture_camera_state,
     current_local_time_ticks,
+    is_plausible_viewport_rect,
     local_cursor_in_rect,
     reacquire_viewer_surface,
     resolve_viewer_surface_and_rect,
@@ -36,13 +37,16 @@ from .math_ops import (
     clamp,
     compute_rotation_geometry,
     compute_rotation_smooth_step,
+    find_glitch_peak_indices,
     find_nearest_sample_index,
     geodesic_angle_deg,
+    glitch_severity_color,
     mat3_mul,
     mat3_mul_vec,
     orthonormalize_mat3,
     swing_delta_mat3,
     vec_add,
+    vec_len,
     vec_scale,
     vec_sub,
 )
@@ -60,7 +64,9 @@ from .sampling import (
 )
 from .settings import (
     FALLOFF_LABELS,
+    GLITCH_THRESHOLD_PRESETS,
     SUPPORTED_AIM_AXES,
+    SUPPORTED_COLOR_MODES,
     SUPPORTED_DISPLAY_MODES,
     SUPPORTED_EDIT_MODES,
     SUPPORTED_FALLOFFS,
@@ -194,6 +200,7 @@ def build_rotation_overlay_payload(
     triad_step = max(1, int(settings.get("triad_step", 4)))
     triads_on_keys_only = bool(settings.get("triads_on_keys_only", False))
     color_mode = settings.get("color_mode", "track")
+    glitch_thresh = float(settings.get("glitch_threshold_deg", 8.0))
     show_key_markers = bool(settings.get("show_key_markers", True))
     show_frame_numbers = bool(settings.get("show_frame_numbers", False))
 
@@ -218,6 +225,9 @@ def build_rotation_overlay_payload(
             up_vec=up_u,
             length=arm_len,
             ribbon_width_ratio=ribbon_width_ratio,
+            sample_times=track.sample_times,
+            frame_ticks=track.frame_ticks,
+            local_eulers=getattr(track, "local_eulers", None),
         )
 
         if window_enabled and current_ticks is not None:
@@ -245,6 +255,7 @@ def build_rotation_overlay_payload(
         speeds = geom["angular_speeds_deg"]
         peak_speed = max(speeds) if speeds else 0.0
         speed_ref = max(8.0, min(35.0, peak_speed))
+        glitch_seg_scores = geom.get("glitch_segment_scores_deg", ())
 
         colored_tip_segments = []
         active_tip_polylines = ()
@@ -259,6 +270,31 @@ def build_rotation_overlay_payload(
                         continue
                     seg_rgba = angular_speed_color(speeds[i], speed_ref, alpha=240)
                     width = 2.8 if speeds[i] >= speed_ref * 0.65 else 2.2
+                    colored_tip_segments.append((p0, p1, seg_rgba, width))
+            elif color_mode == "glitch":
+                for i in range(count - 1):
+                    if not (in_mask[i] and in_mask[i + 1]):
+                        continue
+                    p0 = tip_2d[i]
+                    p1 = tip_2d[i + 1]
+                    if p0 is None or p1 is None:
+                        continue
+                    score = (
+                        glitch_seg_scores[i]
+                        if i < len(glitch_seg_scores)
+                        else 0.0
+                    )
+                    sev = clamp(score / max(1.0, glitch_thresh), 0.0, 2.0)
+                    alpha = int(round(155 + 95 * min(1.0, sev)))
+                    seg_rgba = glitch_severity_color(
+                        score, glitch_thresh, alpha=alpha
+                    )
+                    if score >= glitch_thresh:
+                        width = 3.4
+                    elif score >= glitch_thresh * 0.5:
+                        width = 2.5
+                    else:
+                        width = 1.8
                     colored_tip_segments.append((p0, p1, seg_rgba, width))
             else:
                 active_tip_polylines = _split_polylines(tip_2d, in_mask)
@@ -304,6 +340,27 @@ def build_rotation_overlay_payload(
                     base_alpha = int(round(88 * fade))
                 if color_mode == "angular_speed":
                     q_rgba = angular_speed_color(speeds[i], speed_ref, alpha=base_alpha)
+                elif color_mode == "glitch":
+                    score = (
+                        glitch_seg_scores[i]
+                        if i < len(glitch_seg_scores)
+                        else 0.0
+                    )
+                    sev = clamp(score / max(1.0, glitch_thresh), 0.0, 2.0)
+                    if score >= glitch_thresh:
+                        quad_alpha = int(
+                            round(115 + 40 * min(1.0, sev - 1.0))
+                        )
+                    elif score >= glitch_thresh * 0.35:
+                        u = (score - glitch_thresh * 0.35) / max(
+                            1e-6, glitch_thresh * 0.65
+                        )
+                        quad_alpha = int(round(42 + 65 * clamp(u, 0.0, 1.0)))
+                    else:
+                        quad_alpha = max(24, int(round(base_alpha * 0.45)))
+                    q_rgba = glitch_severity_color(
+                        score, glitch_thresh, alpha=quad_alpha
+                    )
                 else:
                     q_rgba = (
                         track.color[0],
@@ -343,18 +400,75 @@ def build_rotation_overlay_payload(
                 )
 
         axis_trail_segments = {}
+        axis_glitch_segments = []
+        axis_pts_2d = {}
         current_axis_tips = {}
         if display_mode == "xyz_trails":
             for axis_key in ("x", "y", "z"):
                 pts_2d = _project_list(
                     geom["axis_trails"][axis_key], vp_values, rw, rh
                 )
+                axis_pts_2d[axis_key] = pts_2d
                 axis_trail_segments[axis_key] = _split_polylines(pts_2d, in_mask)
                 if any(dim_mask):
                     axis_trail_segments[axis_key + "_dim"] = _split_polylines(
                         pts_2d, dim_mask
                     )
                 current_axis_tips[axis_key] = pts_2d[cur_idx]
+                if color_mode == "glitch":
+                    for i in range(count - 1):
+                        if not (in_mask[i] and in_mask[i + 1]):
+                            continue
+                        score = (
+                            glitch_seg_scores[i]
+                            if i < len(glitch_seg_scores)
+                            else 0.0
+                        )
+                        if score < glitch_thresh * 0.5:
+                            continue
+                        p0 = pts_2d[i]
+                        p1 = pts_2d[i + 1]
+                        if p0 is None or p1 is None:
+                            continue
+                        seg_rgba = glitch_severity_color(
+                            score, glitch_thresh, alpha=245
+                        )
+                        width = 3.3 if score >= glitch_thresh else 2.5
+                        axis_glitch_segments.append((p0, p1, seg_rgba, width))
+
+        glitch_markers = []
+        if color_mode == "glitch" and glitch_seg_scores:
+            peaks = find_glitch_peak_indices(
+                glitch_seg_scores, threshold_deg=glitch_thresh
+            )
+            for p_idx, p_score in peaks:
+                if p_idx < 0 or p_idx >= count or not in_mask[p_idx]:
+                    continue
+                if display_mode == "xyz_trails":
+                    best_axis = "x"
+                    best_disp = -1.0
+                    prev_idx = max(0, p_idx - 1)
+                    for axis_key in ("x", "y", "z"):
+                        pts_3d = geom["axis_trails"][axis_key]
+                        disp = vec_len(vec_sub(pts_3d[p_idx], pts_3d[prev_idx]))
+                        if disp > best_disp:
+                            best_disp = disp
+                            best_axis = axis_key
+                    pt = axis_pts_2d.get(best_axis, (None,) * count)[p_idx]
+                else:
+                    pt = tip_2d[p_idx]
+                if pt is None:
+                    continue
+                sev = clamp(p_score / max(1.0, glitch_thresh), 1.0, 2.5)
+                glitch_markers.append(
+                    (
+                        pt[0],
+                        pt[1],
+                        sev,
+                        track.sample_frames[p_idx],
+                        round(float(p_score), 1),
+                    )
+                )
 
         key_points = []
         if show_key_markers and track.key_times and display_mode != "xyz_trails":
@@ -392,6 +506,7 @@ def build_rotation_overlay_payload(
                 "label": track.label,
                 "display_mode": display_mode,
                 "space_mode": space_mode,
+                "color_mode": color_mode,
                 "color": track.color,
                 "anchor_now": anchor_now_2d,
                 "current_tip": tip_2d[cur_idx],
@@ -406,7 +521,9 @@ def build_rotation_overlay_payload(
                 "ribbon_fins": tuple(ribbon_fins),
                 "triads": tuple(triads_2d),
                 "axis_trail_segments": axis_trail_segments,
+                "axis_glitch_segments": tuple(axis_glitch_segments),
                 "current_axis_tips": current_axis_tips,
+                "glitch_markers": tuple(glitch_markers),
                 "key_points": tuple(key_points),
                 "frame_labels": tuple(frame_labels),
             }
@@ -668,7 +785,8 @@ class RotationPathController(object):
                 "cycle_mode": self.cycle_display_mode,
                 "cycle_space": self.cycle_space_mode,
                 "cycle_aim": self.cycle_aim_axis,
-                "toggle_color": self.toggle_color_mode,
+                "toggle_color": self.cycle_color_mode,
+                "cycle_glitch_thresh": self.cycle_glitch_threshold,
                 "cycle_window": self.cycle_window_preset,
                 "radius_down": self.decrease_radius,
                 "radius_up": self.increase_radius,
@@ -801,11 +919,31 @@ class RotationPathController(object):
         self._sync_control_bar()
         self._reproject(force=True)
 
-    def toggle_color_mode(self):
+    def cycle_color_mode(self):
         cur = self.settings.get("color_mode", "track")
-        self.settings["color_mode"] = (
-            "angular_speed" if cur != "angular_speed" else "track"
+        idx = (
+            SUPPORTED_COLOR_MODES.index(cur)
+            if cur in SUPPORTED_COLOR_MODES
+            else 0
         )
+        self.settings["color_mode"] = SUPPORTED_COLOR_MODES[
+            (idx + 1) % len(SUPPORTED_COLOR_MODES)
+        ]
+        self._persist_settings()
+        self._sync_control_bar()
+        self._reproject(force=True)
+
+    def toggle_color_mode(self):
+        self.cycle_color_mode()
+
+    def cycle_glitch_threshold(self):
+        cur = float(self.settings.get("glitch_threshold_deg", 8.0))
+        nxt = GLITCH_THRESHOLD_PRESETS[0]
+        for preset in GLITCH_THRESHOLD_PRESETS:
+            if preset > cur + 1e-4:
+                nxt = preset
+                break
+        self.settings["glitch_threshold_deg"] = float(nxt)
         self._persist_settings()
         self._sync_control_bar()
         self._reproject(force=True)
@@ -2108,10 +2246,12 @@ class RotationPathController(object):
             return capture_camera_state(
                 self.context, surface, fallback_rect=self._overlay_rect
             )
-        rect = self._overlay_rect
+        rect = None
         if valid_widget(surface):
             try:
-                rect = viewport_rect(surface, cam)
+                candidate_rect = viewport_rect(surface, cam)
+                if is_plausible_viewport_rect(candidate_rect):
+                    rect = candidate_rect
             except Exception:
                 pass
         if rect is None:

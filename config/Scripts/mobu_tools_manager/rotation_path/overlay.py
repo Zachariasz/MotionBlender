@@ -354,10 +354,14 @@ class RotationPathOverlayWidget(object):
 
             edge_a_segs = item.get("ribbon_edge_a_segments", ())
             edge_b_segs = item.get("ribbon_edge_b_segments", ())
-            pen_a = QtGui.QPen(_qcolor(QtGui, color, 195), 1.35, solid_pen)
-            pen_b = QtGui.QPen(
-                _qcolor(QtGui, RIBBON_EDGE_B_TINT, 175), 1.25, solid_pen
-            )
+            if item.get("color_mode") == "glitch":
+                pen_a = QtGui.QPen(QtGui.QColor(75, 140, 195, 100), 1.15, solid_pen)
+                pen_b = QtGui.QPen(QtGui.QColor(110, 165, 205, 85), 1.05, solid_pen)
+            else:
+                pen_a = QtGui.QPen(_qcolor(QtGui, color, 195), 1.35, solid_pen)
+                pen_b = QtGui.QPen(
+                    _qcolor(QtGui, RIBBON_EDGE_B_TINT, 175), 1.25, solid_pen
+                )
             for seg in edge_a_segs:
                 _draw_polyline(painter, QtCore, seg, pen_a)
             for seg in edge_b_segs:
@@ -390,21 +394,33 @@ class RotationPathOverlayWidget(object):
 
         if mode == "xyz_trails":
             axis_trails = item.get("axis_trail_segments", {})
+            is_glitch_mode = item.get("color_mode") == "glitch"
+            act_alpha = 115 if is_glitch_mode else 225
             for axis_key, axis_rgba in (
                 ("x", AXIS_X_COLOR),
                 ("y", AXIS_Y_COLOR),
                 ("z", AXIS_Z_COLOR),
             ):
                 dim_list = axis_trails.get(axis_key + "_dim", ())
-                dim_pen = QtGui.QPen(_qcolor(QtGui, axis_rgba, 55), 1.2, solid_pen)
+                dim_pen = QtGui.QPen(_qcolor(QtGui, axis_rgba, 45 if is_glitch_mode else 55), 1.2, solid_pen)
                 for seg in dim_list:
                     _draw_polyline(painter, QtCore, seg, dim_pen)
 
                 act_list = axis_trails.get(axis_key, ())
-                act_pen = QtGui.QPen(_qcolor(QtGui, axis_rgba, 225), 2.1, solid_pen)
+                act_pen = QtGui.QPen(_qcolor(QtGui, axis_rgba, act_alpha), 1.8 if is_glitch_mode else 2.1, solid_pen)
                 act_pen.setCapStyle(round_cap)
                 for seg in act_list:
                     _draw_polyline(painter, QtCore, seg, act_pen)
+
+            axis_glitch_segs = item.get("axis_glitch_segments", ())
+            if axis_glitch_segs:
+                bg_pen_g = QtGui.QPen(QtGui.QColor(12, 16, 22, 135), 4.6, solid_pen)
+                bg_pen_g.setCapStyle(round_cap)
+                for p0, p1, seg_rgba, width in axis_glitch_segs:
+                    _draw_line(painter, QtCore, p0, p1, bg_pen_g)
+                    fg_pen_g = QtGui.QPen(_qcolor(QtGui, seg_rgba), width, solid_pen)
+                    fg_pen_g.setCapStyle(round_cap)
+                    _draw_line(painter, QtCore, p0, p1, fg_pen_g)
 
             cur_axis_tips = item.get("current_axis_tips", {})
             if anchor_now is not None:
@@ -454,6 +470,34 @@ class RotationPathOverlayWidget(object):
             stroke_c = _qcolor(QtGui, KEY_MARKER_STROKE)
             for kp in key_points:
                 _draw_diamond(painter, QtCore, QtGui, kp, 3.6, fill_c, stroke_c)
+
+        glitch_markers = item.get("glitch_markers", ())
+        if glitch_markers:
+            no_brush = _enum(QtCore.Qt, "BrushStyle", "NoBrush")
+            for gx, gy, sev, _frame_num, _score_deg in glitch_markers:
+                pt = QtCore.QPointF(float(gx), float(gy))
+                hot = float(sev) >= 1.5
+                outer_r = 8.0 if hot else 6.8
+                inner_r = 4.6 if hot else 4.0
+                painter.setPen(no_pen)
+                painter.setBrush(
+                    QtGui.QBrush(QtGui.QColor(255, 35, 85, 80 if hot else 58))
+                )
+                painter.drawEllipse(pt, outer_r, outer_r)
+                painter.setBrush(no_brush)
+                painter.setPen(
+                    QtGui.QPen(
+                        QtGui.QColor(255, 55, 100, 240),
+                        1.8 if hot else 1.5,
+                        solid_pen,
+                    )
+                )
+                painter.drawEllipse(pt, inner_r, inner_r)
+                painter.setPen(no_pen)
+                painter.setBrush(
+                    QtGui.QBrush(QtGui.QColor(255, 240, 210, 245))
+                )
+                painter.drawEllipse(pt, 1.8, 1.8)
 
         current_tip = item.get("current_tip")
         if current_tip is not None and mode != "xyz_trails":
@@ -569,6 +613,11 @@ class RotationPathControlBar(object):
             "  border-color: rgba(255, 195, 110, 245);"
             "  color: #FFFFFF;"
             "}"
+            "QPushButton[glitch='true'] {"
+            "  background-color: rgba(195, 42, 78, 240);"
+            "  border-color: rgba(255, 125, 155, 245);"
+            "  color: #FFFFFF;"
+            "}"
             "QPushButton#CloseBtn:hover {"
             "  background-color: rgba(190, 55, 55, 230);"
             "  border-color: rgba(255, 120, 120, 230);"
@@ -589,7 +638,9 @@ class RotationPathControlBar(object):
         self.btn_mode = self._make_btn("Ribbon", "Cycle display mode: Ribbon / Triads / XYZ (V)", "cycle_mode", no_focus)
         self.btn_space = self._make_btn("World", "Cycle reference space: World / Pivot / Local (B)", "cycle_space", no_focus)
         self.btn_aim = self._make_btn("Auto", "Cycle bone aim axis: Auto / +-X / +-Y / +-Z (N)", "cycle_aim", no_focus)
-        self.btn_color = self._make_btn("Track", "Toggle Track Color vs Angular Speed Heatmap (C)", "toggle_color", no_focus)
+        self.btn_color = self._make_btn("Track", "Cycle color mode: Track / Speed / Glitch (C)", "toggle_color", no_focus)
+        self.btn_glitch_thresh = self._make_btn("8°", "Cycle glitch sensitivity threshold: 4° / 8° / 15° / 25°", "cycle_glitch_thresh", no_focus)
+        self.btn_glitch_thresh.setVisible(False)
         self.btn_window = self._make_btn("+-30f", "Cycle time window (W toggle, ,/. resize)", "cycle_window", no_focus)
         self.btn_radius_down = self._make_btn("-", "Decrease arm radius (Alt+[)", "radius_down", no_focus)
         self.btn_radius_up = self._make_btn("+", "Increase arm radius (Alt+])", "radius_up", no_focus)
@@ -605,6 +656,7 @@ class RotationPathControlBar(object):
             self.btn_space,
             self.btn_aim,
             self.btn_color,
+            self.btn_glitch_thresh,
             self.btn_window,
             self.btn_radius_down,
             self.btn_radius_up,
@@ -659,7 +711,15 @@ class RotationPathControlBar(object):
         )
         color_mode = settings.get("color_mode", "track")
         self.btn_color.setText(COLOR_MODE_LABELS.get(color_mode, "Track"))
+        self._set_dynamic_prop(self.btn_color, "glitch", color_mode == "glitch")
         self._set_active_prop(self.btn_color, color_mode == "angular_speed")
+
+        thresh = float(settings.get("glitch_threshold_deg", 8.0))
+        self.btn_glitch_thresh.setText("%g°" % thresh)
+        self.btn_glitch_thresh.setVisible(color_mode == "glitch")
+        self._set_dynamic_prop(
+            self.btn_glitch_thresh, "glitch", color_mode == "glitch"
+        )
 
         if settings.get("window_enabled", True):
             self.btn_window.setText("±%df" % int(settings.get("window_frames", 30)))
@@ -672,8 +732,8 @@ class RotationPathControlBar(object):
         self.widget.adjustSize()
 
     @staticmethod
-    def _set_active_prop(button, is_active):
-        button.setProperty("active", "true" if is_active else "false")
+    def _set_dynamic_prop(button, prop_name, is_active):
+        button.setProperty(str(prop_name), "true" if is_active else "false")
         try:
             style = button.style()
             if style is not None:
@@ -681,6 +741,10 @@ class RotationPathControlBar(object):
                 style.polish(button)
         except Exception:
             pass
+
+    @classmethod
+    def _set_active_prop(cls, button, is_active):
+        cls._set_dynamic_prop(button, "active", is_active)
 
     def position_in_rect(self, rect):
         if not valid_widget(self.widget) or rect is None:

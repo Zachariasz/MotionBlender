@@ -22,11 +22,15 @@ from mobu_tools_manager.rotation_path.math_ops import (
     axis_angle_mat3,
     capture_ribbon_brush_weights,
     compute_rotation_geometry,
+    compute_rotation_glitch_scores,
     compute_rotation_smooth_step,
     detect_bone_aim_and_up,
     euler_to_mat3,
+    find_glitch_peak_indices,
     find_nearest_sample_index,
     geodesic_angle_deg,
+    glitch_severity_color,
+    mat3_log_deg,
     mat3_mul,
     mat3_to_euler,
     orthonormalize_mat3,
@@ -595,6 +599,123 @@ class RotationPathMathTests(unittest.TestCase):
         self.assertEqual(2, len(hl))
         self.assertIsNotNone(cent)
 
+    def test_mat3_log_deg_recovers_axis_angle_across_range(self):
+        v0 = mat3_log_deg(IDENTITY_MAT3)
+        self.assertAlmostEqual(0.0, vec_len(v0), places=5)
+
+        vy = mat3_log_deg(_rot_y(90.0))
+        self.assertAlmostEqual(0.0, vy[0], places=4)
+        self.assertAlmostEqual(90.0, vy[1], places=4)
+        self.assertAlmostEqual(0.0, vy[2], places=4)
+
+        vx_neg = mat3_log_deg(_rot_x(-45.0))
+        self.assertAlmostEqual(-45.0, vx_neg[0], places=4)
+        self.assertAlmostEqual(0.0, vx_neg[1], places=4)
+
+        v180 = mat3_log_deg(_rot_z(180.0))
+        self.assertAlmostEqual(180.0, vec_len(v180), places=4)
+
+    def test_glitch_scores_smooth_fast_spin_and_ramp_stay_clean(self):
+        # Fast constant spin (20 deg/frame) -> zero glitch score
+        spin_rots = tuple(_rot_y(i * 20.0) for i in range(10))
+        seg_scores, _samp = compute_rotation_glitch_scores(spin_rots)
+        self.assertEqual(9, len(seg_scores))
+        for s in seg_scores:
+            self.assertLess(s, 0.05)
+
+        # Smooth linear acceleration ramp (speeds 0, 2, 4, 6, 8, 10 deg/f)
+        angles = [0.0]
+        for step in (0.0, 2.0, 4.0, 6.0, 8.0, 10.0):
+            angles.append(angles[-1] + step)
+        ramp_rots = tuple(_rot_y(a) for a in angles)
+        seg_ramp, _ = compute_rotation_glitch_scores(ramp_rots)
+        for s in seg_ramp[1:-1]:
+            self.assertLess(s, 0.05)
+        self.assertLessEqual(max(seg_ramp), 2.05)
+
+    def test_glitch_scores_catches_spike_step_freeze_kink_and_twist_without_leakage(self):
+        # 1-frame spike of +24 deg at sample 4 on flat track -> no leakage to flat neighbors
+        spike_angles = (0.0, 0.0, 0.0, 0.0, 24.0, 0.0, 0.0, 0.0, 0.0)
+        spike_rots = tuple(_rot_y(a) for a in spike_angles)
+        seg_s, _ = compute_rotation_glitch_scores(spike_rots)
+        self.assertLess(seg_s[0], 0.1)
+        self.assertLess(seg_s[1], 0.1)
+        self.assertLess(seg_s[2], 0.1)
+        self.assertAlmostEqual(24.0, seg_s[3], places=3)
+        self.assertAlmostEqual(24.0, seg_s[4], places=3)
+        self.assertLess(seg_s[5], 0.1)
+        self.assertLess(seg_s[6], 0.1)
+        peaks = find_glitch_peak_indices(seg_s, threshold_deg=8.0)
+        self.assertEqual(1, len(peaks))
+        self.assertEqual(4, peaks[0][0])
+
+        # 1-frame step/snap of +25 deg between sample 3 and 4
+        step_rots = tuple(_rot_y(a) for a in (0.0, 0.0, 0.0, 0.0, 25.0, 25.0, 25.0, 25.0))
+        seg_step, _ = compute_rotation_glitch_scores(step_rots)
+        self.assertAlmostEqual(25.0, seg_step[3], places=3)
+        self.assertLess(seg_step[2], 0.1)
+        self.assertLess(seg_step[4], 0.1)
+        step_peaks = find_glitch_peak_indices(seg_step, threshold_deg=8.0)
+        self.assertEqual(((4, seg_step[3]),), step_peaks)
+
+        # 1-frame freeze inside 20 deg/frame spin
+        freeze_rots = tuple(_rot_y(a) for a in (0.0, 20.0, 40.0, 60.0, 60.0, 80.0, 100.0, 120.0))
+        seg_freeze, _ = compute_rotation_glitch_scores(freeze_rots)
+        self.assertAlmostEqual(20.0, seg_freeze[3], places=3)
+        self.assertLess(seg_freeze[1], 0.1)
+        self.assertLess(seg_freeze[5], 0.1)
+
+        # 90-degree direction kink (15 deg/f around X then 15 deg/f around Z)
+        kink_rots = [
+            _rot_x(-45.0),
+            _rot_x(-30.0),
+            _rot_x(-15.0),
+            IDENTITY_MAT3,
+            _rot_z(15.0),
+            _rot_z(30.0),
+            _rot_z(45.0),
+        ]
+        seg_kink, _ = compute_rotation_glitch_scores(kink_rots)
+        self.assertGreater(seg_kink[2], 10.0)
+        self.assertGreater(seg_kink[3], 10.0)
+        self.assertLess(seg_kink[0], 0.1)
+        self.assertLess(seg_kink[5], 0.1)
+
+        # Pure twist pop around local X aim axis (+18 deg for 1 frame)
+        twist_rots = tuple(_rot_x(a) for a in (0.0, 0.0, 0.0, 18.0, 0.0, 0.0, 0.0))
+        seg_twist, _ = compute_rotation_glitch_scores(twist_rots)
+        self.assertAlmostEqual(18.0, seg_twist[2], places=3)
+        self.assertAlmostEqual(18.0, seg_twist[3], places=3)
+
+    def test_glitch_scores_catches_euler_gimbal_wrap_even_when_so3_unchanged(self):
+        # 360-degree Euler wrap at sample 3 -> identical SO(3) matrices, huge Euler jump
+        rots = (IDENTITY_MAT3,) * 6
+        eulers = (
+            (0.0, 0.0, 0.0),
+            (0.0, 0.0, 0.0),
+            (0.0, 0.0, 0.0),
+            (360.0, 0.0, 0.0),
+            (360.0, 0.0, 0.0),
+            (360.0, 0.0, 0.0),
+        )
+        seg_s, _ = compute_rotation_glitch_scores(rots, local_eulers=eulers)
+        self.assertLess(seg_s[1], 0.1)
+        self.assertGreater(seg_s[2], 300.0)
+        self.assertLess(seg_s[3], 0.1)
+
+    def test_glitch_severity_color_ramps_cool_to_amber_to_hot_red(self):
+        clean = glitch_severity_color(0.0, threshold_deg=8.0)
+        warn = glitch_severity_color(8.0, threshold_deg=8.0)
+        hot = glitch_severity_color(20.0, threshold_deg=8.0)
+        # Clean is cool slate-blue (B > R)
+        self.assertGreater(clean[2], clean[0])
+        # Threshold hits warm amber (high R and G, low B)
+        self.assertEqual(255, warn[0])
+        self.assertGreater(warn[1], 170)
+        # Hot glitch hits vivid crimson-magenta (R=255, low G)
+        self.assertEqual(255, hot[0])
+        self.assertLess(hot[1], 60)
+
 
 class RotationPathSettingsTests(unittest.TestCase):
     def test_settings_defaults_and_validation(self):
@@ -603,6 +724,7 @@ class RotationPathSettingsTests(unittest.TestCase):
         self.assertEqual("world", defaults["space_mode"])
         self.assertEqual("auto", defaults["aim_axis"])
         self.assertEqual("track", defaults["color_mode"])
+        self.assertAlmostEqual(8.0, defaults["glitch_threshold_deg"])
         self.assertTrue(defaults["window_enabled"])
         self.assertEqual(30, defaults["window_frames"])
 
@@ -613,7 +735,8 @@ class RotationPathSettingsTests(unittest.TestCase):
                 "aim_axis": "-y",
                 "radius_scale": 1.75,
                 "window_enabled": False,
-                "color_mode": "angular_speed",
+                "color_mode": "glitch",
+                "glitch_threshold_deg": 15.0,
             }
         )
         self.assertEqual("xyz_trails", custom["display_mode"])
@@ -621,7 +744,8 @@ class RotationPathSettingsTests(unittest.TestCase):
         self.assertEqual("-y", custom["aim_axis"])
         self.assertAlmostEqual(1.75, custom["radius_scale"])
         self.assertFalse(custom["window_enabled"])
-        self.assertEqual("angular_speed", custom["color_mode"])
+        self.assertEqual("glitch", custom["color_mode"])
+        self.assertAlmostEqual(15.0, custom["glitch_threshold_deg"])
 
         with self.assertRaises(ValueError):
             validate_rotation_path_settings({"display_mode": "bogus"})
@@ -631,6 +755,10 @@ class RotationPathSettingsTests(unittest.TestCase):
             validate_rotation_path_settings({"radius_scale": 10.0})
         with self.assertRaises(ValueError):
             validate_rotation_path_settings({"window_frames": 2})
+        with self.assertRaises(ValueError):
+            validate_rotation_path_settings({"glitch_threshold_deg": 0.2})
+        with self.assertRaises(ValueError):
+            validate_rotation_path_settings({"glitch_threshold_deg": 120.0})
 
 
 class RotationPathSamplingAndControllerTests(unittest.TestCase):
@@ -702,6 +830,71 @@ class RotationPathSamplingAndControllerTests(unittest.TestCase):
                 self.assertIn("y", item["axis_trail_segments"])
                 self.assertIn("z", item["axis_trail_segments"])
 
+    def test_build_rotation_overlay_payload_glitch_mode_highlights_segments_and_markers(self):
+        # Smooth 5 deg/frame arc with a single +30 deg spike on sample 4
+        angles = (0.0, 5.0, 10.0, 15.0, 50.0, 25.0, 30.0, 35.0, 40.0)
+        track = RotationTrackCache(
+            model_key="Rig:ForeArm",
+            label="ForeArm",
+            color=(80, 215, 255, 235),
+            sample_times=tuple(i * 10 for i in range(len(angles))),
+            sample_frames=tuple(range(len(angles))),
+            key_times=(0, 40, 80),
+            world_positions=((0.0, 0.0, 0.0),) * len(angles),
+            world_rotations=tuple(_rot_y(a) for a in angles),
+            parent_rotations=(IDENTITY_MAT3,) * len(angles),
+            frame_ticks=10,
+        )
+        vp = [
+            0.02, 0.0, 0.0, 0.0,
+            0.0, 0.02, 0.0, 0.0,
+            0.0, 0.0, 0.02, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        ]
+        rect = (0, 0, 800, 600)
+
+        settings_ribbon = validate_rotation_path_settings(
+            {
+                "display_mode": "ribbon",
+                "color_mode": "glitch",
+                "glitch_threshold_deg": 8.0,
+                "window_enabled": False,
+            }
+        )
+        payload = build_rotation_overlay_payload(
+            (track,), settings_ribbon, vp, rect, current_ticks=40
+        )
+        item = payload[0]
+        self.assertEqual("glitch", item["color_mode"])
+        self.assertEqual((), item["active_tip_polylines"])
+        self.assertEqual(len(angles) - 1, len(item["colored_tip_segments"]))
+        # Clean segment 0 is cool (B > R) and thin; glitch segment 3 is hot red (R=255) and thick
+        _p0, _p1, rgba_clean, w_clean = item["colored_tip_segments"][0]
+        _p2, _p3, rgba_hot, w_hot = item["colored_tip_segments"][3]
+        self.assertGreater(rgba_clean[2], rgba_clean[0])
+        self.assertEqual(255, rgba_hot[0])
+        self.assertGreater(w_hot, w_clean)
+        # Exactly one peak marker on frame 4
+        self.assertEqual(1, len(item["glitch_markers"]))
+        self.assertEqual(4, item["glitch_markers"][0][3])
+
+        # XYZ Trails mode also populates axis_glitch_segments & glitch_markers
+        settings_xyz = validate_rotation_path_settings(
+            {
+                "display_mode": "xyz_trails",
+                "color_mode": "glitch",
+                "glitch_threshold_deg": 8.0,
+                "window_enabled": False,
+            }
+        )
+        payload_xyz = build_rotation_overlay_payload(
+            (track,), settings_xyz, vp, rect, current_ticks=40
+        )
+        item_xyz = payload_xyz[0]
+        self.assertGreater(len(item_xyz["axis_glitch_segments"]), 0)
+        self.assertEqual(1, len(item_xyz["glitch_markers"]))
+        self.assertEqual(4, item_xyz["glitch_markers"][0][3])
+
     def test_controller_toggle_pin_cycle_and_clean_stop(self):
         arm = _FakeModel(
             "ForeArm",
@@ -744,6 +937,16 @@ class RotationPathSamplingAndControllerTests(unittest.TestCase):
             self.assertEqual("pivot", ctrl.settings["space_mode"])
             ctrl.toggle_color_mode()
             self.assertEqual("angular_speed", ctrl.settings["color_mode"])
+            ctrl.toggle_color_mode()
+            self.assertEqual("glitch", ctrl.settings["color_mode"])
+            ctrl.cycle_glitch_threshold()
+            self.assertAlmostEqual(15.0, ctrl.settings["glitch_threshold_deg"])
+            ctrl.cycle_glitch_threshold()
+            self.assertAlmostEqual(25.0, ctrl.settings["glitch_threshold_deg"])
+            ctrl.cycle_glitch_threshold()
+            self.assertAlmostEqual(4.0, ctrl.settings["glitch_threshold_deg"])
+            ctrl.cycle_color_mode()
+            self.assertEqual("track", ctrl.settings["color_mode"])
             ctrl.toggle_pin()
             self.assertTrue(ctrl.pinned)
 

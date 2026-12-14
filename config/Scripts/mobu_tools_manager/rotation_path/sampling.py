@@ -292,6 +292,33 @@ def model_curves_signature(context, models):
     return tuple(sig)
 
 
+def _read_local_euler(model):
+    """Read local Euler (rx, ry, rz) degrees safely without mutating Override layers."""
+    mock_getter = getattr(model, "get_local_euler", None)
+    if callable(mock_getter):
+        try:
+            val = mock_getter()
+            if val is not None and len(val) >= 3:
+                return (float(val[0]), float(val[1]), float(val[2]))
+        except Exception:
+            pass
+
+    if not hasattr(model, "GetVector"):
+        return None
+    try:
+        from pyfbsdk import FBModelTransformationType, FBVector3d
+
+        vec = FBVector3d()
+        model.GetVector(
+            vec,
+            FBModelTransformationType.kModelRotation,
+            False,
+        )
+        return (float(vec[0]), float(vec[1]), float(vec[2]))
+    except Exception:
+        return None
+
+
 def _make_fb_time(ticks):
     try:
         from pyfbsdk import FBTime
@@ -314,6 +341,7 @@ class RotationTrackCache(object):
         "world_positions",
         "world_rotations",
         "parent_rotations",
+        "local_eulers",
         "child_local_offset",
         "default_length",
         "frame_ticks",
@@ -337,6 +365,7 @@ class RotationTrackCache(object):
         frame_ticks=1,
         rotation_order="XYZ",
         pre_rot_mat3=IDENTITY_MAT3,
+        local_eulers=(),
     ):
         self.model_key = str(model_key)
         self.label = str(label)
@@ -347,6 +376,7 @@ class RotationTrackCache(object):
         self.world_positions = list(world_positions)
         self.world_rotations = list(world_rotations)
         self.parent_rotations = tuple(parent_rotations)
+        self.local_eulers = list(local_eulers) if local_eulers else []
         self.child_local_offset = (
             tuple(float(v) for v in child_local_offset)
             if child_local_offset is not None
@@ -456,6 +486,7 @@ def sample_rotation_tracks(
     positions_by_model = {m: [] for m in models}
     rotations_by_model = {m: [] for m in models}
     parent_rots_by_model = {m: [] for m in models}
+    local_eulers_by_model = {m: [] for m in models}
 
     player = getattr(context, "player_control", None)
     scene = getattr(context, "scene", None)
@@ -490,6 +521,7 @@ def sample_rotation_tracks(
                     rot = orthonormalize_mat3(m_mat)
                     positions_by_model[model].append(pos)
                     rotations_by_model[model].append(rot)
+                    local_eulers_by_model[model].append(_read_local_euler(model))
 
                     parent = parents.get(model)
                     if parent is not None and _is_valid_sdk_object(parent):
@@ -511,6 +543,7 @@ def sample_rotation_tracks(
                     )
                     positions_by_model[model].append(pos)
                     rotations_by_model[model].append(orthonormalize_mat3(m_mat))
+                    local_eulers_by_model[model].append(_read_local_euler(model))
                     parent = parents.get(model)
                     if parent is not None:
                         p_mat, _p_pos = _read_world_mat3_and_pos(parent)
@@ -545,6 +578,7 @@ def sample_rotation_tracks(
                 frame_ticks=frame_ticks,
                 rotation_order=model_rotation_order(model),
                 pre_rot_mat3=model_pre_rotation_mat3(model),
+                local_eulers=local_eulers_by_model[model],
             )
         )
     return tuple(tracks)
