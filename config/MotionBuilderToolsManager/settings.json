@@ -89,6 +89,7 @@
       "viewer.motion_path_grab_brush": "",
       "viewer.motion_path_smooth_brush": "",
       "viewer.motion_path_time_offset": "Shift+M",
+      "viewer.rotation_motion_path": "",
       "viewer.toggle_global_local_reference": "X"
     },
     "MotionBuilder": {
@@ -144,13 +145,13 @@
     "contact_floor_y": 0.0,
     "contact_include_rotation": false,
     "contact_min_frames": 3,
-    "contact_sensitivity": 0.302,
+    "contact_sensitivity": 0.446,
     "contact_xz_target": "zone_median",
     "contact_y_target": "floor_zero",
     "falloff_radius": 0.0,
     "feather_auto_tangents": true,
     "feather_mode": "bridge",
-    "feather_window_frames": 6,
+    "feather_window_frames": 8,
     "flatten_edge_tension": 0.65,
     "grab_brush_auto_tangents": false,
     "grab_brush_falloff": "smooth",
@@ -163,7 +164,7 @@
     "knee_pop_soft_margin": 0.08,
     "knee_pop_target_mode": "auto",
     "limb_sculpt_core_frames": 11,
-    "limb_sculpt_falloff_frames": 4,
+    "limb_sculpt_falloff_frames": 7,
     "limb_sculpt_hips_vertical": false,
     "limb_sculpt_sparse_mode": "smart",
     "limb_sculpt_target_mode": "both",
@@ -328,34 +329,34 @@
   },
   "motion_path": {
     "foot_pin_auto_tangents": true,
-    "foot_pin_falloff_frames": 3,
-    "foot_pin_floor_y": -0.0,
-    "foot_pin_lock_rotation": true,
+    "foot_pin_falloff_frames": 5,
+    "foot_pin_floor_y": -0.028113633897568713,
+    "foot_pin_lock_rotation": false,
     "foot_pin_mode": "click_range",
     "foot_pin_radius_px": 75,
     "foot_pin_snap_range": 8.0,
     "grab_auto_tangents": false,
     "grab_falloff": "smooth",
     "grab_lock_selected": true,
-    "grab_radius_px": 70,
+    "grab_radius_px": 75,
     "grab_strength": 1.0,
-    "smooth_auto_tangents": false,
-    "smooth_lock_selected": false,
-    "smooth_radius_px": 55,
-    "smooth_strength": 1.0,
-    "window_enabled": false,
-    "window_frames": 30
+    "smooth_auto_tangents": true,
+    "smooth_lock_selected": true,
+    "smooth_radius_px": 60,
+    "smooth_strength": 0.85,
+    "window_enabled": true,
+    "window_frames": 13
   },
   "motion_path_time_offset": {
-    "channel_scope": "trs",
-    "drag_mode": "key_time",
+    "channel_scope": "all_keyed",
+    "drag_mode": "path_slide",
     "falloff_profile": "smooth",
     "falloff_reach": 10.0,
     "integer_snap": true,
     "key_mode": "auto",
     "object_scope": "active",
     "window_half_frames": 40,
-    "window_mode": "window"
+    "window_mode": "take"
   },
   "quick_favorites": {
     "contexts": {
@@ -539,10 +540,36 @@
           "kind": "feature",
           "label": "3D Foot Pin",
           "target": "viewer.foot_pin"
+        },
+        {
+          "kind": "feature",
+          "label": "Rotation Motion Path",
+          "target": "viewer.rotation_motion_path"
         }
       ]
     },
-    "version": 13
+    "version": 14
+  },
+  "rotation_path": {
+    "aim_axis": "z",
+    "auto_tangents": true,
+    "brush_radius_px": 57,
+    "color_mode": "glitch",
+    "display_mode": "ribbon",
+    "glitch_threshold_deg": 15.0,
+    "grab_falloff": "sphere",
+    "grab_mode": "swing",
+    "lock_selected": false,
+    "radius_scale": 1.0,
+    "ribbon_width_ratio": 0.22,
+    "show_frame_numbers": false,
+    "show_key_markers": true,
+    "smooth_strength": 0.35,
+    "space_mode": "world",
+    "triad_step": 4,
+    "triads_on_keys_only": false,
+    "window_enabled": true,
+    "window_frames": 25
   },
   "story": {
     "clip_path_min_distance": 50.0

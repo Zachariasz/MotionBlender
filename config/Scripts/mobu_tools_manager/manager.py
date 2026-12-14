@@ -1156,7 +1156,6 @@ class MotionBuilderToolsManager(object):
         if self.runtime is not None:
             self.runtime.motion_path_settings = dict(validated)
         self._record("motion_path_settings_updated", values=validated)
-        self._refresh_ui()
         return validated
 
     def motion_path_time_offset_settings(self):
@@ -1190,7 +1189,6 @@ class MotionBuilderToolsManager(object):
         self._record(
             "motion_path_time_offset_settings_updated", values=validated
         )
-        self._refresh_ui()
         return validated
 
     def rotation_path_settings(self):
@@ -1218,7 +1216,6 @@ class MotionBuilderToolsManager(object):
         if self.runtime is not None:
             self.runtime.rotation_path_settings = dict(validated)
         self._record("rotation_path_settings_updated", values=validated)
-        self._refresh_ui()
         return validated
 
     def quick_favorites_settings(self):

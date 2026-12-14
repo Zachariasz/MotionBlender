@@ -1,0 +1,114 @@
+{
+  "presets": [
+    {
+      "effectors": {
+        "0": {
+          "pin_r": false,
+          "pin_t": false,
+          "pull": 0.0,
+          "reach_r": 100.0,
+          "reach_t": 100.0
+        },
+        "1": {
+          "pin_r": false,
+          "pin_t": false,
+          "pull": 0.0,
+          "reach_r": 100.0,
+          "reach_t": 100.0
+        },
+        "2": {
+          "pin_r": false,
+          "pin_t": false,
+          "pull": 0.0,
+          "reach_r": 100.0,
+          "reach_t": 100.0
+        }
+      },
+      "id": "preset_1",
+      "name": "Feet & Hips"
+    },
+    {
+      "effectors": {
+        "0": {
+          "pin_r": true,
+          "pin_t": true,
+          "pull": 0.0,
+          "reach_r": 100.0,
+          "reach_t": 100.0
+        },
+        "1": {
+          "pin_r": true,
+          "pin_t": true,
+          "pull": 0.0,
+          "reach_r": 100.0,
+          "reach_t": 100.0
+        },
+        "2": {
+          "pin_r": true,
+          "pin_t": true,
+          "pull": 0.0,
+          "reach_r": 100.0,
+          "reach_t": 100.0
+        },
+        "4": {
+          "pin_r": false,
+          "pin_t": false,
+          "pull": 0.0,
+          "reach_r": 100.0,
+          "reach_t": 100.0
+        }
+      },
+      "id": "preset_4",
+      "name": "Sword"
+    },
+    {
+      "effectors": {
+        "0": {
+          "pin_r": true,
+          "pin_t": true,
+          "pull": 0.0,
+          "reach_r": 100.0,
+          "reach_t": 100.0
+        },
+        "1": {
+          "pin_r": true,
+          "pin_t": true,
+          "pull": 0.0,
+          "reach_r": 100.0,
+          "reach_t": 100.0
+        },
+        "11": {
+          "pin_r": true,
+          "pin_t": true,
+          "pull": 0.0,
+          "reach_r": 100.0,
+          "reach_t": 100.0
+        },
+        "12": {
+          "pin_r": true,
+          "pin_t": true,
+          "pull": 0.0,
+          "reach_r": 100.0,
+          "reach_t": 100.0
+        },
+        "2": {
+          "pin_r": true,
+          "pin_t": true,
+          "pull": 0.0,
+          "reach_r": 100.0,
+          "reach_t": 100.0
+        },
+        "4": {
+          "pin_r": false,
+          "pin_t": false,
+          "pull": 0.0,
+          "reach_r": 100.0,
+          "reach_t": 100.0
+        }
+      },
+      "id": "preset_5",
+      "name": "Toes"
+    }
+  ],
+  "version": 1
+}

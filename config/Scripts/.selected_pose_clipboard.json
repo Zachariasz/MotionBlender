@@ -1,6 +1,6 @@
 {
   "count": 1,
-  "created_at": "2026-12-12T17:41:21",
+  "created_at": "2026-12-14T18:52:27",
   "models": [
     {
       "class_name": "FBModelMarker",
@@ -14,18 +14,18 @@
           },
           {
             "class": "FBModelMarker",
-            "full_name": "Model::Character_Ctrl:RightWristEffector",
-            "long_name": "Character_Ctrl:RightWristEffector",
-            "name": "RightWristEffector"
+            "full_name": "Model::Character_Ctrl:RightFootEffector",
+            "long_name": "Character_Ctrl:RightFootEffector",
+            "name": "RightFootEffector"
           }
         ]
       },
-      "key": "{\"path\":[{\"class\":\"FBModelMarker\",\"full_name\":\"Model::Character_Ctrl:Reference\",\"long_name\":\"Character_Ctrl:Reference\",\"name\":\"Reference\"},{\"class\":\"FBModelMarker\",\"full_name\":\"Model::Character_Ctrl:RightWristEffector\",\"long_name\":\"Character_Ctrl:RightWristEffector\",\"name\":\"RightWristEffector\"}]}",
-      "label": "FBModelMarker: Character_Ctrl:RightWristEffector",
+      "key": "{\"path\":[{\"class\":\"FBModelMarker\",\"full_name\":\"Model::Character_Ctrl:Reference\",\"long_name\":\"Character_Ctrl:Reference\",\"name\":\"Reference\"},{\"class\":\"FBModelMarker\",\"full_name\":\"Model::Character_Ctrl:RightFootEffector\",\"long_name\":\"Character_Ctrl:RightFootEffector\",\"name\":\"RightFootEffector\"}]}",
+      "label": "FBModelMarker: Character_Ctrl:RightFootEffector",
       "rotation": [
-        -84.25088905841898,
-        -12.707357822063315,
-        -130.5510637927204
+        2.12594735881986,
+        -1.777704879633363,
+        3.6016881517407704
       ],
       "scaling": [
         1.0,
@@ -33,13 +33,13 @@
         1.0
       ],
       "translation": [
-        42.09526824951172,
-        143.61856079101562,
-        54.47525405883789
+        -51.20940017700195,
+        2.8191089630126953,
+        1.7946319580078125
       ]
     }
   ],
-  "take": "sword_parry_high_left",
+  "take": "sword_parry_thrust",
   "tool": "Copy Selected Pose",
   "version": 1
 }

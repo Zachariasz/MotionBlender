@@ -90,40 +90,17 @@ def find_visible_viewer_surface(context=None):
         str(ui_ctx.get("hovered") or "").lower() == "viewer"
         and _valid_widget(surface)
     ):
-        return surface
-
-    finder = getattr(context, "find_ui_surface_attachment", None)
-    if callable(finder):
         try:
-            attachment = finder("viewer")
-            if isinstance(attachment, (tuple, list)) and attachment:
-                candidate = attachment[0]
-                if _valid_widget(candidate):
-                    return candidate
+            if int(surface.width()) > 80 and int(surface.height()) > 60:
+                return surface
         except Exception:
             pass
 
-    try:
-        try:
-            from PySide6 import QtWidgets
-        except ImportError:
-            from PySide2 import QtWidgets
-        app = QtWidgets.QApplication.instance()
-        if app is not None:
-            for top in app.topLevelWidgets():
-                if not _valid_widget(top) or not top.isVisible():
-                    continue
-                for child in top.findChildren(QtWidgets.QWidget):
-                    if not _valid_widget(child) or not child.isVisible():
-                        continue
-                    try:
-                        acc = str(child.accessibleName() or "").strip().lower()
-                    except Exception:
-                        acc = ""
-                    if "viewer" in acc and child.width() > 60 and child.height() > 60:
-                        return child
-    except Exception:
-        pass
+    from ..motion_path.trajectory import reacquire_viewer_surface
+
+    reacquired = reacquire_viewer_surface(context)
+    if _valid_widget(reacquired):
+        return reacquired
     return surface if _valid_widget(surface) else None
 
 
@@ -1171,6 +1148,17 @@ class MotionPathTimeOffsetController(object):
         button = payload.get("button")
         if self.dragging:
             return False
+        if event_type in ("key_press", "key_release"):
+            key = str(payload.get("key") or "").upper()
+            if (
+                key in (" ", "SPACE")
+                and not payload.get("control")
+                and not payload.get("alt")
+                and not payload.get("meta")
+            ):
+                self._projection_dirty = True
+                self._start_refresh_timer()
+                return True
         if event_type == "wheel" and not payload.get("shift"):
             self._projection_dirty = True
             self._start_refresh_timer()
