@@ -326,6 +326,9 @@ class CtrlRmbDragScrubService(object):
                     system.Scene.Evaluate()
             except Exception:
                 pass
+            notify = getattr(self.context, "notify_time_changed", None)
+            if callable(notify):
+                notify("ctrl_rmb_drag")
 
         return True
 
@@ -351,6 +354,9 @@ class CtrlRmbDragScrubService(object):
                 player.Goto(self._start_time)
             except Exception:
                 pass
+            notify = getattr(self.context, "notify_time_changed", None)
+            if callable(notify):
+                notify("ctrl_rmb_drag")
 
         if self._original_snap_mode is not None and player and hasattr(player, "SnapMode"):
             try:

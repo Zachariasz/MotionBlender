@@ -44,10 +44,14 @@ def _frame_bounds(take, time_mode):
     return first, last
 
 
-def _goto_frame(player, sdk, frame, time_mode):
+def _goto_frame(player, sdk, frame, time_mode, context=None):
     target = sdk.FBTime(0)
     target.SetFrame(int(frame), time_mode)
     player.Goto(target)
+    if context is not None:
+        notify = getattr(context, "notify_time_changed", None)
+        if callable(notify):
+            notify("timeline_navigation")
     return target
 
 
@@ -77,7 +81,7 @@ def jump_by_frames(context, frame_delta, sdk=None):
     first, last = _frame_bounds(context.take, time_mode)
     source = _current_frame(context.system, time_mode)
     target = max(first, min(last, source + int(frame_delta)))
-    _goto_frame(player, sdk, target, time_mode)
+    _goto_frame(player, sdk, target, time_mode, context=context)
     return _report(
         "frame_step",
         source,
@@ -95,7 +99,7 @@ def jump_to_take_boundary(context, first, sdk=None):
     start, end = _frame_bounds(context.take, time_mode)
     source = _current_frame(context.system, time_mode)
     target = start if first else end
-    _goto_frame(player, sdk, target, time_mode)
+    _goto_frame(player, sdk, target, time_mode, context=context)
     return _report(
         "take_start" if first else "take_end",
         source,
@@ -161,6 +165,9 @@ def jump_to_marker(context, direction, sdk=None):
         marker_time = take.GetTimeMarkTime(marker_index)
         target = int(marker_time.GetFrame(time_mode))
         player.Goto(sdk.FBTime(int(marker_time.Get())))
+        notify = getattr(context, "notify_time_changed", None)
+        if callable(notify):
+            notify("timeline_navigation")
     except Exception as error:
         raise RuntimeError("Could not jump to the current take marker.") from error
     return _report(

@@ -145,8 +145,11 @@ Feature modules must not create competing lifecycle singletons in `builtins`.
 - Focused visible-FCurve discovery and graph-view transforms. Hidden channels
   with selected keys are never action targets.
 - One Qt application event filter and UI-context classifier.
-- One input router, interaction coordinator, cursor/overlay coordinator, and
-  coalesced evaluation scheduler.
+- One input router, interaction coordinator, cursor/overlay coordinator,
+  transport time-change observer channel (`add_time_change_observer` /
+  `notify_time_changed`, keeping 3D Rotation Motion Path and Motion Path
+  overlays synchronized immediately during Win32 `Ctrl+Wheel`, `Ctrl+RMB`, and
+  hotkey scrubbing), and coalesced evaluation scheduler.
 - Undo helpers and manager-owned HIK character manipulation.
 - Shared Story settings and diagnostics.
 

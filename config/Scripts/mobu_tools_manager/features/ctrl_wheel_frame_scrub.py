@@ -142,6 +142,10 @@ class CtrlWheelFrameScrubService(object):
                 moved += direction
             self.last_moved = moved
             self.last_error = None
+            if moved:
+                notify = getattr(self.context, "notify_time_changed", None)
+                if callable(notify):
+                    notify("ctrl_wheel")
             return True
         except Exception as error:
             self.last_error = str(error)

@@ -562,6 +562,7 @@ class RotationPathController(object):
         self._control_bar = None
         self._overlay_rect = None
         self._observer_attached = False
+        self._time_observer_attached = False
         self._tick_timer = None
         self._resample_timer = None
         self._last_view_sig = None
@@ -811,6 +812,14 @@ class RotationPathController(object):
             except Exception:
                 pass
 
+        add_time_obs = getattr(self.context, "add_time_change_observer", None)
+        if callable(add_time_obs) and not self._time_observer_attached:
+            try:
+                add_time_obs(self._on_time_changed)
+                self._time_observer_attached = True
+            except Exception:
+                pass
+
         self.active = True
         self.force_resample()
         return True
@@ -835,6 +844,16 @@ class RotationPathController(object):
                 except Exception:
                     pass
             self._observer_attached = False
+        if self._time_observer_attached:
+            rem_time_obs = getattr(
+                self.context, "remove_time_change_observer", None
+            )
+            if callable(rem_time_obs):
+                try:
+                    rem_time_obs(self._on_time_changed)
+                except Exception:
+                    pass
+            self._time_observer_attached = False
         if self._overlay is not None:
             self._overlay.destroy()
             self._overlay = None
@@ -2084,6 +2103,17 @@ class RotationPathController(object):
             self._schedule_tick(32)
             self._schedule_resample(RESAMPLE_DEBOUNCE_MS)
         return False
+
+    def _on_time_changed(self, source=None):
+        del source
+        if not self.active or self._stroking:
+            return
+        if not self._sync_app_visibility():
+            return
+        before_sig = self._last_view_sig
+        self._reproject(force=False)
+        if self._last_view_sig == before_sig:
+            self._schedule_tick(FAST_REPROJECT_MS)
 
     def _has_live_pose_drift(self, current_ticks):
         if not self.tracks or not self._tracked_models or current_ticks is None:

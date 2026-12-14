@@ -3989,6 +3989,16 @@ class CommandContext(object):
     def remove_ui_event_observer(self, callback):
         return self._runtime.ui.remove_event_observer(callback)
 
+    def add_time_change_observer(self, callback):
+        """Observe transport time changes emitted by manager-owned scrubbers."""
+        return self._runtime.add_time_change_observer(callback)
+
+    def remove_time_change_observer(self, callback):
+        return self._runtime.remove_time_change_observer(callback)
+
+    def notify_time_changed(self, source=None):
+        return self._runtime.notify_time_changed(source=source)
+
 
 class RuntimeServices(object):
     LEGACY_PRECISION_SERVICE_ATTRS = (
@@ -4062,6 +4072,31 @@ class RuntimeServices(object):
         self._file_open_callback = self._on_file_reset
         self._file_new_callback = self._on_file_reset
         self._take_identity = None
+        self._time_change_observers = []
+
+    def add_time_change_observer(self, callback):
+        if not callable(callback):
+            raise TypeError("time change observer must be callable")
+        if callback not in self._time_change_observers:
+            self._time_change_observers.append(callback)
+        return callback
+
+    def remove_time_change_observer(self, callback):
+        try:
+            self._time_change_observers.remove(callback)
+            return True
+        except ValueError:
+            return False
+
+    def notify_time_changed(self, source=None):
+        notified = 0
+        for callback in tuple(self._time_change_observers):
+            try:
+                callback(source)
+                notified += 1
+            except Exception:
+                pass
+        return notified
 
     def _record(self, event, **data):
         if self.diagnostics:
@@ -4293,5 +4328,6 @@ class RuntimeServices(object):
         self.overlays.stop()
         self.graph_transforms.clear()
         self.hik.invalidate()
+        self._time_change_observers = []
         self.started = False
         self._record("runtime_stopped")

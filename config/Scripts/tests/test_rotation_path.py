@@ -357,6 +357,7 @@ class _FakeContext(object):
         self.input = _FakeInput()
         self.overlays = _FakeOverlays()
         self.observers = []
+        self.time_observers = []
         self.rotation_path_settings = dict(DEFAULTS)
 
     def add_ui_event_observer(self, cb):
@@ -365,6 +366,18 @@ class _FakeContext(object):
     def remove_ui_event_observer(self, cb):
         if cb in self.observers:
             self.observers.remove(cb)
+
+    def add_time_change_observer(self, cb):
+        if cb not in self.time_observers:
+            self.time_observers.append(cb)
+
+    def remove_time_change_observer(self, cb):
+        if cb in self.time_observers:
+            self.time_observers.remove(cb)
+
+    def notify_time_changed(self, source=None):
+        for cb in tuple(self.time_observers):
+            cb(source)
 
 
 class _FakeOverlay(object):
@@ -1196,6 +1209,58 @@ class RotationPathSamplingAndControllerTests(unittest.TestCase):
             ctrl.set_edit_mode("grab")
             ctrl.handle_input({"type": "key_press", "key": "ENTER", "auto_repeat": False})
             self.assertEqual("view", ctrl.edit_mode)
+
+    def test_controller_time_change_observer_reprojects_immediately_and_falls_back_when_deferred(self):
+        arm = _FakeModel(
+            "ForeArm",
+            lambda t: (_rot_y(t * 2.0), (0.0, 0.0, 0.0)),
+        )
+        ctx = _FakeContext([arm], start_ticks=0, stop_ticks=50, current_ticks=10)
+        vp = [
+            0.02, 0.0, 0.0, 0.0,
+            0.0, 0.02, 0.0, 0.0,
+            0.0, 0.0, 0.02, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        ]
+        with mock.patch(
+            "mobu_tools_manager.rotation_path.controller.resolve_viewer_surface_and_rect",
+            return_value=(None, (0, 0, 800, 600), None),
+        ), mock.patch(
+            "mobu_tools_manager.rotation_path.controller.capture_camera_state",
+            return_value=(None, (0, 0, 800, 600), vp, None, (0.0, 0.0, -1.0)),
+        ), mock.patch(
+            "mobu_tools_manager.rotation_path.controller.RotationPathOverlayWidget",
+            _FakeOverlay,
+        ), mock.patch(
+            "mobu_tools_manager.rotation_path.controller.RotationPathControlBar",
+            _FakeControlBar,
+        ), mock.patch(
+            "mobu_tools_manager.rotation_path.sampling.frame_ticks_for_context",
+            return_value=10,
+        ):
+            ctrl = toggle_rotation_path(ctx)
+            self.assertEqual(1, len(ctx.time_observers))
+            tip_before = ctrl._overlay.payload[0]["current_tip"]
+
+            scheduled = []
+            with mock.patch.object(
+                ctrl,
+                "_schedule_tick",
+                side_effect=lambda delay_ms=16: scheduled.append(delay_ms),
+            ):
+                # Case 1: LocalTime updated synchronously (e.g. StepForward/Goto)
+                ctx.system.LocalTime = _FakeTime(40)
+                ctx.notify_time_changed("ctrl_wheel")
+                tip_after = ctrl._overlay.payload[0]["current_tip"]
+                self.assertNotEqual(tip_before, tip_after)
+                self.assertEqual([], scheduled)
+
+                # Case 2: LocalTime not committed yet -> schedules single 16ms fallback tick
+                ctx.notify_time_changed("ctrl_wheel")
+                self.assertEqual([16], scheduled)
+
+            toggle_rotation_path(ctx)
+            self.assertEqual(0, len(ctx.time_observers))
 
 
 if __name__ == "__main__":

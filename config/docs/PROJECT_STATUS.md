@@ -262,6 +262,19 @@ These areas require live checks and should receive focused tests when modified.
   Verified via `compileall`, 669/669 `py` offline tests (34 skipped), 76/76
   targeted PySide6 tests in `mobupy.exe`, and standalone `FBFCurve()` + feature
   reload in live MotionBuilder 2026.
+- Rotation Motion Path / 3D Motion Path `Ctrl+Wheel` sync fix (2026-12-14):
+  added a shared `RuntimeServices` / `CommandContext` transport time-change
+  observer channel (`add_time_change_observer`, `remove_time_change_observer`,
+  `notify_time_changed`, cleared on `RuntimeServices.stop()`) so native
+  `WH_MOUSE_LL` `Ctrl+Wheel` stepping (`features/ctrl_wheel_frame_scrub.py`),
+  keyboard timeline jumps (`features/timeline_navigation.py`), and `Ctrl+RMB`
+  scrubbing (`features/ctrl_rmb_drag_scrub.py`) notify `RotationPathController`
+  and `MotionPathBrushBase` immediately without waiting for subsequent Qt
+  events. Added unit tests in `tests/test_runtime_services.py`,
+  `tests/test_native_input_services.py`, `tests/test_rotation_path.py`, and
+  `tests/test_motion_path_brush.py`. Verified via `compileall`, 707/707 `py`
+  offline tests (34 skipped), and live MotionBuilder 2026 reload + native
+  `Ctrl+Wheel` reprojection check via Antigravity Bridge.
 - Local documentation links must be verified after all edits.
 
 Do not infer that code tests passed from this documentation pass.

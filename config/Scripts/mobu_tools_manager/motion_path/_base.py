@@ -92,6 +92,7 @@ class MotionPathBrushBase(object):
         self._native_drag_button = None
         self._refresh_timer = None
         self._observer_attached = False
+        self._time_observer_attached = False
 
         self.camera = None
         self.view_proj = None
@@ -266,6 +267,13 @@ class MotionPathBrushBase(object):
                 self._observer_attached = True
             except Exception:
                 pass
+        add_time_obs = getattr(self.context, "add_time_change_observer", None)
+        if callable(add_time_obs) and not self._time_observer_attached:
+            try:
+                add_time_obs(self._on_time_changed)
+                self._time_observer_attached = True
+            except Exception:
+                pass
         self.active = True
         self._sync_camera_and_projection(force=True)
         self._update_overlay(repaint_immediately=True)
@@ -292,6 +300,16 @@ class MotionPathBrushBase(object):
                 except Exception:
                     pass
             self._observer_attached = False
+        if self._time_observer_attached:
+            rem_time_obs = getattr(
+                self.context, "remove_time_change_observer", None
+            )
+            if callable(rem_time_obs):
+                try:
+                    rem_time_obs(self._on_time_changed)
+                except Exception:
+                    pass
+            self._time_observer_attached = False
         self._stop_refresh_timer()
         self._end_stroke(commit=True)
         try:
@@ -409,6 +427,15 @@ class MotionPathBrushBase(object):
         except Exception:
             pass
         return False
+
+    def _on_time_changed(self, source=None):
+        del source
+        if not self.active or self._is_stroking():
+            return
+        if self._sync_camera_and_projection(force=False):
+            self._update_overlay()
+        else:
+            self._schedule_projection_refresh(16)
 
     def _is_playing(self):
         try:
