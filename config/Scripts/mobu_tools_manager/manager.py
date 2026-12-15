@@ -8,6 +8,13 @@ import re
 import time
 import traceback
 
+from .bundle import (
+    allowed_feature_ids,
+    hotkeys_mode,
+    load_bundle_manifest,
+    resident_bindings_for_feature,
+    toolbar_enabled,
+)
 from .catalog import FEATURES, FEATURE_BY_ID
 from .diagnostics import Diagnostics
 from .legacy import LegacyAdapter
@@ -15,13 +22,22 @@ from .native import NativeAdapter
 from .settings import SettingsStore
 from .shortcuts import (
     NativeActionDispatcher,
+    ShortcutConflict,
     ShortcutManager,
     action_script_slots,
+    detect_resident_shortcut_conflicts,
+    ensure_user_action_script,
+    ensure_writable_keyboard_profile,
+    find_conflicts,
+    find_free_action_slot,
     find_keyboard_profile,
+    is_managed_action_script_entry,
     keyboard_actions,
+    normalize_binding,
     parse_profile_name,
     read_text,
     split_bindings,
+    write_generated_action_wrapper,
 )
 
 
@@ -37,14 +53,23 @@ class MotionBuilderToolsManager(object):
         "scale": "_scale_selected_by_mouse_distance_active_controller",
     }
 
-    def __init__(self, scripts_root=None):
+    def __init__(self, scripts_root=None, bundle_manifest=None):
         self.scripts_root = os.path.abspath(
             scripts_root or os.path.dirname(os.path.dirname(__file__))
         )
+        self.bundle_manifest = (
+            bundle_manifest
+            if isinstance(bundle_manifest, dict)
+            else load_bundle_manifest()
+        )
+        self._allowed_feature_ids = allowed_feature_ids(self.bundle_manifest)
+        self.user_config_path = ""
+        self.install_config_path = ""
         self.diagnostics = Diagnostics()
         self.adapters = {}
         self.resident_adapters = {}
         self._running_features = set()
+        self._hotkey_conflicts = {}
         self.runtime = None
         self.settings = None
         self.shortcut_manager = None
@@ -78,9 +103,219 @@ class MotionBuilderToolsManager(object):
 
         return pyfbsdk
 
+    def catalog_features(self):
+        """Return active catalog features (filtered in bundle mode)."""
+        if self._allowed_feature_ids is None:
+            return tuple(FEATURES)
+        return tuple(
+            feature
+            for feature in FEATURES
+            if feature.id in self._allowed_feature_ids
+        )
+
+    def has_feature(self, feature_id):
+        fid = str(feature_id)
+        if fid not in FEATURE_BY_ID:
+            return False
+        if self._allowed_feature_ids is None:
+            return True
+        return fid in self._allowed_feature_ids
+
+    def _effective_action_slot(self, feature):
+        if self.settings is not None:
+            allocated = self.settings.allocated_slot(feature.id)
+            if allocated is not None:
+                return allocated
+        return feature.action_slot
+
+    def _read_action_script_slots(self):
+        path = os.path.join(self.scripts_root, "ActionScript.txt")
+        if not os.path.isfile(path):
+            return None
+        try:
+            return action_script_slots(read_text(path))
+        except Exception:
+            return None
+
+    def _owns_action_slot(self, feature):
+        """Return True only when writing/clearing the ActionScript slot is safe.
+
+        Protects any foreign user scripts mapped in ActionScript.txt.
+        """
+        slot = self._effective_action_slot(feature)
+        if slot is None:
+            return False
+        slots = self._read_action_script_slots()
+        if self.bundle_manifest is not None:
+            if not slots:
+                return False
+            entry = slots.get(slot, "")
+            return is_managed_action_script_entry(
+                self.scripts_root, entry, feature_id=feature.id
+            )
+        if slots is None:
+            return True
+        entry = slots.get(slot, "")
+        if not entry:
+            return True
+        return is_managed_action_script_entry(self.scripts_root, entry)
+
+    def _ensure_owned_action_slot(self, feature):
+        """Ensure feature owns an ActionScript slot, allocating a free one if needed."""
+        if self._owns_action_slot(feature):
+            return self._effective_action_slot(feature)
+        action_script_path = ensure_user_action_script(
+            self.scripts_root, self.install_config_path
+        )
+        text = read_text(action_script_path)
+        preferred = (
+            feature.action_slot
+            if self.bundle_manifest is None
+            else None
+        )
+        slot = find_free_action_slot(text, preferred_slot=preferred)
+        if slot is None:
+            raise RuntimeError(
+                "No free ActionScript slot is available in ActionScript.txt."
+            )
+        wrapper_path = write_generated_action_wrapper(
+            self.scripts_root, feature.id
+        )
+        self.shortcut_manager.action_script_path = action_script_path
+        self.shortcut_manager.install_wrappers({slot: wrapper_path})
+        if self.settings is not None:
+            self.settings.set_allocated_slot(feature.id, slot)
+        self._record(
+            "action_slot_allocated",
+            feature.id,
+            slot=slot,
+            wrapper=wrapper_path,
+        )
+        return slot
+
+    def _detect_bundle_hotkey_conflicts(self):
+        """Inspect active Keyboard profile for resident hotkey collisions."""
+        self._hotkey_conflicts = {}
+        if (
+            self.bundle_manifest is None
+            or not self.keyboard_path
+            or not os.path.isfile(self.keyboard_path)
+        ):
+            return {}
+        try:
+            keyboard_text = read_text(self.keyboard_path)
+        except Exception:
+            return {}
+        action_script_text = ""
+        action_script_path = os.path.join(self.scripts_root, "ActionScript.txt")
+        if os.path.isfile(action_script_path):
+            try:
+                action_script_text = read_text(action_script_path)
+            except Exception:
+                action_script_text = ""
+        resident_map = {}
+        for feature in self.catalog_features():
+            bindings = resident_bindings_for_feature(feature)
+            if bindings:
+                resident_map[feature.id] = bindings
+        found = detect_resident_shortcut_conflicts(
+            keyboard_text,
+            resident_map,
+            action_script_text=action_script_text,
+            scripts_root=self.scripts_root,
+        )
+        grouped = {}
+        for item in found:
+            grouped.setdefault(item["feature_id"], []).append(item)
+        self._hotkey_conflicts = grouped
+        if grouped:
+            self._record(
+                "bundle_hotkey_conflicts_detected",
+                count=len(grouped),
+                features=sorted(grouped.keys()),
+            )
+        return grouped
+
+    def _default_bundle_binding(self, feature, actions, mode):
+        """Choose a safe initial binding for bundled tools without touching Keyboard files."""
+        if mode == "menu_only":
+            return ""
+        if feature.id != "ui.quick_favorites":
+            return ""
+        if mode == "enabled":
+            return feature.default_shortcut or "{NONE:Q*DN}"
+        # Safe mode for Quick Favorites: bind Q unless Q is occupied by a user script
+        # or Maya's Select Tool (pick_mode_object); otherwise fall back to Shift+Q if free.
+        q_blocked = False
+        shft_q_blocked = False
+        for action_key, record in (actions or {}).items():
+            upper_bindings = tuple(b.upper() for b in record.get("bindings", ()))
+            if "{NONE:Q*DN}" in upper_bindings:
+                if (
+                    action_key.startswith("action.global.script")
+                    or action_key == "action.viewer.pick_mode_object"
+                ):
+                    q_blocked = True
+            if "{SHFT:Q*DN}" in upper_bindings:
+                shft_q_blocked = True
+        if not q_blocked:
+            return "{NONE:Q*DN}"
+        if not shft_q_blocked:
+            return "{SHFT:Q*DN}"
+        return ""
+
+    def _dispatch_bundle_shortcut(self, payload):
+        """Dispatch direct InputRouter shortcuts (all bundle shortcuts + Quick Favorites in full mode)."""
+        if self.settings is None or self.runtime is None:
+            return False
+        self._sync_active_keyboard_profile()
+        if self.bundle_manifest is None:
+            # In full repo mode, provide direct InputRouter fallback for Quick Favorites
+            # so Q / Shift+Q works on any PC & keyboard profile without Program Files symlinks.
+            if self.has_feature("ui.quick_favorites") and self.is_enabled(
+                "ui.quick_favorites"
+            ):
+                qf = self.feature("ui.quick_favorites")
+                binding = str(
+                    self.settings.binding(
+                        self.profile_name, qf.id, qf.default_shortcut
+                    )
+                    or ""
+                ).strip()
+                if not binding and not self._is_shortcut_explicitly_cleared(
+                    self.profile_name, qf.id
+                ):
+                    binding = str(qf.default_shortcut or "").strip()
+                if binding and self.runtime.input._matches_mobu_binding(
+                    payload, binding
+                ):
+                    self.dispatch(qf.id)
+                    return True
+            return False
+        dedicated_resident_ids = set(self.TRANSFORM_FEATURES.values())
+        for feature in self.catalog_features():
+            if feature.id in dedicated_resident_ids:
+                continue
+            if feature.resident and feature.id != "ui.quick_favorites":
+                continue
+            if not self.is_enabled(feature.id):
+                continue
+            binding = str(
+                self.settings.binding(self.profile_name, feature.id, "") or ""
+            ).strip()
+            if not binding:
+                continue
+            if self.runtime.input._matches_mobu_binding(payload, binding):
+                self.dispatch(feature.id)
+                return True
+        return False
+
     def _initialize_paths(self):
         sdk = self._sdk()
         user_config = os.path.abspath(sdk.FBSystem().UserConfigPath)
+        install_config = os.path.abspath(sdk.FBSystem().ConfigPath)
+        self.user_config_path = user_config
+        self.install_config_path = install_config
         settings_dir = os.path.join(user_config, "MotionBuilderToolsManager")
         self.settings = SettingsStore(settings_dir)
         self.settings.load()
@@ -98,7 +333,7 @@ class MotionBuilderToolsManager(object):
             )
         self.keyboard_path = find_keyboard_profile(
             user_config,
-            os.path.abspath(sdk.FBSystem().ConfigPath),
+            install_config,
             self.profile_name,
         )
         self.settings.data["active_profile"] = self.profile_name
@@ -112,6 +347,27 @@ class MotionBuilderToolsManager(object):
         except Exception:
             return ""
 
+    def _is_shortcut_explicitly_cleared(self, profile_name, feature_id):
+        if self.settings is None:
+            return False
+        cleared = self.settings.data.get("cleared_bindings")
+        if not isinstance(cleared, dict):
+            return False
+        items = cleared.get(profile_name)
+        return isinstance(items, list) and feature_id in items
+
+    def _mark_shortcut_cleared(self, profile_name, feature_id, cleared_flag):
+        if self.settings is None:
+            return
+        cleared = self.settings.data.setdefault("cleared_bindings", {})
+        items = list(cleared.get(profile_name) or ())
+        if cleared_flag:
+            if feature_id not in items:
+                items.append(feature_id)
+        else:
+            items = [item for item in items if item != feature_id]
+        cleared[profile_name] = items
+
     def _seed_profile_bindings(self, profile_name, keyboard_path):
         """Import missing per-profile manager bindings from its keyboard file."""
         bindings = self.settings.profile_bindings(profile_name)
@@ -121,24 +377,44 @@ class MotionBuilderToolsManager(object):
                 actions = keyboard_actions(read_text(keyboard_path))
             except Exception:
                 actions = {}
-        for feature in FEATURES:
+        mode = hotkeys_mode(self.bundle_manifest)
+        changed = False
+        for feature in self.catalog_features():
+            existing = bindings.get(feature.id)
             if feature.id in bindings:
-                continue
-            binding = feature.default_shortcut
-            if feature.action_slot is not None:
+                # Repair stale empty Quick Favorites bindings left by older versions
+                # unless the user explicitly cleared the shortcut via Manager UI.
+                if (
+                    feature.id != "ui.quick_favorites"
+                    or str(existing or "").strip()
+                    or self._is_shortcut_explicitly_cleared(profile_name, feature.id)
+                ):
+                    continue
+            if self.bundle_manifest is not None and not self._owns_action_slot(feature):
+                binding = self._default_bundle_binding(feature, actions, mode)
+            elif feature.id == "ui.quick_favorites":
+                # Respect Maya's Select Tool (Q) by defaulting Quick Favorites to Shift+Q
+                # when Q is already bound to pick_mode_object and script37 has no binding.
+                binding = self._default_bundle_binding(feature, actions, "safe")
+            else:
+                binding = feature.default_shortcut
+            slot = self._effective_action_slot(feature)
+            if slot is not None and self._owns_action_slot(feature):
                 action = actions.get(
-                    "action.global.script%s" % feature.action_slot
+                    "action.global.script%s" % slot
                 )
-                if action is not None:
+                if action is not None and action["value"]:
                     binding = action["value"]
-            self.settings.set_binding(profile_name, feature.id, binding)
+            if bindings.get(feature.id) != binding:
+                self.settings.set_binding(profile_name, feature.id, binding)
+                changed = True
+        return changed
 
-    def _sync_active_keyboard_profile(self):
+    def _sync_active_keyboard_profile(self, force=False):
         """Refresh profile-dependent state after MotionBuilder finishes startup.
 
-        The manager is loaded from PythonStartup, before MotionBuilder may finish
-        applying the user's keyboard interaction mode.  Re-read the host's
-        authoritative value before presenting or changing a shortcut.
+        Avoids re-scanning Program Files/Keyboard/*.txt on every keypress or UI
+        refresh when the active interaction mode name has not changed.
         """
         if self.settings is None:
             return False
@@ -147,6 +423,12 @@ class MotionBuilderToolsManager(object):
             return False
         dispatcher = self.native_action_dispatcher
         if dispatcher is not None and getattr(dispatcher, "active", False):
+            return False
+        if (
+            not force
+            and profile_name == self.profile_name
+            and self.keyboard_path
+        ):
             return False
         sdk = self._sdk()
         keyboard_path = find_keyboard_profile(
@@ -186,8 +468,21 @@ class MotionBuilderToolsManager(object):
             if parsed_profile:
                 self.profile_name = parsed_profile
                 self.settings.data["active_profile"] = parsed_profile
-        for feature in FEATURES:
-            self.settings.set_enabled(feature.id, feature.default_enabled)
+        conflicts = self._detect_bundle_hotkey_conflicts()
+        mode = hotkeys_mode(self.bundle_manifest)
+        for feature in self.catalog_features():
+            enabled = feature.default_enabled
+            if self.bundle_manifest is not None:
+                if (
+                    mode == "menu_only"
+                    and feature.resident
+                    and feature.id != "ui.motion_blender_topbar_menu"
+                    and resident_bindings_for_feature(feature)
+                ):
+                    enabled = False
+                elif mode == "safe" and feature.id in conflicts:
+                    enabled = False
+            self.settings.set_enabled(feature.id, enabled)
         self._seed_profile_bindings(self.profile_name, self.keyboard_path)
         self.settings.data["initialized"] = True
         self.settings.save()
@@ -199,6 +494,10 @@ class MotionBuilderToolsManager(object):
         started = time.perf_counter()
         self._initialize_paths()
         self._import_first_run_state()
+        if self._seed_profile_bindings(self.profile_name, self.keyboard_path):
+            self.settings.save()
+        if self.bundle_manifest is not None and not self._hotkey_conflicts:
+            self._detect_bundle_hotkey_conflicts()
 
         from .runtime import RuntimeServices
 
@@ -227,48 +526,66 @@ class MotionBuilderToolsManager(object):
             self._dispatch_transform_mode,
             self._legacy_transform_records,
         )
-        self.runtime.input.configure_transform_launcher(
-            self._dispatch_transform_key
+        if any(
+            self.has_feature(fid) for fid in self.TRANSFORM_FEATURES.values()
+        ):
+            self.runtime.input.configure_transform_launcher(
+                self._dispatch_transform_key
+            )
+        self.runtime.input.configure_bundle_shortcut_launcher(
+            self._dispatch_bundle_shortcut
         )
-        from .story.toolbar import StoryToolbarController
+        if toolbar_enabled("story", self.bundle_manifest):
+            try:
+                from .story.toolbar import StoryToolbarController
 
-        self.story_toolbar = StoryToolbarController(
-            self,
-            self.runtime.ui,
-        )
-        self.story_toolbar.start()
-        try:
-            from .viewer.toolbar import ViewerToolbarController
+                self.story_toolbar = StoryToolbarController(
+                    self,
+                    self.runtime.ui,
+                )
+                self.story_toolbar.start()
+            except ImportError:
+                self.story_toolbar = None
+            except Exception:
+                self.story_toolbar = None
+                self._record(
+                    "story_toolbar_start_error",
+                    error=traceback.format_exc(),
+                )
+        if toolbar_enabled("viewer", self.bundle_manifest):
+            try:
+                from .viewer.toolbar import ViewerToolbarController
 
-            self.viewer_toolbar = ViewerToolbarController(
-                self,
-                self.runtime.ui,
-            )
-            self.viewer_toolbar.start()
-        except Exception:
-            self.viewer_toolbar = None
-            self._record(
-                "viewer_toolbar_start_error",
-                error=traceback.format_exc(),
-            )
-        try:
-            from .fcurves.toolbar import FCurvesToolbarController
+                self.viewer_toolbar = ViewerToolbarController(
+                    self,
+                    self.runtime.ui,
+                )
+                self.viewer_toolbar.start()
+            except Exception:
+                self.viewer_toolbar = None
+                self._record(
+                    "viewer_toolbar_start_error",
+                    error=traceback.format_exc(),
+                )
+        if toolbar_enabled("fcurves", self.bundle_manifest):
+            try:
+                from .fcurves.toolbar import FCurvesToolbarController
 
-            self.fcurves_toolbar = FCurvesToolbarController(
-                self,
-                self.runtime.ui,
-            )
-            self.fcurves_toolbar.start()
-        except Exception:
-            self.fcurves_toolbar = None
-            self._record(
-                "fcurves_toolbar_start_error",
-                error=traceback.format_exc(),
-            )
+                self.fcurves_toolbar = FCurvesToolbarController(
+                    self,
+                    self.runtime.ui,
+                )
+                self.fcurves_toolbar.start()
+            except Exception:
+                self.fcurves_toolbar = None
+                self._record(
+                    "fcurves_toolbar_start_error",
+                    error=traceback.format_exc(),
+                )
         self.started = True
         self._register_file_exit()
 
-        for feature in FEATURES:
+        for feature in self.catalog_features():
             if self.is_enabled(feature.id) and feature.resident:
                 try:
                     self._start_resident(feature)
@@ -689,10 +1006,13 @@ class MotionBuilderToolsManager(object):
         for dependency in feature.dependencies:
             self.enable(dependency)
         old_value = self.settings.enabled(feature_id, feature.default_enabled)
-        old_native_binding = self._current_native_binding(feature)
+        owns_slot = self._owns_action_slot(feature)
+        old_native_binding = (
+            self._current_native_binding(feature) if owns_slot else ""
+        )
         self.settings.set_enabled(feature_id, True)
         try:
-            if feature.action_slot is not None:
+            if owns_slot:
                 self._apply_saved_binding(feature)
             if feature.resident:
                 self._start_resident(feature)
@@ -706,7 +1026,7 @@ class MotionBuilderToolsManager(object):
                     self._stop_feature(feature)
                 except Exception:
                     pass
-            if feature.action_slot is not None:
+            if owns_slot:
                 try:
                     self._write_binding(
                         feature,
@@ -724,17 +1044,20 @@ class MotionBuilderToolsManager(object):
         feature = self.feature(feature_id)
         if not self.is_enabled(feature_id):
             return True
-        for candidate in FEATURES:
+        for candidate in self.catalog_features():
             if (
                 feature_id in candidate.dependencies
                 and self.is_enabled(candidate.id)
             ):
                 self.disable(candidate.id)
         old_value = self.settings.enabled(feature_id, feature.default_enabled)
-        old_native_binding = self._current_native_binding(feature)
+        owns_slot = self._owns_action_slot(feature)
+        old_native_binding = (
+            self._current_native_binding(feature) if owns_slot else ""
+        )
         self.settings.set_enabled(feature_id, False)
         try:
-            if feature.action_slot is not None:
+            if owns_slot:
                 self._write_binding(feature, (), replace_existing=False)
             self._stop_feature(feature)
             self.settings.save()
@@ -742,7 +1065,7 @@ class MotionBuilderToolsManager(object):
             self._refresh_ui()
             return True
         except Exception:
-            if feature.action_slot is not None:
+            if owns_slot:
                 try:
                     self._write_binding(
                         feature,
@@ -1033,18 +1356,17 @@ class MotionBuilderToolsManager(object):
         match = self._SCRIPT_ACTION_PATTERN.match(action_name)
         if match:
             slot = int(match.group(1))
-            for feature in FEATURES:
-                if feature.action_slot == slot:
+            slots = self._read_action_script_slots()
+            script_path = slots.get(slot, "") if slots else ""
+            if script_path and not is_managed_action_script_entry(
+                self.scripts_root, script_path
+            ):
+                display_name = self._script_display_name(script_path)
+                if display_name:
+                    return "%s (%s)" % (display_name, action_name)
+            for feature in self.catalog_features():
+                if self._effective_action_slot(feature) == slot:
                     return "%s (%s)" % (feature.name, action_name)
-            try:
-                paths = action_script_slots(
-                    read_text(
-                        os.path.join(self.scripts_root, "ActionScript.txt")
-                    )
-                )
-                script_path = paths.get(slot, "")
-            except Exception:
-                script_path = ""
             display_name = self._script_display_name(script_path)
             if display_name:
                 return "%s (%s)" % (display_name, action_name)
@@ -1342,8 +1664,10 @@ class MotionBuilderToolsManager(object):
                 )
 
     def _current_native_binding(self, feature):
+        slot = self._effective_action_slot(feature)
         if (
-            feature.action_slot is None
+            slot is None
+            or not self._owns_action_slot(feature)
             or not self.keyboard_path
             or not os.path.isfile(self.keyboard_path)
         ):
@@ -1351,7 +1675,7 @@ class MotionBuilderToolsManager(object):
         try:
             actions = keyboard_actions(read_text(self.keyboard_path))
             record = actions.get(
-                "action.global.script%s" % feature.action_slot
+                "action.global.script%s" % slot
             )
             return record["value"] if record else ""
         except Exception:
@@ -1360,15 +1684,27 @@ class MotionBuilderToolsManager(object):
     def edit_shortcut(self, feature_id, binding_text, replace_existing=False):
         self._sync_active_keyboard_profile()
         feature = self.feature(feature_id)
-        if feature.action_slot is None:
+        if feature.action_slot is None and self.bundle_manifest is None:
             raise ValueError("feature does not own an ActionScript slot")
-        bindings = split_bindings(binding_text)
-        self._validate_interaction_shortcut(feature, bindings)
-        self._write_binding(
-            feature, bindings, replace_existing=replace_existing
+        raw_bindings = split_bindings(binding_text)
+        bindings = tuple(
+            normalize_binding(item) for item in raw_bindings if item.strip()
         )
+        self._validate_interaction_shortcut(feature, bindings)
+        if self.bundle_manifest is not None:
+            self._edit_bundle_shortcut(feature, bindings, replace_existing)
+        else:
+            self._write_binding(
+                feature,
+                bindings,
+                replace_existing=replace_existing,
+                allocate_if_needed=True,
+            )
         self.settings.set_binding(
             self.profile_name, feature_id, "|".join(bindings)
+        )
+        self._mark_shortcut_cleared(
+            self.profile_name, feature_id, not bool(bindings)
         )
         self.settings.save()
         self._record(
@@ -1378,6 +1714,78 @@ class MotionBuilderToolsManager(object):
             profile=self.profile_name,
         )
         self._refresh_ui()
+
+    def _edit_bundle_shortcut(self, feature, bindings, replace_existing):
+        """Conflict-checked shortcut assignment for bundles (works with or without ActionScript)."""
+        conflicts = {}
+        # 1. Check conflicts against other bundled features in settings
+        profile_map = self.settings.profile_bindings(self.profile_name)
+        for other in self.catalog_features():
+            if other.id == feature.id:
+                continue
+            other_vals = tuple(
+                b.upper() for b in split_bindings(profile_map.get(other.id, ""))
+            )
+            for b in bindings:
+                if b.upper() in other_vals:
+                    conflicts.setdefault(b, []).append(other.name)
+
+        # 2. Check conflicts against active MotionBuilder Keyboard file (if available)
+        kb_text = None
+        if self.keyboard_path and os.path.isfile(self.keyboard_path):
+            try:
+                kb_text = read_text(self.keyboard_path)
+            except Exception:
+                kb_text = None
+        if kb_text:
+            exclude = None
+            if self._owns_action_slot(feature):
+                exclude = "action.global.script%s" % self._effective_action_slot(feature)
+            for b in bindings:
+                found = find_conflicts(kb_text, b, exclude_action=exclude)
+                if found:
+                    conflicts.setdefault(b, []).extend(found)
+
+        if conflicts and not replace_existing:
+            raise ShortcutConflict(
+                {k: tuple(v) for k, v in conflicts.items()}
+            )
+
+        # Clear conflicting bindings from other bundled features if replacing
+        if replace_existing and bindings:
+            wanted = {b.upper() for b in bindings}
+            for other in self.catalog_features():
+                if other.id == feature.id:
+                    continue
+                remaining = [
+                    b
+                    for b in split_bindings(profile_map.get(other.id, ""))
+                    if b.upper() not in wanted
+                ]
+                if len(remaining) != len(
+                    split_bindings(profile_map.get(other.id, ""))
+                ):
+                    self.settings.set_binding(
+                        self.profile_name, other.id, "|".join(remaining)
+                    )
+
+        # Optionally sync to a free ActionScript slot when keyboard profile is writable
+        # and no native Keyboard overwrite is needed; InputRouter always handles live dispatch.
+        if kb_text and not conflicts:
+            try:
+                self._write_binding(
+                    feature,
+                    bindings,
+                    replace_existing=False,
+                    allocate_if_needed=True,
+                )
+            except Exception:
+                # Never block bundle shortcut assignment if ActionScript/Keyboard is unavailable.
+                self._record(
+                    "bundle_native_shortcut_sync_skipped",
+                    feature.id,
+                    error=traceback.format_exc(),
+                )
 
     def reset_shortcut(self, feature_id):
         feature = self.feature(feature_id)
@@ -1389,15 +1797,34 @@ class MotionBuilderToolsManager(object):
         )
         self._write_binding(feature, split_bindings(binding), False)
 
-    def _write_binding(self, feature, bindings, replace_existing):
+    def _write_binding(
+        self,
+        feature,
+        bindings,
+        replace_existing,
+        allocate_if_needed=False,
+    ):
         if not self.keyboard_path:
             raise RuntimeError(
                 "active keyboard interaction-mode file was not found: "
                 + self.profile_name
             )
+        if allocate_if_needed:
+            slot = self._ensure_owned_action_slot(feature)
+        else:
+            if not self._owns_action_slot(feature):
+                return {}
+            slot = self._effective_action_slot(feature)
+        writable_keyboard = ensure_writable_keyboard_profile(
+            self.keyboard_path, self.user_config_path
+        )
+        if writable_keyboard and writable_keyboard != self.keyboard_path:
+            self.keyboard_path = writable_keyboard
+            if self.native_action_dispatcher is not None:
+                self.native_action_dispatcher.keyboard_path = writable_keyboard
         return self.shortcut_manager.edit_binding(
             self.keyboard_path,
-            feature.action_slot,
+            slot,
             bindings,
             replace_existing=replace_existing,
         )
@@ -1411,7 +1838,7 @@ class MotionBuilderToolsManager(object):
 
     def _schedule_idle_warmup(self):
         queue = []
-        for feature in FEATURES:
+        for feature in self.catalog_features():
             if (
                 self.is_enabled(feature.id)
                 and feature.warmup == "idle"
@@ -1479,8 +1906,15 @@ class MotionBuilderToolsManager(object):
             {
                 "enabled": self.is_enabled(feature_id),
                 "binding": self.binding(feature_id)
-                if feature.action_slot is not None
+                if (
+                    self.bundle_manifest is not None
+                    or self._effective_action_slot(feature) is not None
+                )
                 else "",
+                "allocated_slot": self._effective_action_slot(feature),
+                "hotkey_conflicts": list(
+                    self._hotkey_conflicts.get(feature_id, ())
+                ),
                 "last_total_ms": self._last_feature_timings.get(feature_id),
                 "last_error": self._feature_errors.get(feature_id)
                 or status.get("last_error"),
@@ -1490,7 +1924,8 @@ class MotionBuilderToolsManager(object):
 
     def export_diagnostics(self, path):
         statuses = dict(
-            (feature.id, self.feature_status(feature.id)) for feature in FEATURES
+            (feature.id, self.feature_status(feature.id))
+            for feature in self.catalog_features()
         )
         return self.diagnostics.export(
             path,
@@ -1539,7 +1974,9 @@ class MotionBuilderToolsManager(object):
                 pass
         if self.ui is not None:
             try:
-                self.ui.refresh()
+                is_visible = getattr(self.ui, "isVisible", None)
+                if not callable(is_visible) or is_visible():
+                    self.ui.refresh()
             except Exception:
                 pass
         if self.viewer_toolbar is not None:
@@ -1609,7 +2046,7 @@ class MotionBuilderToolsManager(object):
                         error=traceback.format_exc(),
                     )
                 self.native_action_dispatcher = None
-            for feature in reversed(FEATURES):
+            for feature in reversed(self.catalog_features()):
                 if feature.resident or feature.id in self.adapters:
                     try:
                         self._stop_feature(feature)

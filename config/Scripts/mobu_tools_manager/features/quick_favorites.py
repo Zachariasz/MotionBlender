@@ -3,6 +3,7 @@
 from __future__ import absolute_import
 
 import importlib
+import sys
 import traceback
 
 try:
@@ -18,6 +19,7 @@ from mobu_tools_manager.quick_favorites.settings import (
     CONTEXT_VIEWER,
     context_for_ui_classification,
     favorite_key,
+    filter_entries_for_bundle,
 )
 
 
@@ -238,6 +240,9 @@ class QuickFavoritesMenu(QtWidgets.QMenu):
             if self.manager.native_action_exists(entry["target"]):
                 return True, ""
             return False, "Action is not present in the active keyboard map."
+        has_feature = getattr(self.manager, "has_feature", None)
+        if callable(has_feature) and not has_feature(entry["target"]):
+            return False, "Feature is not included in this bundle."
         try:
             feature = self.manager.feature(entry["target"])
         except Exception:
@@ -246,13 +251,26 @@ class QuickFavoritesMenu(QtWidgets.QMenu):
             return False, "Managed feature is disabled."
         return True, ""
 
+    _CHECKABLE_FEATURE_IDS = frozenset(
+        (
+            "animation.timeline_toggle_alt_range",
+            "animation.timeline_marker_labels",
+        )
+    )
+
     def _checked_state(self, entry):
         """Ask an opt-in command whether its Quick Favorite is toggled."""
         if entry["kind"] != "feature":
             return False, False
         try:
             feature = self.manager.feature(entry["target"])
-            module = importlib.import_module(feature.module)
+            if not feature.module:
+                return False, False
+            module = sys.modules.get(feature.module)
+            if module is None:
+                if feature.id not in self._CHECKABLE_FEATURE_IDS:
+                    return False, False
+                module = importlib.import_module(feature.module)
             callback = getattr(module, "quick_favorite_checked", None)
             if callback is None:
                 return False, False
@@ -434,7 +452,11 @@ def _show_now(context, global_position=None, snapshot=None):
     manager = get_manager()
     context_name = _context_name(snapshot)
     settings = manager.quick_favorites_settings()
-    entries = settings["contexts"].get(context_name, ())
+    entries = filter_entries_for_bundle(
+        manager,
+        settings["contexts"].get(context_name, ()),
+        context_name=context_name,
+    )
     source_surface, source_widget = _source_widgets(snapshot)
     parent = None
     if source_widget is not None:

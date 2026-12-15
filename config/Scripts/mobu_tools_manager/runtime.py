@@ -22,6 +22,28 @@ def _qt_modules():
     return QtCore, QtWidgets
 
 
+_SHIBOKEN_IS_VALID = False
+
+
+def _get_shiboken_is_valid():
+    global _SHIBOKEN_IS_VALID
+    fn = _SHIBOKEN_IS_VALID
+    if fn is False:
+        try:
+            import shiboken6 as _shib
+
+            fn = _shib.isValid
+        except ImportError:
+            try:
+                import shiboken2 as _shib
+
+                fn = _shib.isValid
+            except ImportError:
+                fn = None
+        _SHIBOKEN_IS_VALID = fn
+    return fn
+
+
 class SelectionCache(object):
     def __init__(self, sdk):
         self.sdk = sdk
@@ -513,18 +535,17 @@ class UIContextService(object):
         """Reject stale PySide wrappers left by MotionBuilder UI rebuilds."""
         if widget is None:
             return False
+        is_valid = _get_shiboken_is_valid()
+        if is_valid is not None:
+            try:
+                return bool(is_valid(widget))
+            except Exception:
+                pass
         try:
-            try:
-                import shiboken6 as shiboken
-            except ImportError:
-                import shiboken2 as shiboken
-            return bool(shiboken.isValid(widget))
-        except Exception:
-            try:
-                widget.metaObject()
-                return True
-            except (AttributeError, RuntimeError, ReferenceError):
-                return False
+            widget.metaObject()
+            return True
+        except (AttributeError, RuntimeError, ReferenceError):
+            return False
 
     @staticmethod
     def _root_widget(widget):
@@ -974,25 +995,45 @@ class UIContextService(object):
                         self._activation_cleanup_pending = False
         if event_type in hover_types:
             previous_surface = self.hovered_surface
-            self.hovered_widget = watched
-            self.hovered_classification = self.classify(watched)
-            self.hovered_surface = self._canonical_surface(
-                watched,
-                self.hovered_classification,
-            )
-            self._remember_surface_geometry(
-                self.hovered_surface,
-                self.hovered_classification,
-            )
+            prev_widget = getattr(self, "hovered_widget", None)
+            prev_cls = getattr(self, "hovered_classification", "other")
             if (
-                self.hovered_surface is not None
+                event_type == mouse_move
+                and watched is not None
+                and watched is prev_widget
                 and (
-                    event_type == enter_type
-                    or self.hovered_surface is not previous_surface
+                    prev_cls == "other"
+                    or (
+                        previous_surface is not None
+                        and (
+                            watched is previous_surface
+                            or self._is_within_surface(watched, previous_surface)
+                        )
+                        and self._valid_widget(previous_surface)
+                    )
                 )
-                and callable(self.surface_enter_callback)
             ):
-                self.surface_enter_callback(self.hovered_surface)
+                pass
+            else:
+                self.hovered_widget = watched
+                self.hovered_classification = self.classify(watched)
+                self.hovered_surface = self._canonical_surface(
+                    watched,
+                    self.hovered_classification,
+                )
+                self._remember_surface_geometry(
+                    self.hovered_surface,
+                    self.hovered_classification,
+                )
+                if (
+                    self.hovered_surface is not None
+                    and (
+                        event_type == enter_type
+                        or self.hovered_surface is not previous_surface
+                    )
+                    and callable(self.surface_enter_callback)
+                ):
+                    self.surface_enter_callback(self.hovered_surface)
 
         if event_type == destroy_type:
             # Never call Qt hierarchy/RTTI methods (classify, parentWidget,
@@ -1227,25 +1268,69 @@ class UIContextService(object):
 
 
 class EvaluationScheduler(object):
-    def __init__(self, scene):
+    DEFAULT_FCURVE_INTERVAL_SEC = 0.033
+
+    def __init__(self, scene, min_fcurve_interval_sec=None):
         self.scene = scene
         self.pending = False
         self.fcurve_refresh_pending = False
         self.error_callback = None
+        self.min_fcurve_interval_sec = (
+            self.DEFAULT_FCURVE_INTERVAL_SEC
+            if min_fcurve_interval_sec is None
+            else max(0.0, float(min_fcurve_interval_sec))
+        )
+        self._last_fcurve_refresh_time = 0.0
+        self._schedule_token = 0
+        self._scheduled_delay_ms = 0
+
+    def _compute_fcurve_delay_ms(self):
+        interval = float(getattr(self, "min_fcurve_interval_sec", 0.0) or 0.0)
+        if interval <= 0.0:
+            return 0
+        last_ts = float(getattr(self, "_last_fcurve_refresh_time", 0.0) or 0.0)
+        if last_ts <= 0.0:
+            return 0
+        remaining = interval - (time.perf_counter() - last_ts)
+        if remaining <= 0.0:
+            return 0
+        return max(1, int(remaining * 1000.0 + 0.5))
+
+    def _schedule_flush(self, delay_ms):
+        self.pending = True
+        self._scheduled_delay_ms = int(delay_ms)
+        token = int(getattr(self, "_schedule_token", 0)) + 1
+        self._schedule_token = token
+
+        def _on_timer(expected=token):
+            if getattr(self, "_schedule_token", 0) != expected:
+                return
+            self.flush()
+
+        try:
+            QtCore, _QtWidgets = _qt_modules()
+            QtCore.QTimer.singleShot(int(delay_ms), _on_timer)
+        except Exception:
+            self.flush()
 
     def request(self):
         if self.pending:
             return
-        self.pending = True
-        try:
-            QtCore, _QtWidgets = _qt_modules()
-            QtCore.QTimer.singleShot(0, self.flush)
-        except Exception:
-            self.flush()
+        delay_ms = (
+            self._compute_fcurve_delay_ms()
+            if self.fcurve_refresh_pending
+            else 0
+        )
+        self._schedule_flush(delay_ms)
 
     def request_fcurve(self):
         self.fcurve_refresh_pending = True
-        self.request()
+        if self.pending:
+            delay_ms = self._compute_fcurve_delay_ms()
+            if delay_ms > int(getattr(self, "_scheduled_delay_ms", 0)):
+                self._schedule_flush(delay_ms)
+            return
+        self._schedule_flush(self._compute_fcurve_delay_ms())
 
     @staticmethod
     def _refresh_fcurve_animation():
@@ -1282,6 +1367,7 @@ class EvaluationScheduler(object):
 
     def _evaluate(self, fcurve_refresh):
         if fcurve_refresh:
+            self._last_fcurve_refresh_time = time.perf_counter()
             try:
                 if self._refresh_fcurve_animation():
                     return True
@@ -1292,6 +1378,8 @@ class EvaluationScheduler(object):
     def flush(self):
         if not self.pending:
             return
+        self._schedule_token = int(getattr(self, "_schedule_token", 0)) + 1
+        self._scheduled_delay_ms = 0
         self.pending = False
         fcurve_refresh = self.fcurve_refresh_pending
         self.fcurve_refresh_pending = False
@@ -1303,6 +1391,8 @@ class EvaluationScheduler(object):
                 callback()
 
     def flush_now(self):
+        self._schedule_token = int(getattr(self, "_schedule_token", 0)) + 1
+        self._scheduled_delay_ms = 0
         self.pending = False
         fcurve_refresh = self.fcurve_refresh_pending
         self.fcurve_refresh_pending = False
@@ -1315,10 +1405,14 @@ class EvaluationScheduler(object):
             return None
 
     def cancel_pending(self):
+        self._schedule_token = int(getattr(self, "_schedule_token", 0)) + 1
+        self._scheduled_delay_ms = 0
         self.pending = False
         self.fcurve_refresh_pending = False
 
     def stop(self):
+        self._schedule_token = int(getattr(self, "_schedule_token", 0)) + 1
+        self._scheduled_delay_ms = 0
         self.pending = False
         self.fcurve_refresh_pending = False
 
@@ -1546,6 +1640,7 @@ class InputRouter(object):
         self.callback = None
         self.cancel_callback = None
         self.transform_launcher = None
+        self.bundle_shortcut_launcher = None
         self.character_keying_launcher = None
         self.timeline_navigation_launcher = None
         self.reference_mode_launcher = None
@@ -1836,6 +1931,13 @@ class InputRouter(object):
 
     def configure_transform_launcher(self, callback):
         self.transform_launcher = callback
+
+    def configure_bundle_shortcut_launcher(self, callback):
+        self.bundle_shortcut_launcher = callback
+
+    def clear_bundle_shortcut_launcher(self, callback=None):
+        if callback is None or self.bundle_shortcut_launcher is callback:
+            self.bundle_shortcut_launcher = None
 
     def configure_character_keying_launcher(self, callback):
         self.character_keying_launcher = callback
@@ -2781,6 +2883,24 @@ class InputRouter(object):
             return False
         return result is not None and result is not False
 
+    def _try_bundle_shortcut_launcher(self, event):
+        callback = getattr(self, "bundle_shortcut_launcher", None)
+        if not callable(callback):
+            return False
+        payload = self._payload("key_press", event)
+        if (
+            payload.get("auto_repeat")
+            or payload.get("meta")
+            or payload.get("keypad")
+            or self._shortcut_focus_is_blocked()
+        ):
+            return False
+        try:
+            result = callback(payload)
+        except Exception:
+            return False
+        return result is not None and result is not False
+
     def _try_transform_launcher(self, event):
         callback = getattr(self, "transform_launcher", None)
         if not callable(callback):
@@ -2889,7 +3009,7 @@ class InputRouter(object):
         if event_type.startswith("mouse_"):
             self._remember_mouse_cursor(event)
         if self.callback is None:
-            if event_type == "wheel":
+            if event_type not in ("key_press", "key_release"):
                 return False
             if (
                 event_type == "key_press"
@@ -2949,6 +3069,11 @@ class InputRouter(object):
             if (
                 event_type == "key_press"
                 and self._try_transform_launcher(event)
+            ):
+                return True
+            if (
+                event_type == "key_press"
+                and self._try_bundle_shortcut_launcher(event)
             ):
                 return True
             if (
@@ -3124,11 +3249,16 @@ class OverlayCoordinator(object):
         blank_cursor=None,
         slider_cursor=None,
     ):
-        from .interactions.cursor_overlay import (
-            InteractionOverlay,
-            load_blank_cursor,
-            load_move_cursor,
-        )
+        try:
+            from .interactions.cursor_overlay import (
+                InteractionOverlay,
+                load_blank_cursor,
+                load_move_cursor,
+            )
+        except ImportError:
+            InteractionOverlay = None
+            load_blank_cursor = None
+            load_move_cursor = None
 
         if qt_core is None or qt_widgets is None:
             default_core, default_widgets = _qt_modules()
@@ -3138,17 +3268,26 @@ class OverlayCoordinator(object):
         self.QtWidgets = qt_widgets
         self.diagnostics = diagnostics
         self.owner = None
-        self.overlay = overlay if overlay is not None else InteractionOverlay()
-        self.default_cursor = (
-            cursor if cursor is not None else load_move_cursor()
-        )
+        if overlay is not None:
+            self.overlay = overlay
+        elif InteractionOverlay is not None:
+            self.overlay = InteractionOverlay()
+        else:
+            self.overlay = None
+        if cursor is not None:
+            self.default_cursor = cursor
+        elif load_move_cursor is not None:
+            self.default_cursor = load_move_cursor()
+        else:
+            self.default_cursor = None
         self.cursor = self.default_cursor
         self.cursor_style = None
-        self._blank_cursor = (
-            blank_cursor
-            if blank_cursor is not None
-            else load_blank_cursor()
-        )
+        if blank_cursor is not None:
+            self._blank_cursor = blank_cursor
+        elif load_blank_cursor is not None:
+            self._blank_cursor = load_blank_cursor()
+        else:
+            self._blank_cursor = None
         self.cursor_owner = None
         self._slider_cursor = slider_cursor
         self.cursor_surface = None
@@ -4037,6 +4176,66 @@ class CommandContext(object):
         return self._runtime.notify_time_changed(source=source)
 
 
+class _NullInteractionPolicy(object):
+    def __init__(self, settings=None):
+        self._data = dict(settings) if isinstance(settings, dict) else {}
+        self.precision_modifier = str(self._data.get("precision_modifier", "Shift"))
+
+    def as_dict(self):
+        return dict(self._data)
+
+
+class _NullInteractionManager(object):
+    active = None
+
+    def configure_transform_coordinator(self, *_args, **_kwargs):
+        return None
+
+    def route_transform_launch(self, *_args, **_kwargs):
+        return None
+
+    def cancel_active(self, *_args, **_kwargs):
+        return False
+
+    def cancel_owner(self, *_args, **_kwargs):
+        return False
+
+    def stop(self):
+        return None
+
+
+class _NullGraphTransformCache(object):
+    def clear(self):
+        return None
+
+    def invalidate_surface(self, _surface=None):
+        return None
+
+
+class _NullHIKIndex(object):
+    def invalidate(self):
+        return None
+
+    def current_keying_state(self, *_args, **_kwargs):
+        return None
+
+    def begin_manipulation(self, *_args, **_kwargs):
+        return None
+
+
+def _optional_validator(module_path, attr_name):
+    import importlib
+
+    try:
+        module = importlib.import_module(module_path, package=__package__)
+        func = getattr(module, attr_name, None)
+        if callable(func):
+            return func
+    except ImportError:
+        pass
+    return lambda value=None: dict(value) if isinstance(value, dict) else {}
+
+
 class RuntimeServices(object):
     LEGACY_PRECISION_SERVICE_ATTRS = (
         "_codex_precision_transform_shift_rmb_service",
@@ -4054,17 +4253,40 @@ class RuntimeServices(object):
         rotation_path_settings=None,
     ):
         import pyfbsdk as sdk
-        from .fcurves.settings import validate_fcurves_settings
-        from .fcurves.view_transform import FCurveViewTransformCache
-        from .interactions.policy import InteractionPolicy
-        from .interactions.session import InteractionManager
-        from .motion_path.settings import validate_motion_path_settings
-        from .motion_paths.timing_math import (
-            validate_motion_path_time_offset_settings,
+
+        validate_fcurves_settings = _optional_validator(
+            ".fcurves.settings", "validate_fcurves_settings"
         )
-        from .object_transforms.hik import HIKIndex
-        from .rotation_path.settings import validate_rotation_path_settings
-        from .story.settings import validate_story_settings
+        validate_motion_path_settings = _optional_validator(
+            ".motion_path.settings", "validate_motion_path_settings"
+        )
+        validate_motion_path_time_offset_settings = _optional_validator(
+            ".motion_paths.timing_math",
+            "validate_motion_path_time_offset_settings",
+        )
+        validate_rotation_path_settings = _optional_validator(
+            ".rotation_path.settings", "validate_rotation_path_settings"
+        )
+        validate_story_settings = _optional_validator(
+            ".story.settings", "validate_story_settings"
+        )
+
+        try:
+            from .fcurves.view_transform import FCurveViewTransformCache
+        except ImportError:
+            FCurveViewTransformCache = _NullGraphTransformCache
+        try:
+            from .interactions.policy import InteractionPolicy
+        except ImportError:
+            InteractionPolicy = _NullInteractionPolicy
+        try:
+            from .interactions.session import InteractionManager
+        except ImportError:
+            InteractionManager = lambda _ctx: _NullInteractionManager()
+        try:
+            from .object_transforms.hik import HIKIndex
+        except ImportError:
+            HIKIndex = _NullHIKIndex
 
         self.sdk = sdk
         self.diagnostics = diagnostics

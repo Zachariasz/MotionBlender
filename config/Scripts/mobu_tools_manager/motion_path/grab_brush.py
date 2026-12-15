@@ -207,6 +207,8 @@ class MotionPathGrabBrushController(MotionPathBrushBase):
                 self._stroke_undo.add_property(target.property)
             self._stroke_snapshots[target] = target.capture_stroke_snapshot()
         self._reproject_all_targets()
+        self._last_eval_time = 0.0
+        self._stroke_dirty_eval = False
         self.dragging = True
         return True
 
@@ -236,6 +238,8 @@ class MotionPathGrabBrushController(MotionPathBrushBase):
         )
 
         any_changed = False
+        touches_playhead = False
+        cur_ticks = self._last_local_time
         for target, weights in self._stroke_weights.items():
             snap = self._stroke_snapshots.get(target)
             if snap is None:
@@ -250,21 +254,20 @@ class MotionPathGrabBrushController(MotionPathBrushBase):
                 auto_tangents=self.auto_tangents,
                 locked_mask=(target.selected_mask if self.lock_selected else None),
             ):
-                self._screen_points[target] = target.project(
+                grid_2d, disp_2d = target.update_projected_slices(
                     self.view_proj,
                     self._overlay_rect,
+                    self._screen_points.get(target),
+                    self._display_screen_points.get(target),
                 )
-                self._display_screen_points[target] = target.project_display(
-                    self.view_proj,
-                    self._overlay_rect,
-                )
+                self._screen_points[target] = grid_2d
+                self._display_screen_points[target] = disp_2d
+                if target.dirty_span_contains_time(cur_ticks):
+                    touches_playhead = True
                 any_changed = True
         if any_changed:
-            try:
-                self.context.evaluation.request_fcurve()
-                self.context.evaluation.request()
-            except Exception:
-                pass
+            self._invalidate_motion_paths_cache()
+            self._request_throttled_eval(touches_playhead=touches_playhead)
         return any_changed
 
     def _end_stroke(self, commit=True):
@@ -287,14 +290,15 @@ class MotionPathGrabBrushController(MotionPathBrushBase):
                 pass
             self._stroke_undo = None
         if commit:
-            try:
-                self.context.evaluation.request_fcurve()
-                self.context.evaluation.request()
-            except Exception:
-                pass
+            self._request_throttled_eval(force=True)
+        for target in self.targets:
+            finish_fn = getattr(target, "finish_stroke", None)
+            if callable(finish_fn):
+                finish_fn()
         self._stroke_weights = {}
         self._stroke_snapshots = {}
         self._ghost_screen_points = {}
+        self._invalidate_motion_paths_cache()
         self._anchor_centroid_world = None
         self._drag_origin_local = None
         self._drag_start_cursor = None
@@ -341,7 +345,7 @@ class MotionPathGrabBrushController(MotionPathBrushBase):
                 highlights.extend(target_hl)
         return tuple(highlights)
 
-    def _update_overlay(self, repaint_immediately=False):
+    def _update_overlay(self, repaint_immediately=False, sync_bar=True):
         if self._overlay is None or self._overlay_rect is None:
             return
         local_x, local_y = local_cursor_in_rect(
@@ -412,7 +416,8 @@ class MotionPathGrabBrushController(MotionPathBrushBase):
             self._overlay.show()
             if repaint_immediately:
                 self._overlay.repaint()
-        self._sync_control_bar()
+        if sync_bar:
+            self._sync_control_bar()
 
     def _adjust_radius(self, delta_px):
         new_radius = int(clamp(self.radius_px + delta_px, MIN_RADIUS_PX, MAX_RADIUS_PX))
@@ -574,7 +579,7 @@ class MotionPathGrabBrushController(MotionPathBrushBase):
                 self._apply_drag_update()
             else:
                 self._sync_camera_and_projection()
-            self._update_overlay()
+            self._update_overlay(sync_bar=False)
             return True
 
         if event_type == "key_release":

@@ -1,6 +1,6 @@
 # Project Status
 
-Snapshot date: **2026-12-14**
+Snapshot date: **2026-12-15**
 
 This file is a dated orientation aid. Code, the live catalog, and tests remain
 the source of truth.
@@ -13,10 +13,10 @@ the source of truth.
 - Audited external/legacy/startup paths represented by the catalog: 56.
 - Manager-native catalog features: 63.
 - Legacy-adapted catalog features: 23.
-- Package Python files excluding `__pycache__`: 171.
-- Generated ActionScript wrappers within that count: 46.
-- Non-generated package Python modules: 125.
-- Offline `test_*.py` modules: 62.
+- Package Python files excluding `__pycache__`: 197.
+- Generated ActionScript wrappers within that count: 47.
+- Non-generated package Python modules: 150.
+- Offline `test_*.py` modules: 69.
 - Automated live integration suite: `Scripts/tests/run_live_mobu_tests.py` + `Scripts/tests/live_integration_suite.py`.
 - Active Codex Bridge: manager-native, on-demand, local file queue.
 - Active Antigravity Bridge: manager-native, main-thread execution queue and viewport capture.
@@ -289,6 +289,27 @@ These areas require live checks and should receive focused tests when modified.
   Verified via `compileall`, 717/717 `py` offline tests (34 skipped), and
   non-destructive live MotionBuilder 2026 `FBFCurve` + PySide control-bar
   checks via Antigravity Bridge.
+- Modular Bundle Builder, Maya hotkey sync & multi-wave runtime smoothness pass
+  (2026-12-15): added selective ZIP bundle distribution (`bundle.py`,
+  `bundler.py`, `installer_template.py`, `build_bundle.py` CLI/`--gui` with
+  custom preset saving, `Build_Bundle_GUI.bat`, `bundle_presets.json`,
+  `ADDONS_CATALOG.md`, and `tests/test_bundle_builder.py`) with AST dependency
+  closure, foreign `ActionScript.txt`/keyboard-profile protection, dynamic topbar
+  / Quick Favorites filtering, and runtime `Maya` interaction-mode detection
+  (`Shift+Q` default for Quick Favorites); optimized FCurve OCR (`bytes(bits)`
+  + integer bitmasks + `bisect` grid hypotheses + axis-strip digest cache in
+  `fcurves/view_transform.py`), multi-layer FCurve world-space evaluation in
+  `motion_path/trajectory.py`, `rotation_path/sampling.py` (`PreRotation` +
+  `PostRotation`), and `fcurves/contact_lock.py`, ~30 Hz trailing-coalesced
+  `EvaluationScheduler` + `O(1)` same-widget `MouseMove` fast-path in
+  `runtime.py`, lazy stroke/pin tangent snapshots, differential `FootPinTarget`
+  preview restore, outside-viewport Timeline pass-through, cached floating
+  toolbars (`FloatingToolControlBar`, `FootPinControlBar`,
+  `RotationPathControlBar`), `QPolygonF` + `< 3.5 px` key-dot decimation in
+  `interactions/cursor_overlay.py`, and window-culled 2D ribbon projection in
+  `rotation_path/controller.py`. Verified via `compileall`, 746/746 offline
+  tests (37 skipped), 158/158 `mobupy.exe` PySide6/`pyfbsdk` tests, and live
+  MotionBuilder 2026 benchmarks via Antigravity Bridge.
 - Local documentation links must be verified after all edits.
 
 Do not infer that code tests passed from this documentation pass.

@@ -116,6 +116,9 @@ Feature modules must not create competing lifecycle singletons in `builtins`.
 | [`shortcuts.py`](shortcuts.py) | ActionScript and keyboard-profile parsing, conflicts, backups, rescans, and temporary native-action dispatch. |
 | [`ui.py`](ui.py) | Modeless manager window. |
 | [`diagnostics.py`](diagnostics.py) | Bounded in-memory event history and explicit JSON export. |
+| [`bundle.py`](bundle.py) | Optional `bundle_manifest.json` loader, feature/toolbar filtering, and manifest merging. |
+| [`bundler.py`](bundler.py) | Modular ZIP bundle packager with AST dependency closure, MB/Python/PySide compatibility audit, and isolated import verification. |
+| [`installer_template.py`](installer_template.py) | Self-contained multi-version `install_bundle.py` (MB drag-and-drop + standalone) and `uninstall_bundle.py` templates. |
 | [`generated_actions/`](generated_actions/) | Tiny ActionScript wrappers that call `dispatch(stable_feature_id)`. |
 
 ### Functional subpackages
@@ -149,7 +152,9 @@ Feature modules must not create competing lifecycle singletons in `builtins`.
   transport time-change observer channel (`add_time_change_observer` /
   `notify_time_changed`, keeping 3D Rotation Motion Path and Motion Path
   overlays synchronized immediately during Win32 `Ctrl+Wheel`, `Ctrl+RMB`, and
-  hotkey scrubbing), and coalesced evaluation scheduler.
+  hotkey scrubbing), and ~30 Hz trailing-coalesced FCurve evaluation scheduler
+  (`EvaluationScheduler` with immediate `flush_now()` invalidation on commit/cancel
+  and `O(1)` same-widget `MouseMove` fast-path in `UIContextService`).
 - Undo helpers and manager-owned HIK character manipulation.
 - Shared Story settings and diagnostics.
 
@@ -650,11 +655,36 @@ outside this directory:
 | [`../RenderSideFrontCameras.py`](../RenderSideFrontCameras.py) | Compatibility facade for Fast Render's older callable API. |
 | [`../CodexMotionBuilderBridge.py`](../CodexMotionBuilderBridge.py) | Compatibility launcher for `developer.codex_bridge`. |
 | [`../CodexMotionBuilderBridgeTool.py`](../CodexMotionBuilderBridgeTool.py) | Compatibility `start_bridge()` entrypoint. |
+| [`../build_bundle.py`](../build_bundle.py) | CLI and `--gui` packager for selective, multi-version MotionBuilder script bundles (`MB 2022–2027`) with custom preset saving. |
+| [`../Build_Bundle_GUI.bat`](../Build_Bundle_GUI.bat) | Double-click Windows launcher for `build_bundle.py --gui`. |
+| [`../bundle_presets.json`](../bundle_presets.json) | Named bundle presets used by `build_bundle.py`. |
+| [`../ADDONS_CATALOG.md`](../ADDONS_CATALOG.md) | Categorized reference catalog of managed add-ons for bundle selection. |
 | [`../custom/icons/`](../custom/icons/) | Cursor artwork used by the shared transform presentation layer. |
 | [`../tests/`](../tests/) | Offline unit tests and MotionBuilder integration checklist. |
 
 Compatibility launchers should stay thin. Feature behavior, state, callbacks,
 and UI ownership belong inside the manager package.
+
+## Modular bundle distribution
+
+Selective feature packages can be built from `Scripts/` without shipping the
+entire repository:
+
+```powershell
+py build_bundle.py --gui
+py build_bundle.py --preset <preset_name>
+```
+
+- **Non-destructive installation**: Generated ZIP archives include
+  `bundle_manifest.json`, `install_bundle.py` (supports drag-and-drop directly
+  into a running MotionBuilder viewport for hot-reload or standalone execution
+  targeting detected MotionBuilder `2022–2027` user configs, including
+  redirected `Documents` / `OneDrive` folders), and `uninstall_bundle.py`.
+- **Foreign script & hotkey safety**: Bundles never overwrite foreign
+  `ActionScript.txt` slots or user keyboard shortcuts, dynamically allocate
+  free slots on user shortcut edits, support `safe` / `enabled` / `menu_only`
+  hotkey modes, and automatically seed `Shift+Q` for Quick Favorites in `Maya`
+  interaction mode (where `Q` is reserved by native pick mode).
 
 ## User data and generated runtime data
 

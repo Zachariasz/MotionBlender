@@ -194,9 +194,11 @@ class QuickFavoritesEditorDialog(QtWidgets.QDialog):
         self.entries.setCurrentItem(item)
 
     def _feature_choice(self, initial_target=""):
+        catalog_fn = getattr(self.manager, "catalog_features", None)
+        available = catalog_fn() if callable(catalog_fn) else FEATURES
         candidates = tuple(
             feature
-            for feature in FEATURES
+            for feature in available
             if feature.id != "ui.quick_favorites"
         )
         labels = [

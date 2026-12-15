@@ -318,8 +318,20 @@ def build_rotation_overlay_payload(
         cur_wing_a = None
         cur_wing_b = None
         if display_mode in ("ribbon", "ribbon_triads"):
-            left_2d = _project_list(geom["ribbon_left"], vp_values, rw, rh)
-            right_2d = _project_list(geom["ribbon_right"], vp_values, rw, rh)
+            left_src = geom["ribbon_left"]
+            right_src = geom["ribbon_right"]
+            left_2d = [
+                _project_point_local(left_src[i], vp_values, rw, rh)
+                if (in_mask[i] or i == cur_idx)
+                else None
+                for i in range(count)
+            ]
+            right_2d = [
+                _project_point_local(right_src[i], vp_values, rw, rh)
+                if (in_mask[i] or i == cur_idx)
+                else None
+                for i in range(count)
+            ]
             cur_wing_a = left_2d[cur_idx]
             cur_wing_b = right_2d[cur_idx]
 
@@ -409,13 +421,18 @@ def build_rotation_overlay_payload(
         axis_pts_2d = {}
         current_axis_tips = {}
         if display_mode == "xyz_trails":
+            has_dim = any(dim_mask)
             for axis_key in ("x", "y", "z"):
-                pts_2d = _project_list(
-                    geom["axis_trails"][axis_key], vp_values, rw, rh
-                )
+                trail_src = geom["axis_trails"][axis_key]
+                pts_2d = [
+                    _project_point_local(trail_src[i], vp_values, rw, rh)
+                    if (in_mask[i] or (has_dim and dim_mask[i]) or i == cur_idx)
+                    else None
+                    for i in range(count)
+                ]
                 axis_pts_2d[axis_key] = pts_2d
                 axis_trail_segments[axis_key] = _split_polylines(pts_2d, in_mask)
-                if any(dim_mask):
+                if has_dim:
                     axis_trail_segments[axis_key + "_dim"] = _split_polylines(
                         pts_2d, dim_mask
                     )
@@ -1097,17 +1114,19 @@ class RotationPathController(object):
                 interactions.cancel()
         except Exception:
             pass
-        for mod_name, fn_name in (
-            ("..fcurves.brush", "stop_active_brush"),
-            ("..fcurves.grab_brush", "stop_active_grab_brush"),
-            ("..motion_path.smooth_brush", "stop_active_motion_path_smooth_brush"),
-            ("..motion_path.grab_brush", "stop_active_motion_path_grab_brush"),
-            ("..motion_path.foot_pin", "stop_active_foot_pin"),
-        ):
-            try:
-                import importlib
+        import sys
 
-                mod = importlib.import_module(mod_name, package=__package__)
+        for mod_name, fn_name in (
+            ("mobu_tools_manager.fcurves.brush", "stop_active_brush"),
+            ("mobu_tools_manager.fcurves.grab_brush", "stop_active_grab_brush"),
+            ("mobu_tools_manager.motion_path.smooth_brush", "stop_active_motion_path_smooth_brush"),
+            ("mobu_tools_manager.motion_path.grab_brush", "stop_active_motion_path_grab_brush"),
+            ("mobu_tools_manager.motion_path.foot_pin", "stop_active_foot_pin"),
+        ):
+            mod = sys.modules.get(mod_name)
+            if mod is None:
+                continue
+            try:
                 fn = getattr(mod, fn_name, None)
                 if callable(fn):
                     fn()
@@ -1244,17 +1263,39 @@ class RotationPathController(object):
         except Exception:
             return False
 
+    def _cursor_in_overlay_rect(self, global_pos):
+        if global_pos is None or self._overlay_rect is None:
+            return True
+        rx, ry, rw, rh = self._overlay_rect
+        gx, gy = float(global_pos[0]), float(global_pos[1])
+        return (rx <= gx <= (rx + rw)) and (ry <= gy <= (ry + rh))
+
     def should_pass_through(self, payload):
         event_type = payload.get("type")
         button = payload.get("button")
+        raw_cursor = payload.get("cursor")
+        if raw_cursor is None:
+            raw_cursor = payload.get("global_pos")
 
-        # Never swallow clicks meant for our floating control bar!
+        # Never swallow clicks meant for our floating control bar or panels outside the 3D Viewer (e.g. Timeline)!
         if not self._stroking and event_type in (
             "mouse_press",
             "mouse_move",
             "mouse_release",
+            "context_menu",
+            "wheel",
         ):
             if self._cursor_over_control_bar(self._payload_cursor(payload)):
+                return True
+            if raw_cursor is not None and not self._cursor_in_overlay_rect(raw_cursor):
+                if event_type == "mouse_press":
+                    self._native_drag_active = True
+                    self._native_drag_button = button
+                    self._schedule_tick(FAST_REPROJECT_MS)
+                elif event_type == "mouse_release" and self._native_drag_active:
+                    self._native_drag_active = False
+                    self._native_drag_button = None
+                    self._schedule_tick(20)
                 return True
 
         if event_type in ("key_press", "key_release"):

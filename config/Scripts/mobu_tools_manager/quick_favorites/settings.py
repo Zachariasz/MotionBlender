@@ -159,26 +159,6 @@ DEFAULT_CONTEXTS = {
             "label": "Sculpt Limb Pop",
             "target": FCURVE_LIMB_POP_SCULPT_FEATURE_ID,
         },
-        {
-            "kind": "feature",
-            "label": "Motion Path Brush",
-            "target": VIEWER_MOTION_PATH_BRUSH_FEATURE_ID,
-        },
-        {
-            "kind": "feature",
-            "label": "Motion Path Time Offset",
-            "target": VIEWER_MOTION_PATH_TIME_OFFSET_FEATURE_ID,
-        },
-        {
-            "kind": "feature",
-            "label": "3D Foot Pin",
-            "target": VIEWER_FOOT_PIN_FEATURE_ID,
-        },
-        {
-            "kind": "feature",
-            "label": "Rotation Motion Path",
-            "target": VIEWER_ROTATION_MOTION_PATH_FEATURE_ID,
-        },
     ],
     CONTEXT_TIMELINE: [
         {
@@ -626,3 +606,86 @@ def validate_quick_favorites_settings(values=None):
             incoming_version=incoming_version,
         )
     return {"version": SETTINGS_VERSION, "contexts": contexts}
+
+def _feature_matches_qf_context(feature, context_name):
+    fid = str(getattr(feature, "id", "") or "")
+    cat = str(getattr(feature, "category", "") or "").lower()
+    if context_name == CONTEXT_FCURVES:
+        return fid.startswith("fcurves.") or cat == "fcurves"
+    if context_name == CONTEXT_VIEWER:
+        return (
+            fid.startswith("viewer.")
+            or fid.startswith("transform.")
+            or fid.startswith("objects.")
+            or fid
+            in (
+                FCURVE_CONTACT_LOCK_FEATURE_ID,
+                FCURVE_KNEE_POP_FEATURE_ID,
+                FCURVE_LIMB_POP_SCULPT_FEATURE_ID,
+            )
+        )
+    if context_name == CONTEXT_TIMELINE:
+        return fid.startswith("animation.timeline_")
+    return True
+
+
+def filter_entries_for_bundle(manager, entries, context_name=None):
+    """Hide unbundled feature entries while strictly preserving Quick Favorites context."""
+    if not isinstance(getattr(manager, "bundle_manifest", None), dict):
+        return tuple(entries)
+    has_feature = getattr(manager, "has_feature", None)
+    pair_fallbacks = {
+        FCURVE_UNIFIED_BRUSH_FEATURE_ID: (
+            ("FCurve Smooth Brush", FCURVE_BRUSH_FEATURE_ID),
+            ("FCurve Grab Brush", FCURVE_GRAB_BRUSH_FEATURE_ID),
+        ),
+        VIEWER_MOTION_PATH_BRUSH_FEATURE_ID: (
+            ("Motion Path Smooth Brush", VIEWER_MOTION_PATH_SMOOTH_BRUSH_FEATURE_ID),
+            ("Motion Path Grab Brush", VIEWER_MOTION_PATH_GRAB_BRUSH_FEATURE_ID),
+        ),
+    }
+    kept = []
+    has_any_feature = False
+    for entry in entries:
+        kind = entry.get("kind")
+        if kind == "separator":
+            if kept and kept[-1].get("kind") != "separator":
+                kept.append(entry)
+            continue
+        if kind == "feature":
+            target = entry.get("target")
+            if callable(has_feature) and not has_feature(target):
+                substitutes = pair_fallbacks.get(target)
+                if substitutes:
+                    for sub_label, sub_id in substitutes:
+                        if has_feature(sub_id):
+                            kept.append(
+                                {
+                                    "kind": "feature",
+                                    "label": sub_label,
+                                    "target": sub_id,
+                                }
+                            )
+                            has_any_feature = True
+                continue
+            has_any_feature = True
+        kept.append(entry)
+    while kept and kept[-1].get("kind") == "separator":
+        kept.pop()
+    if not has_any_feature and context_name is not None:
+        catalog_fn = getattr(manager, "catalog_features", None)
+        fallback_features = [
+            f
+            for f in (catalog_fn() if callable(catalog_fn) else ())
+            if f.kind in ("command", "tool")
+            and f.id not in ("ui.quick_favorites", "ui.motion_blender_topbar_menu")
+            and _feature_matches_qf_context(f, context_name)
+        ]
+        if fallback_features:
+            if kept:
+                kept.append({"kind": "separator"})
+            for f in fallback_features:
+                kept.append(
+                    {"kind": "feature", "label": f.name, "target": f.id}
+                )
+    return tuple(kept)

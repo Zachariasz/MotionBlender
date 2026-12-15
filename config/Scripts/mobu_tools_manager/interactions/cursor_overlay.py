@@ -218,6 +218,7 @@ class InteractionOverlay(object):
             pass
         self.status = {}
         self.cursor_style = None
+        self._hud_metrics_cache = None
         self.scale_cursor_pixmap = load_scale_cursor_pixmap()
         self.rotate_cursor_pixmaps = load_rotate_cursor_pixmaps()
 
@@ -604,9 +605,14 @@ class InteractionOverlay(object):
             font = painter.font()
             font.setPointSize(10)
             painter.setFont(font)
-            metrics = self.QtGui.QFontMetrics(font)
-            width = metrics.horizontalAdvance(text) + 20
-            height = metrics.height() + 10
+            cached = self._hud_metrics_cache
+            if cached is not None and cached[0] == text:
+                width, height = cached[1], cached[2]
+            else:
+                metrics = self.QtGui.QFontMetrics(font)
+                width = metrics.horizontalAdvance(text) + 20
+                height = metrics.height() + 10
+                self._hud_metrics_cache = (text, width, height)
             x = max(8, int((widget.width() - width) * 0.5))
             y = max(8, widget.height() - height - 18)
             background = self.QtGui.QColor(25, 25, 25, 215)
@@ -630,15 +636,18 @@ class InteractionOverlay(object):
         no_brush = _enum(self.QtCore.Qt, "BrushStyle", "NoBrush")
         dash_style = _enum(self.QtCore.Qt, "PenStyle", "DashLine")
 
+        QPointF = self.QtCore.QPointF
+        QPolygonF = getattr(self.QtGui, "QPolygonF", None)
+
         def _draw_segments(segments):
             for seg in segments or ():
                 if len(seg) < 2:
                     continue
-                path = self.QtGui.QPainterPath()
-                path.moveTo(float(seg[0][0]), float(seg[0][1]))
-                for pt in seg[1:]:
-                    path.lineTo(float(pt[0]), float(pt[1]))
-                painter.drawPath(path)
+                qpts = [QPointF(float(pt[0]), float(pt[1])) for pt in seg]
+                if QPolygonF is not None:
+                    painter.drawPolyline(QPolygonF(qpts))
+                else:
+                    painter.drawPolyline(qpts)
 
         for entry in motion_paths:
             rgba = entry.get("color") or (95, 200, 255, 225)
@@ -694,12 +703,24 @@ class InteractionOverlay(object):
                     self.QtGui.QPen(self.QtGui.QColor(20, 22, 26, 200), 1.0)
                 )
                 painter.setBrush(self.QtGui.QColor(r, g, b, min(255, alpha + 20)))
-                for px, py in key_points:
+                n_kp = len(key_points)
+                last_kx = None
+                last_ky = None
+                for kp_i, (px, py) in enumerate(key_points):
+                    fx = float(px)
+                    fy = float(py)
+                    if 0 < kp_i < n_kp - 1 and last_kx is not None:
+                        dx = fx - last_kx
+                        dy = fy - last_ky
+                        if (dx * dx + dy * dy) < 12.25:
+                            continue
                     painter.drawEllipse(
-                        self.QtCore.QPointF(float(px), float(py)),
+                        QPointF(fx, fy),
                         2.2,
                         2.2,
                     )
+                    last_kx = fx
+                    last_ky = fy
 
             locked_points = entry.get("locked_points") or ()
             if locked_points:

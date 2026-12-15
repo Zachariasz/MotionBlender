@@ -228,6 +228,8 @@ class FloatingToolControlBar(object):
         self.QtWidgets = QtWidgets
         self._callbacks = dict(callbacks or {})
         self._no_focus = _enum(QtCore.Qt, "FocusPolicy", "NoFocus")
+        self._last_geometry = None
+        self._last_state = None
 
         flags = (
             _enum(QtCore.Qt, "WindowType", "Tool")
@@ -299,7 +301,14 @@ class FloatingToolControlBar(object):
     def set_dynamic_prop(button, prop_name, is_active):
         if button is None:
             return
-        button.setProperty(str(prop_name), "true" if is_active else "false")
+        prop_key = str(prop_name)
+        desired = "true" if is_active else "false"
+        try:
+            if button.property(prop_key) == desired:
+                return
+        except Exception:
+            pass
+        button.setProperty(prop_key, desired)
         try:
             style = button.style()
             if style is not None:
@@ -328,13 +337,22 @@ class FloatingToolControlBar(object):
         if not valid_widget(self.widget) or rect is None:
             return
         rx, ry, rw, _rh = (int(v) for v in rect)
-        self.widget.adjustSize()
-        bw = int(self.widget.width())
-        bh = int(self.widget.height())
+        hint = self.widget.sizeHint()
+        bw = max(1, int(hint.width())) if hint is not None and hint.isValid() else int(self.widget.width())
+        bh = max(1, int(hint.height())) if hint is not None and hint.isValid() else int(self.widget.height())
         mx = self.DEFAULT_MARGIN_X if margin_x is None else int(margin_x)
         my = self.DEFAULT_MARGIN_Y if margin_y is None else int(margin_y)
         x = max(rx + 8, rx + rw - bw - mx)
         y = ry + my
+        target_geom = (x, y, bw, bh)
+        if self._last_geometry == target_geom:
+            try:
+                cur = self.widget.geometry()
+                if (cur.x(), cur.y(), cur.width(), cur.height()) == target_geom:
+                    return
+            except Exception:
+                pass
+        self._last_geometry = target_geom
         self.widget.setGeometry(x, y, bw, bh)
 
     def raise_top(self):

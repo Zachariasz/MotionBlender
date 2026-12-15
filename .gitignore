@@ -46,3 +46,4 @@ config/**.Physics.txt
 config/Shelves.xml
 config/propertyview.fbx
 config/modeldefaultsettings.fbx
+/config/Scripts/dist/

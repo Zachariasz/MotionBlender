@@ -2,6 +2,7 @@
 
 from __future__ import absolute_import
 
+import bisect
 import itertools
 import math
 
@@ -16,6 +17,90 @@ MARKER_MIN_SEPARATION = 8.0
 MARKER_MAX_FIT_COMBINATIONS = 6000
 MARKER_MAX_RESIDUAL = 2.5
 GRID_INCREMENT_RELATIVE_TOLERANCE = 0.08
+
+
+def _bit_count(value):
+    try:
+        return int(value).bit_count()
+    except AttributeError:
+        return bin(int(value)).count("1")
+
+
+def _mask_to_bits(mask):
+    """Encode an (x, y) pixel set into a column-major integer bitmask."""
+    bits = 0
+    for x, y in mask:
+        if x >= 0 and 0 <= y < AXIS_LABEL_HEIGHT:
+            bits |= 1 << ((int(x) * AXIS_LABEL_HEIGHT) + int(y))
+    return bits
+
+
+def _extract_image_red_mask(image, width, height, threshold=90):
+    """Extract {(x, y)} where red > threshold via raw buffer (fallback to pixelColor)."""
+    try:
+        QtGui = _qt_gui()
+        rgba_fmt = (
+            QtGui.QImage.Format.Format_RGBA8888
+            if hasattr(QtGui.QImage, "Format")
+            else QtGui.QImage.Format_RGBA8888
+        )
+        converted = image if image.format() == rgba_fmt else image.convertToFormat(rgba_fmt)
+        size = (
+            int(converted.sizeInBytes())
+            if hasattr(converted, "sizeInBytes")
+            else int(converted.byteCount())
+        )
+        bpl = int(converted.bytesPerLine())
+        bits = converted.bits()
+        try:
+            bits.setsize(size)
+        except Exception:
+            pass
+        raw = bytes(bits)
+        if len(raw) >= size and bpl >= width * 4:
+            mask = set()
+            for iy in range(height):
+                row_off = iy * bpl
+                for ix in range(width):
+                    if raw[row_off + (ix * 4)] > threshold:
+                        mask.add((ix, iy))
+            return mask
+    except Exception:
+        pass
+    return {
+        (image_x, image_y)
+        for image_y in range(height)
+        for image_x in range(width)
+        if image.pixelColor(image_x, image_y).red() > threshold
+    }
+
+
+def _axes_strip_digest(snapshot):
+    """Hash left Y-axis label strip + bottom X-axis ruler strip for fast cache reuse."""
+    if not snapshot:
+        return None
+    image, raw, bytes_per_line = snapshot
+    raw_len = len(raw)
+    if raw_len <= 0 or bytes_per_line <= 0:
+        return None
+    width = int(image.width())
+    height = int(image.height())
+    if width <= 4 or height <= 4:
+        return None
+    y_strip_bytes = min(bytes_per_line, max(4, min(width, 48)) * 4)
+    y_end = min(height, max(1, height - 34))
+    chunks = bytearray()
+    for iy in range(0, y_end, 2):
+        row_off = iy * bytes_per_line
+        if row_off + y_strip_bytes <= raw_len:
+            chunks.extend(raw[row_off : row_off + y_strip_bytes])
+    ruler_top = max(0, height - 36)
+    for iy in range(ruler_top, height):
+        row_off = iy * bytes_per_line
+        row_end = min(raw_len, row_off + width * 4)
+        if row_end > row_off:
+            chunks.extend(raw[row_off:row_end])
+    return hash(bytes(chunks))
 
 class _SurfaceProxy(object):
     """Cached widget metrics captured before grab() can invalidate wrappers."""
@@ -40,8 +125,10 @@ class FCurveViewTransformCache(object):
 
     def __init__(self):
         self.transforms = {}
+        self.axes_transforms = {}
         self.font_resources = {}
         self.label_masks = {}
+        self.label_bitmasks = {}
         self.expensive_capture_count = 0
 
     def get(self, widget, signature):
@@ -53,6 +140,18 @@ class FCurveViewTransformCache(object):
     def put(self, widget, transform):
         self.transforms[id(widget)] = transform
 
+    def get_by_axes(self, axes_key):
+        if axes_key is None:
+            return None
+        return self.axes_transforms.get(axes_key)
+
+    def put_by_axes(self, axes_key, transform):
+        if axes_key is None:
+            return
+        if len(self.axes_transforms) >= 16:
+            self.axes_transforms.clear()
+        self.axes_transforms[axes_key] = transform
+
     def note_expensive_capture(self):
         self.expensive_capture_count += 1
 
@@ -62,8 +161,10 @@ class FCurveViewTransformCache(object):
 
     def clear(self):
         self.transforms = {}
+        self.axes_transforms = {}
         self.font_resources = {}
         self.label_masks = {}
+        self.label_bitmasks = {}
 
 
 def _qt_gui():
@@ -178,9 +279,9 @@ def _font_resources(font, cache, aliased=False):
     QtGui = _qt_gui()
     render_font = _resolve_render_font(QtGui, font, aliased=aliased)
     image_format = (
-        QtGui.QImage.Format.Format_RGB32
+        QtGui.QImage.Format.Format_RGBA8888
         if hasattr(QtGui.QImage, "Format")
-        else QtGui.QImage.Format_RGB32
+        else QtGui.QImage.Format_RGBA8888
     )
     metrics = QtGui.QFontMetrics(render_font)
     glyph_masks = {}
@@ -192,12 +293,12 @@ def _font_resources(font, cache, aliased=False):
         painter.setPen(QtGui.QColor(199, 199, 199))
         painter.drawText(0, AXIS_LABEL_HEIGHT, character)
         painter.end()
-        glyph_masks[character] = {
-            (image_x, image_y)
-            for image_y in range(AXIS_LABEL_HEIGHT)
-            for image_x in range(image.width())
-            if image.pixelColor(image_x, image_y).red() > 90
-        }
+        glyph_masks[character] = _extract_image_red_mask(
+            image,
+            int(image.width()),
+            AXIS_LABEL_HEIGHT,
+            threshold=90,
+        )
     cached = metrics, glyph_masks
     cache.font_resources[key] = cached
     return cached
@@ -230,9 +331,9 @@ def _render_label_mask(
     QtGui = _qt_gui()
     render_font = _resolve_render_font(QtGui, font, aliased=aliased)
     image_format = (
-        QtGui.QImage.Format.Format_RGB32
+        QtGui.QImage.Format.Format_RGBA8888
         if hasattr(QtGui.QImage, "Format")
-        else QtGui.QImage.Format_RGB32
+        else QtGui.QImage.Format_RGBA8888
     )
     image = QtGui.QImage(
         image_width,
@@ -254,14 +355,58 @@ def _render_label_mask(
         text,
     )
     painter.end()
-    mask = {
-        (image_x, image_y)
-        for image_y in range(AXIS_LABEL_HEIGHT)
-        for image_x in range(image_width)
-        if image.pixelColor(image_x, image_y).red() > 90
-    }
+    mask = _extract_image_red_mask(
+        image,
+        image_width,
+        AXIS_LABEL_HEIGHT,
+        threshold=90,
+    )
     cache.label_masks[key] = mask
+    bitmasks = getattr(cache, "label_bitmasks", None)
+    if isinstance(bitmasks, dict):
+        bitmasks[key] = _mask_to_bits(mask)
     return mask
+
+
+def _render_label_bitmask(
+    text,
+    font,
+    metrics,
+    cache,
+    align_right=True,
+    width=None,
+    aliased=False,
+):
+    image_width = int(width) if width is not None else AXIS_LABEL_WIDTH
+    try:
+        font_key = font.toString()
+    except Exception:
+        font_key = str(font)
+    if align_right and image_width == AXIS_LABEL_WIDTH and not aliased:
+        key = (font_key, text)
+    else:
+        key = (
+            font_key,
+            ("right" if align_right else "left", image_width, bool(aliased), text),
+        )
+    bitmasks = getattr(cache, "label_bitmasks", None)
+    if isinstance(bitmasks, dict):
+        cached_bits = bitmasks.get(key)
+        if cached_bits is not None:
+            return cached_bits
+    mask = _render_label_mask(
+        text,
+        font,
+        metrics,
+        cache,
+        align_right=align_right,
+        width=image_width,
+        aliased=aliased,
+    )
+    bits = _mask_to_bits(mask)
+    if isinstance(bitmasks, dict):
+        bitmasks[key] = bits
+    return bits
 
 
 def _label_mask(text, font, metrics, cache, aliased=False):
@@ -462,11 +607,22 @@ def _direct_row_candidates(snapshot, rows, font, cache):
         if actual
     )
     metrics, glyph_masks = _font_resources(font, cache, aliased=aliased)
+    glyph_bits = {ch: _mask_to_bits(mask) for ch, mask in glyph_masks.items()}
+    adv_cache = {}
+
+    def _adv(text):
+        val = adv_cache.get(text)
+        if val is None:
+            val = int(metrics.horizontalAdvance(text))
+            adv_cache[text] = val
+        return val
+
     result = []
     for actual in actuals:
         if not actual:
             result.append([])
             continue
+        actual_bits = _mask_to_bits(actual)
         min_actual_x = min(point[0] for point in actual)
         beam = [("", AXIS_LABEL_WIDTH, 0)]
         completed_best = {}
@@ -483,21 +639,16 @@ def _direct_row_candidates(snapshot, rows, font, cache):
                         if not suffix or suffix.startswith("."):
                             continue
                     candidate_text = ch + suffix
-                    advance = int(metrics.horizontalAdvance(candidate_text))
+                    advance = _adv(candidate_text)
                     left_x = AXIS_LABEL_WIDTH - advance
                     if left_x < 0 or advance <= 0 or left_x >= prev_left_x:
                         continue
-                    slice_actual = {
-                        point
-                        for point in actual
-                        if left_x <= point[0] < prev_left_x
-                    }
-                    slice_cand = {
-                        (gx + left_x, gy)
-                        for gx, gy in glyph_masks[ch]
-                        if left_x <= gx + left_x < prev_left_x
-                    }
-                    total_err = _err + len(slice_actual ^ slice_cand)
+                    width_cols = prev_left_x - left_x
+                    shift = left_x * AXIS_LABEL_HEIGHT
+                    slice_mask = ((1 << (width_cols * AXIS_LABEL_HEIGHT)) - 1) << shift
+                    slice_actual = actual_bits & slice_mask
+                    slice_cand = (glyph_bits[ch] << shift) & slice_mask
+                    total_err = _err + _bit_count(slice_actual ^ slice_cand)
                     if (
                         candidate_text != "-"
                         and not candidate_text.startswith(".")
@@ -519,18 +670,26 @@ def _direct_row_candidates(snapshot, rows, font, cache):
             completed_best.items(),
             key=lambda item: (item[1], -len(item[0]), item[0]),
         )[:32]
-        for candidate_text, _approx_err in ranked:
-            candidate_mask = _label_mask(
+        best_full = 1.0
+        best_approx = ranked[0][1] if ranked else 0
+        for rank_idx, (candidate_text, approx_err) in enumerate(ranked):
+            if rank_idx >= 12 and best_full <= 0.08 and approx_err > best_approx + 8:
+                break
+            cand_bits = _render_label_bitmask(
                 candidate_text,
                 font,
                 metrics,
                 cache,
+                align_right=True,
+                width=AXIS_LABEL_WIDTH,
                 aliased=aliased,
             )
-            union = actual | candidate_mask
-            full_score = float(len(actual ^ candidate_mask)) / max(
-                1.0, float(len(union))
+            union_cnt = _bit_count(actual_bits | cand_bits)
+            full_score = float(_bit_count(actual_bits ^ cand_bits)) / max(
+                1.0, float(union_cnt)
             )
+            if full_score < best_full:
+                best_full = full_score
             if full_score <= OCR_MAX_SCORE:
                 try:
                     val = float(candidate_text)
@@ -597,9 +756,12 @@ def _rescore_direct_hypotheses(
             break
 
     refined = list(hypotheses)
+    actual_bits_list = [
+        _mask_to_bits(mask) if mask else 0 for mask in actual_masks
+    ]
     for vpp, y0, increment in to_check:
         matches = []
-        for row_y, actual in zip(rows, actual_masks):
+        for row_y, actual, actual_bits in zip(rows, actual_masks, actual_bits_list):
             if not actual:
                 continue
             predicted = y0 - (float(row_y) * vpp)
@@ -607,17 +769,19 @@ def _rescore_direct_hypotheses(
             for text in _axis_label_texts(predicted, increment):
                 if metrics.horizontalAdvance(text) > AXIS_LABEL_WIDTH:
                     continue
-                cand_mask = _label_mask(
+                cand_bits = _render_label_bitmask(
                     text,
                     font,
                     metrics,
                     cache,
+                    align_right=True,
+                    width=AXIS_LABEL_WIDTH,
                     aliased=aliased,
                 )
-                union = actual | cand_mask
-                score = float(len(actual ^ cand_mask)) / max(
+                union_cnt = _bit_count(actual_bits | cand_bits)
+                score = float(_bit_count(actual_bits ^ cand_bits)) / max(
                     1.0,
-                    float(len(union)),
+                    float(union_cnt),
                 )
                 if score <= OCR_MAX_SCORE:
                     if best_row is None or score < best_row[0]:
@@ -760,6 +924,15 @@ def _direct_x_candidates(snapshot, cols, font, cache, scale_x=1.0, scale_y=1.0):
         if actual
     )
     metrics, glyph_masks = _font_resources(font, cache, aliased=aliased)
+    glyph_bits = {ch: _mask_to_bits(mask) for ch, mask in glyph_masks.items()}
+    adv_cache = {}
+
+    def _adv(text):
+        val = adv_cache.get(text)
+        if val is None:
+            val = int(metrics.horizontalAdvance(text))
+            adv_cache[text] = val
+        return val
 
     unclipped_count = sum(
         1
@@ -771,6 +944,7 @@ def _direct_x_candidates(snapshot, cols, font, cache, scale_x=1.0, scale_y=1.0):
         if not actual or (is_clipped and unclipped_count >= 2):
             result.append([])
             continue
+        actual_bits = _mask_to_bits(actual)
         max_actual_x = max(point[0] for point in actual)
         beam = [("", 0, 0)]
         completed_best = {}
@@ -787,20 +961,15 @@ def _direct_x_candidates(snapshot, cols, font, cache, scale_x=1.0, scale_y=1.0):
                     elif prefix in ("0", "-0") and ch != ".":
                         continue
                     candidate_text = prefix + ch
-                    advance = int(metrics.horizontalAdvance(candidate_text))
+                    advance = _adv(candidate_text)
                     if advance <= prev_adv or advance > X_AXIS_LABEL_WIDTH:
                         continue
-                    slice_actual = {
-                        point
-                        for point in actual
-                        if prev_adv <= point[0] < advance
-                    }
-                    slice_cand = {
-                        (gx + prev_adv, gy)
-                        for gx, gy in glyph_masks[ch]
-                        if prev_adv <= gx + prev_adv < advance
-                    }
-                    total_err = _err + len(slice_actual ^ slice_cand)
+                    width_cols = advance - prev_adv
+                    shift = prev_adv * AXIS_LABEL_HEIGHT
+                    slice_mask = ((1 << (width_cols * AXIS_LABEL_HEIGHT)) - 1) << shift
+                    slice_actual = actual_bits & slice_mask
+                    slice_cand = (glyph_bits[ch] << shift) & slice_mask
+                    total_err = _err + _bit_count(slice_actual ^ slice_cand)
                     if (
                         candidate_text not in ("-", ".")
                         and not candidate_text.endswith(".")
@@ -821,8 +990,12 @@ def _direct_x_candidates(snapshot, cols, font, cache, scale_x=1.0, scale_y=1.0):
             completed_best.items(),
             key=lambda item: (item[1], -len(item[0]), item[0]),
         )[:32]
-        for candidate_text, _approx_err in ranked:
-            candidate_mask = _render_label_mask(
+        best_full = 1.0
+        best_approx = ranked[0][1] if ranked else 0
+        for rank_idx, (candidate_text, approx_err) in enumerate(ranked):
+            if rank_idx >= 12 and best_full <= 0.08 and approx_err > best_approx + 8:
+                break
+            cand_bits = _render_label_bitmask(
                 candidate_text,
                 font,
                 metrics,
@@ -831,10 +1004,12 @@ def _direct_x_candidates(snapshot, cols, font, cache, scale_x=1.0, scale_y=1.0):
                 width=X_AXIS_LABEL_WIDTH,
                 aliased=aliased,
             )
-            union = actual | candidate_mask
-            full_score = float(len(actual ^ candidate_mask)) / max(
-                1.0, float(len(union))
+            union_cnt = _bit_count(actual_bits | cand_bits)
+            full_score = float(_bit_count(actual_bits ^ cand_bits)) / max(
+                1.0, float(union_cnt)
             )
+            if full_score < best_full:
+                best_full = full_score
             if full_score <= OCR_MAX_SCORE:
                 try:
                     val = float(candidate_text)
@@ -852,63 +1027,116 @@ def _direct_x_candidates(snapshot, cols, font, cache, scale_x=1.0, scale_y=1.0):
     return result
 
 
+def _prepare_value_index(candidates):
+    """Pre-sort per-slot candidates by numeric value for O(log K) tolerance lookup."""
+    indexed = []
+    for slot in candidates:
+        ordered = sorted(slot, key=lambda item: item[1])
+        vals = [item[1] for item in ordered]
+        indexed.append((vals, ordered))
+    return indexed
+
+
+def _best_candidate_near(vals, ordered, predicted, tolerance):
+    if not vals:
+        return None
+    lo = bisect.bisect_left(vals, predicted - tolerance)
+    hi = bisect.bisect_right(vals, predicted + tolerance)
+    if lo >= hi:
+        return None
+    best = ordered[lo]
+    for idx in range(lo + 1, hi):
+        cand = ordered[idx]
+        if cand < best:
+            best = cand
+    return best
+
+
+def _anchor_pair_indices(count, max_anchors=10):
+    if count <= max_anchors:
+        return list(range(count))
+    return [
+        min(count - 1, int(round(i * (count - 1) / float(max_anchors - 1))))
+        for i in range(max_anchors)
+    ]
+
+
 def _x_axis_hypotheses(cols, candidates):
     """Build monotonic left-to-right frame-per-pixel hypotheses from ruler OCR."""
     spacing = _grid_unit_spacing(cols)
     if spacing is None or spacing <= 0.0:
         return ()
+    inv_spacing = 1.0 / float(spacing)
+    n_cols = len(cols)
+    non_empty = sum(1 for slot in candidates if slot)
+    if non_empty < 2:
+        return ()
+    indexed = _prepare_value_index(candidates)
+    rel_steps = [
+        [int(round(float(cols[j] - cols[i]) * inv_spacing)) for j in range(n_cols)]
+        for i in range(n_cols)
+    ]
+    anchor_indices = _anchor_pair_indices(n_cols, max_anchors=10)
+    seen_grids = set()
     hypotheses = []
-    for first_index in range(len(cols)):
-        for second_index in range(first_index + 1, len(cols)):
-            step_count = max(
-                1,
-                int(
-                    round(
-                        float(cols[second_index] - cols[first_index])
-                        / float(spacing)
-                    )
-                ),
-            )
-            for first in candidates[first_index]:
-                for second in candidates[second_index]:
-                    grid_increment = (
-                        second[1] - first[1]
-                    ) / float(step_count)
-                    if grid_increment <= 0.0:
-                        continue
-                    matches = []
-                    for col_index, col_x in enumerate(cols):
-                        col_steps = int(
-                            round(
-                                float(col_x - cols[first_index])
-                                / float(spacing)
-                            )
+
+    def _run_pass(max_cands, pair_indices):
+        best_strong = False
+        for pos_a in range(len(pair_indices)):
+            first_index = pair_indices[pos_a]
+            first_slot = candidates[first_index]
+            if not first_slot:
+                continue
+            first_pool = first_slot if max_cands is None else first_slot[:max_cands]
+            steps_from_first = rel_steps[first_index]
+            col_0_step = steps_from_first[0]
+            for pos_b in range(pos_a + 1, len(pair_indices)):
+                second_index = pair_indices[pos_b]
+                second_slot = candidates[second_index]
+                if not second_slot:
+                    continue
+                second_pool = second_slot if max_cands is None else second_slot[:max_cands]
+                step_count = max(1, steps_from_first[second_index])
+                inv_step = 1.0 / float(step_count)
+                for first in first_pool:
+                    f_val = first[1]
+                    for second in second_pool:
+                        grid_increment = (second[1] - f_val) * inv_step
+                        if grid_increment <= 0.0:
+                            continue
+                        origin_val = f_val + (col_0_step * grid_increment)
+                        grid_key = (round(grid_increment, 5), round(origin_val, 4))
+                        if grid_key in seen_grids:
+                            continue
+                        seen_grids.add(grid_key)
+                        matches = []
+                        tol_inc = abs(grid_increment) * 0.05
+                        for col_index in range(n_cols):
+                            vals, ordered = indexed[col_index]
+                            if not vals:
+                                continue
+                            predicted = f_val + (steps_from_first[col_index] * grid_increment)
+                            tolerance = max(tol_inc, abs(predicted) * 0.000001, 1e-9)
+                            hit = _best_candidate_near(vals, ordered, predicted, tolerance)
+                            if hit is not None:
+                                matches.append((cols[col_index], hit))
+                        m_len = len(matches)
+                        if m_len < 2:
+                            continue
+                        fit = _linear_fit(
+                            [float(item[0]) for item in matches],
+                            [float(item[1][1]) for item in matches],
                         )
-                        predicted = first[1] + (col_steps * grid_increment)
-                        tolerance = max(
-                            abs(grid_increment) * 0.05,
-                            abs(predicted) * 0.000001,
-                            1e-9,
-                        )
-                        available = [
-                            item
-                            for item in candidates[col_index]
-                            if abs(item[1] - predicted) <= tolerance
-                        ]
-                        if available:
-                            matches.append((col_x, min(available)))
-                    if len(matches) < 2:
-                        continue
-                    fit = _linear_fit(
-                        [float(item[0]) for item in matches],
-                        [float(item[1][1]) for item in matches],
-                    )
-                    if fit is None or fit[0] <= 1e-12:
-                        continue
-                    avg_score = sum(item[1][0] for item in matches) / float(
-                        len(matches)
-                    )
-                    hypotheses.append((len(matches), avg_score, fit[0], fit[1]))
+                        if fit is None or fit[0] <= 1e-12:
+                            continue
+                        avg_score = sum(item[1][0] for item in matches) / float(m_len)
+                        hypotheses.append((m_len, avg_score, fit[0], fit[1]))
+                        if m_len >= max(2, non_empty - 1) and avg_score <= 0.25:
+                            best_strong = True
+        return best_strong
+
+    if not _run_pass(8, anchor_indices):
+        _run_pass(None, list(range(n_cols)))
     return tuple(hypotheses)
 
 
@@ -1269,67 +1497,80 @@ def _axis_hypotheses(rows, candidates):
     spacing = _median_spacing(rows)
     if spacing is None or spacing <= 0.0:
         return []
+    inv_spacing = 1.0 / float(spacing)
+    n_rows = len(rows)
+    non_empty = sum(1 for slot in candidates if slot)
+    if non_empty < 2:
+        return []
+    indexed = _prepare_value_index(candidates)
+    rel_steps = [
+        [int(round(float(rows[j] - rows[i]) * inv_spacing)) for j in range(n_rows)]
+        for i in range(n_rows)
+    ]
+    anchor_indices = _anchor_pair_indices(n_rows, max_anchors=10)
+    seen_grids = set()
     hypotheses = []
-    for first_index in range(len(rows) - 1):
-        for second_index in range(first_index + 1, len(rows)):
-            step_count = max(
-                1,
-                int(
-                    round(
-                        float(rows[second_index] - rows[first_index])
-                        / float(spacing)
-                    )
-                ),
-            )
-            for first in candidates[first_index]:
-                for second in candidates[second_index]:
-                    grid_increment = (
-                        first[1] - second[1]
-                    ) / float(step_count)
-                    if grid_increment <= 0.0:
-                        continue
-                    matches = []
-                    for row_index, image_y in enumerate(rows):
-                        row_steps = int(
-                            round(
-                                float(image_y - rows[first_index])
-                                / float(spacing)
-                            )
+
+    def _run_pass(max_cands, pair_indices):
+        best_strong = False
+        for pos_a in range(len(pair_indices) - 1):
+            first_index = pair_indices[pos_a]
+            first_slot = candidates[first_index]
+            if not first_slot:
+                continue
+            first_pool = first_slot if max_cands is None else first_slot[:max_cands]
+            steps_from_first = rel_steps[first_index]
+            row_0_step = steps_from_first[0]
+            for pos_b in range(pos_a + 1, len(pair_indices)):
+                second_index = pair_indices[pos_b]
+                second_slot = candidates[second_index]
+                if not second_slot:
+                    continue
+                second_pool = second_slot if max_cands is None else second_slot[:max_cands]
+                step_count = max(1, steps_from_first[second_index])
+                inv_step = 1.0 / float(step_count)
+                for first in first_pool:
+                    f_val = first[1]
+                    for second in second_pool:
+                        grid_increment = (f_val - second[1]) * inv_step
+                        if grid_increment <= 0.0:
+                            continue
+                        origin_val = f_val - (row_0_step * grid_increment)
+                        grid_key = (round(grid_increment, 6), round(origin_val, 5))
+                        if grid_key in seen_grids:
+                            continue
+                        seen_grids.add(grid_key)
+                        matches = []
+                        tol_inc = abs(grid_increment) * 0.05
+                        for row_index in range(n_rows):
+                            vals, ordered = indexed[row_index]
+                            if not vals:
+                                continue
+                            predicted = f_val - (steps_from_first[row_index] * grid_increment)
+                            tolerance = max(tol_inc, abs(predicted) * 0.000001, 0.000000000001)
+                            hit = _best_candidate_near(vals, ordered, predicted, tolerance)
+                            if hit is not None:
+                                matches.append((rows[row_index], hit))
+                        m_len = len(matches)
+                        if m_len < 2:
+                            continue
+                        fit = _linear_fit(
+                            [float(item[0]) for item in matches],
+                            [float(item[1][1]) for item in matches],
                         )
-                        predicted = first[1] - (
-                            row_steps * grid_increment
-                        )
-                        tolerance = max(
-                            abs(grid_increment) * 0.05,
-                            abs(predicted) * 0.000001,
-                            0.000000000001,
-                        )
-                        available = [
-                            item
-                            for item in candidates[row_index]
-                            if abs(item[1] - predicted) <= tolerance
-                        ]
-                        if available:
-                            matches.append((image_y, min(available)))
-                    if len(matches) < 2:
-                        continue
-                    fit = _linear_fit(
-                        [float(item[0]) for item in matches],
-                        [float(item[1][1]) for item in matches],
-                    )
-                    if fit is None or fit[0] >= -0.000000000001:
-                        continue
-                    score = sum(
-                        item[1][0] for item in matches
-                    ) / float(len(matches))
-                    hypotheses.append(
-                        (
-                            len(matches),
-                            score,
-                            -fit[0],
-                            fit[1],
-                        )
-                    )
+                        if fit is None or fit[0] >= -0.000000000001:
+                            continue
+                        score = sum(item[1][0] for item in matches) / float(m_len)
+                        vpp = -fit[0]
+                        hypotheses.append((m_len, score, vpp, fit[1]))
+                        if m_len >= max(2, non_empty - 1) and score <= 0.25:
+                            cad_err = _grid_increment_error(vpp, rows)
+                            if cad_err is not None and cad_err <= GRID_INCREMENT_RELATIVE_TOLERANCE:
+                                best_strong = True
+        return best_strong
+
+    if not _run_pass(8, anchor_indices):
+        _run_pass(None, list(range(n_rows)))
     return hypotheses
 
 
@@ -1361,27 +1602,31 @@ def _axis_scale(snapshot, rows, widget, anchors, cache, prefer_direct=False):
     effective_rows, zero_y = _inject_zero_axis_row(snapshot, rows)
     if len(effective_rows) < 2:
         return None
-    horizontal_guides = _selected_horizontal_guides(snapshot, widget)
-    if anchors and not prefer_direct:
-        bounded = _multi_key_guide_scale(
-            anchors,
-            horizontal_guides,
-            effective_rows,
-        )
-        if bounded is not None:
-            return bounded
-    guide = _selected_guides(snapshot, widget)
-    if anchors and not prefer_direct:
-        guided = _guided_axis_scale(
-            snapshot,
-            effective_rows,
-            widget,
-            anchors,
-            cache,
-            None if guide is None else guide[1],
-        )
-        if guided is not None:
-            return guided
+    if prefer_direct:
+        horizontal_guides = ()
+        guide = None
+    else:
+        horizontal_guides = _selected_horizontal_guides(snapshot, widget)
+        if anchors:
+            bounded = _multi_key_guide_scale(
+                anchors,
+                horizontal_guides,
+                effective_rows,
+            )
+            if bounded is not None:
+                return bounded
+        guide = _selected_guides(snapshot, widget)
+        if anchors:
+            guided = _guided_axis_scale(
+                snapshot,
+                effective_rows,
+                widget,
+                anchors,
+                cache,
+                None if guide is None else guide[1],
+            )
+            if guided is not None:
+                return guided
     hypotheses = ()
     if prefer_direct:
         direct_candidates = _direct_row_candidates(
@@ -2238,6 +2483,7 @@ class FCurveViewTransform(object):
         records,
         key_snapshots,
         force_refresh=False,
+        reuse_axes_cache=False,
     ):
         try:
             time_span_object = context.fcurves.displayed_time_span(widget)
@@ -2283,15 +2529,64 @@ class FCurveViewTransform(object):
             cache.invalidate_surface(widget)
             raise RuntimeError("could not capture the FCurve graph")
         image = snapshot[0]
-        rows, _minor_spacing = _grid_layout(snapshot)
         width = raw_width
         height = raw_height
+        image_scale_x = float(image.width()) / width
+        image_scale_y = float(image.height()) / height
+        axes_digest = _axes_strip_digest(snapshot)
+        axes_key = (
+            (
+                int(raw_width),
+                int(raw_height),
+                dpr,
+                sdk_time_span,
+                id(context.animation_layer),
+                context.surface_generation(widget),
+                axes_digest,
+            )
+            if axes_digest is not None
+            else None
+        )
+        if not force_refresh and axes_key is not None:
+            get_by_axes = getattr(cache, "get_by_axes", None)
+            cached_axis = get_by_axes(axes_key) if callable(get_by_axes) else None
+            if (
+                cached_axis is not None
+                and cached_axis.x_calibrated
+                and cached_axis.y_calibrated
+            ):
+                digest = _snapshot_digest(snapshot)
+                reused = cls(
+                    cached_axis.ticks_per_pixel,
+                    cached_axis.value_per_pixel,
+                    cached_axis.frame_ticks,
+                    cached_axis.plot_rect,
+                    signature,
+                    cached_axis.time_span,
+                    cached_axis.value_at_y_zero,
+                    cached_axis.derivative_scale,
+                    sdk_time_span=sdk_time_span,
+                    x_calibrated=True,
+                    y_calibrated=True,
+                    snapshot_digest=digest,
+                )
+                alignment_score, alignment_checked = verify_curve_alignment(
+                    snapshot,
+                    reused,
+                    records,
+                    scale_x=image_scale_x,
+                    scale_y=image_scale_y,
+                )
+                reused.alignment_score = alignment_score
+                reused.alignment_checked = alignment_checked
+                cache.put(widget, reused)
+                return reused
+
+        rows, _minor_spacing = _grid_layout(snapshot)
         plot_left = min(width - 1.0, 50.0)
         plot_right = max(plot_left + 1.0, width - 20.0)
         plot_top = 4.0
         plot_bottom = max(plot_top + 1.0, height - max(34.0, height * 0.15))
-        image_scale_x = float(image.width()) / width
-        image_scale_y = float(image.height()) / height
         x_calibrated = False
         calibrated_x = _x_axis_time_span(
             snapshot,
@@ -2441,4 +2736,8 @@ class FCurveViewTransform(object):
         transform.alignment_score = alignment_score
         transform.alignment_checked = alignment_checked
         cache.put(widget, transform)
+        if axes_key is not None and x_calibrated and y_calibrated:
+            put_by_axes = getattr(cache, "put_by_axes", None)
+            if callable(put_by_axes):
+                put_by_axes(axes_key, transform)
         return transform

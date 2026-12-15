@@ -169,38 +169,60 @@ class ManagerMenuLauncher(object):
 
     def _install_bridge_action(self, menu):
         self._remove_bridge_action()
+        has_feature = getattr(self.manager, "has_feature", None)
+        include_codex = (
+            bool(has_feature(CODEX_BRIDGE_FEATURE_ID))
+            if callable(has_feature)
+            else True
+        )
+        include_antigravity = (
+            bool(has_feature(ANTIGRAVITY_BRIDGE_FEATURE_ID))
+            if callable(has_feature)
+            else True
+        )
+        if not include_codex and not include_antigravity:
+            return None
+
         _QtCore, QtGui, QtWidgets = self._qt_modules()
         action_class = getattr(QtGui, "QAction", None)
         if action_class is None:
             action_class = QtWidgets.QAction
 
-        # 1. Codex Bridge Action
-        codex_caption = (
-            CODEX_BRIDGE_STOP_MENU_NAME
-            if self._bridge_is_running(CODEX_BRIDGE_FEATURE_ID)
-            else CODEX_BRIDGE_START_MENU_NAME
-        )
-        codex_action = action_class(codex_caption, menu)
-        codex_action.setObjectName("MobuCodexBridgeMenuAction")
-        codex_action.triggered.connect(self._codex_action_callback)
-        menu.addAction(codex_action)
+        actions = []
+        codex_action = None
+        antigravity_action = None
 
-        # 2. Antigravity Bridge Action
-        antigravity_caption = (
-            ANTIGRAVITY_BRIDGE_STOP_MENU_NAME
-            if self._bridge_is_running(ANTIGRAVITY_BRIDGE_FEATURE_ID)
-            else ANTIGRAVITY_BRIDGE_START_MENU_NAME
-        )
-        antigravity_action = action_class(antigravity_caption, menu)
-        antigravity_action.setObjectName("MobuAntigravityBridgeMenuAction")
-        antigravity_action.triggered.connect(self._antigravity_action_callback)
-        menu.addAction(antigravity_action)
+        if include_codex:
+            codex_caption = (
+                CODEX_BRIDGE_STOP_MENU_NAME
+                if self._bridge_is_running(CODEX_BRIDGE_FEATURE_ID)
+                else CODEX_BRIDGE_START_MENU_NAME
+            )
+            codex_action = action_class(codex_caption, menu)
+            codex_action.setObjectName("MobuCodexBridgeMenuAction")
+            codex_action.triggered.connect(self._codex_action_callback)
+            menu.addAction(codex_action)
+            actions.append(codex_action)
+
+        if include_antigravity:
+            antigravity_caption = (
+                ANTIGRAVITY_BRIDGE_STOP_MENU_NAME
+                if self._bridge_is_running(ANTIGRAVITY_BRIDGE_FEATURE_ID)
+                else ANTIGRAVITY_BRIDGE_START_MENU_NAME
+            )
+            antigravity_action = action_class(antigravity_caption, menu)
+            antigravity_action.setObjectName("MobuAntigravityBridgeMenuAction")
+            antigravity_action.triggered.connect(
+                self._antigravity_action_callback
+            )
+            menu.addAction(antigravity_action)
+            actions.append(antigravity_action)
 
         self.bridge_menu = menu
         self.codex_bridge_action = codex_action
         self.antigravity_bridge_action = antigravity_action
-        self.bridge_actions = [codex_action, antigravity_action]
-        return codex_action
+        self.bridge_actions = actions
+        return codex_action or antigravity_action
 
     def _on_manager_action_triggered(self, checked=False):
         del checked

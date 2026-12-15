@@ -157,6 +157,25 @@ class MotionPathBrushControlBar(FloatingToolControlBar):
     ):
         if not valid_widget(self.widget):
             return
+        state_key = (
+            str(mode or "smooth").lower(),
+            tuple(str(lbl) for lbl in (target_labels or ())),
+            int(radius_px),
+            round(float(strength), 4),
+            str(falloff).lower(),
+            str(axis_label or "Free").strip(),
+            bool(window_enabled),
+            int(window_frames),
+            bool(lock_selected),
+            int(locked_count),
+            bool(auto_tangents),
+            bool(has_loop),
+            bool(loop_pin_endpoints),
+            bool(shift_down),
+        )
+        if getattr(self, "_last_state", None) == state_key:
+            return
+        self._last_state = state_key
         if not target_labels:
             title = "Path"
         elif len(target_labels) == 1:
@@ -443,6 +462,7 @@ class FootPinControlBar(FloatingToolControlBar):
         ):
             self.layout.addWidget(btn)
 
+        self._last_state = None
         self.widget.adjustSize()
 
     def update_state(
@@ -465,6 +485,26 @@ class FootPinControlBar(FloatingToolControlBar):
         is_brush = str(mode or "brush").lower() == "brush"
         is_click = not is_brush
         is_staged = bool(staged)
+        fy = float(floor_y)
+        if abs(fy) < 0.05:
+            fy = 0.0
+        state_key = (
+            is_brush,
+            is_staged,
+            int(radius_px),
+            round(fy, 1),
+            round(float(floor_snap_range), 1),
+            int(falloff_frames),
+            bool(lock_rotation),
+            bool(auto_tangents),
+            int(bwd_frames),
+            int(fwd_frames),
+            str(active_range_side or "forward").lower(),
+            axis_move_axis,
+        )
+        if state_key == self._last_state:
+            return
+        self._last_state = state_key
 
         self.btn_mode.setText("Brush" if is_brush else "Click+Range")
         self.set_dynamic_prop(self.btn_mode, "edit", is_click)
@@ -504,9 +544,6 @@ class FootPinControlBar(FloatingToolControlBar):
             self.set_active_prop(self.btn_axis_z, axis_move_axis == "z")
 
         # Shared Floor Y
-        fy = float(floor_y)
-        if abs(fy) < 0.05:
-            fy = 0.0
         self.btn_floor_y.setText("Y:%.1f" % fy)
         self.set_active_prop(self.btn_floor_y, axis_move_axis == "y")
 

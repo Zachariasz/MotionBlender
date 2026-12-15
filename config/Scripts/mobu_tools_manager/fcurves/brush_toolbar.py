@@ -156,6 +156,20 @@ class FCurveBrushControlBar(FloatingToolControlBar):
     ):
         if not valid_widget(self.widget):
             return
+        state_key = (
+            str(tool_mode or "smooth").lower(),
+            int(radius_px),
+            round(float(strength), 4),
+            str(falloff).lower(),
+            axis_lock if axis_lock in ("x", "y") else None,
+            str(reach_mode or "2d").lower(),
+            bool(lock_selected),
+            bool(desynced),
+            bool(shift_down),
+        )
+        if getattr(self, "_last_state", None) == state_key:
+            return
+        self._last_state = state_key
         is_grab = str(tool_mode or "smooth").lower() == "grab"
         self.btn_mode.setText("Grab" if is_grab else "Smooth")
         self.set_dynamic_prop(self.btn_mode, "edit", is_grab)

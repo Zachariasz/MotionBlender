@@ -17,6 +17,10 @@ config/
 └── Scripts/
     ├── AGENTS.md
     ├── ActionScript.txt
+    ├── ADDONS_CATALOG.md
+    ├── Build_Bundle_GUI.bat
+    ├── build_bundle.py
+    ├── bundle_presets.json
     ├── AntigravityMotionBuilderBridge.py
     ├── AntigravityMotionBuilderBridgeTool.py
     ├── antigravity_mobu_client.py
@@ -43,8 +47,11 @@ Scripts/mobu_tools_manager/
 ├── __init__.py
 ├── bootstrap.py
 ├── bootstrap_template.py
+├── bundle.py
+├── bundler.py
 ├── catalog.py
 ├── diagnostics.py
+├── installer_template.py
 ├── legacy.py
 ├── manager.py
 ├── native.py
@@ -56,6 +63,9 @@ Scripts/mobu_tools_manager/
 ├── features/
 ├── interactions/
 ├── object_transforms/
+├── motion_path/
+├── rotation_path/
+├── constraints/
 ├── fcurves/
 ├── story/
 ├── viewer/
@@ -76,6 +86,7 @@ Scripts/mobu_tools_manager/
 | Persistence | `settings.py`, `shortcuts.py` | Per-user settings, ActionScript mappings, keyboard-profile edits, backups, rescans. |
 | Manager UI | `ui.py` | Search, feature controls, interaction settings, diagnostics export. |
 | Diagnostics | `diagnostics.py` | Bounded memory records and explicit JSON export. |
+| Bundle Distribution | `bundle.py`, `bundler.py`, `installer_template.py` | Manifest filtering/merging, AST-closed modular ZIP builder, and multi-version installer/uninstaller templates. |
 
 ## Functional packages
 
@@ -192,6 +203,8 @@ Do not treat these as source:
 <UserConfigPath>/MotionBuilderToolsManager/save_options_templates.json
 <UserConfigPath>/MotionBuilderToolsManager/backups/**
 <UserConfigPath>/Scripts/.codex_mobu_bridge/**
+<UserConfigPath>/Scripts/.antigravity_mobu_bridge/**
+Scripts/dist/**
 Scripts/**/__pycache__/**
 Scripts/**/*.pyc
 ```

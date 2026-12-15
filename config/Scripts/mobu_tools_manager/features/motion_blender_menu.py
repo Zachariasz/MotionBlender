@@ -21,6 +21,7 @@ ID_RELOAD_MANAGER = 95270107
 ID_EXPORT_FBX_SINGLE = 95270108
 ID_MOTION_PATH_TIME_OFFSET = 95270109
 ID_ROTATION_MOTION_PATH = 95270110
+ID_DYNAMIC_FEATURE_BASE = 95271000
 
 _CONTROLLER = None
 
@@ -33,6 +34,7 @@ class MotionBlenderMenuController(object):
         self.menu_root_item = None
         self._callback = self._on_menu_activate
         self._installed = False
+        self._dynamic_feature_ids = {}
 
     def _sdk(self):
         try:
@@ -40,6 +42,14 @@ class MotionBlenderMenuController(object):
             return pyfbsdk
         except ImportError:
             return None
+
+    def _menu_name(self):
+        manifest = getattr(self.manager, "bundle_manifest", None)
+        if isinstance(manifest, dict):
+            title = str(manifest.get("menu_title") or "").strip()
+            if title:
+                return title
+        return MENU_NAME
 
     def start(self, context=None):
         if self._installed:
@@ -51,22 +61,23 @@ class MotionBlenderMenuController(object):
         try:
             menu_mgr = sdk.FBMenuManager()
             self.menu_manager = menu_mgr
+            menu_name = self._menu_name()
 
-            # 1. Check if "Motion Blender" menu already exists
-            menu = menu_mgr.GetMenu(MENU_NAME)
+            # 1. Check if topbar menu already exists
+            menu = menu_mgr.GetMenu(menu_name)
             if menu is None:
                 # Insert top-level menu before Help
-                item = menu_mgr.InsertBefore(None, "Help", MENU_NAME)
+                item = menu_mgr.InsertBefore(None, "Help", menu_name)
                 if item is None:
-                    item = menu_mgr.InsertBefore(None, "&Help", MENU_NAME)
+                    item = menu_mgr.InsertBefore(None, "&Help", menu_name)
                 if item is None:
-                    item = menu_mgr.InsertAfter(None, "Python Tools", MENU_NAME)
+                    item = menu_mgr.InsertAfter(None, "Python Tools", menu_name)
                 if item is None:
-                    item = menu_mgr.InsertAfter(None, "&Python Tools", MENU_NAME)
+                    item = menu_mgr.InsertAfter(None, "&Python Tools", menu_name)
                 if item is None:
-                    item = menu_mgr.InsertLast(None, MENU_NAME)
+                    item = menu_mgr.InsertLast(None, menu_name)
                 self.menu_root_item = item
-                menu = menu_mgr.GetMenu(MENU_NAME)
+                menu = menu_mgr.GetMenu(menu_name)
 
             if menu is None:
                 return self
@@ -91,20 +102,45 @@ class MotionBlenderMenuController(object):
                 )
         return self
 
+    def _build_bundle_menu_items(self):
+        """Build dynamic menu items strictly from features present in the bundle."""
+        self._dynamic_feature_ids = {}
+        items = []
+        catalog_fn = getattr(self.manager, "catalog_features", None)
+        features = catalog_fn() if callable(catalog_fn) else ()
+        next_id = ID_DYNAMIC_FEATURE_BASE
+        for feature in features:
+            if feature.id == "ui.motion_blender_topbar_menu":
+                continue
+            if feature.kind not in ("command", "tool"):
+                continue
+            caption = str(feature.name)
+            items.append((caption, next_id))
+            self._dynamic_feature_ids[next_id] = feature.id
+            next_id += 1
+        items.append(("MotionBuilder Tools Manager", ID_SHOW_MANAGER))
+        items.append(("Reload Tools Manager", ID_RELOAD_MANAGER))
+        return items
+
     def _ensure_menu_items(self, menu):
-        """Add standard items to the Motion Blender menu."""
-        items_to_add = [
-            ("MotionBuilder Tools Manager", ID_SHOW_MANAGER),
-            ("Quick Favorites...", ID_QUICK_FAVORITES),
-            ("Start / Stop Codex Bridge", ID_CODEX_BRIDGE),
-            ("Start / Stop Antigravity Bridge", ID_ANTIGRAVITY_BRIDGE),
-            ("Fast Render (Active Take)", ID_FAST_RENDER),
-            ("Export FBX (Single Take)", ID_EXPORT_FBX_SINGLE),
-            ("Export FBX (All Takes)", ID_EXPORT_FBX),
-            ("Motion Path Time Offset (Shift+M)", ID_MOTION_PATH_TIME_OFFSET),
-            ("Rotation Motion Path", ID_ROTATION_MOTION_PATH),
-            ("Reload Tools Manager", ID_RELOAD_MANAGER),
-        ]
+        """Add standard items (full install) or bundled-feature items (bundle mode)."""
+        manifest = getattr(self.manager, "bundle_manifest", None)
+        if isinstance(manifest, dict):
+            items_to_add = self._build_bundle_menu_items()
+        else:
+            self._dynamic_feature_ids = {}
+            items_to_add = [
+                ("MotionBuilder Tools Manager", ID_SHOW_MANAGER),
+                ("Quick Favorites...", ID_QUICK_FAVORITES),
+                ("Start / Stop Codex Bridge", ID_CODEX_BRIDGE),
+                ("Start / Stop Antigravity Bridge", ID_ANTIGRAVITY_BRIDGE),
+                ("Fast Render (Active Take)", ID_FAST_RENDER),
+                ("Export FBX (Single Take)", ID_EXPORT_FBX_SINGLE),
+                ("Export FBX (All Takes)", ID_EXPORT_FBX),
+                ("Motion Path Time Offset (Shift+M)", ID_MOTION_PATH_TIME_OFFSET),
+                ("Rotation Motion Path", ID_ROTATION_MOTION_PATH),
+                ("Reload Tools Manager", ID_RELOAD_MANAGER),
+            ]
         for caption, item_id in items_to_add:
             existing = menu.GetItem(item_id)
             if existing is None:
@@ -114,7 +150,9 @@ class MotionBlenderMenuController(object):
         del control
         try:
             item_id = int(getattr(event, "Id", 0))
-            if item_id == ID_SHOW_MANAGER:
+            if item_id in self._dynamic_feature_ids:
+                self._dispatch_feature(self._dynamic_feature_ids[item_id])
+            elif item_id == ID_SHOW_MANAGER:
                 self._dispatch_show_manager()
             elif item_id == ID_QUICK_FAVORITES:
                 self._dispatch_feature("ui.quick_favorites")

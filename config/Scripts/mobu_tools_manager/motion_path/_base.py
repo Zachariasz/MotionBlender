@@ -126,6 +126,10 @@ class MotionPathBrushBase(object):
         self._screen_points = {}
         self._display_screen_points = {}
         self._ghost_screen_points = {}
+        self._cached_motion_paths = None
+        self._cached_motion_paths_key = None
+        self._last_eval_time = 0.0
+        self._stroke_dirty_eval = False
         self._stroke_snapshots = {}
         self._stroke_undo = None
 
@@ -148,6 +152,15 @@ class MotionPathBrushBase(object):
             self.manager, "update_motion_path_settings"
         ):
             try:
+                current = (
+                    self.manager.motion_path_settings()
+                    if hasattr(self.manager, "motion_path_settings")
+                    else None
+                )
+                if isinstance(current, dict) and all(
+                    current.get(k) == v for k, v in updates.items()
+                ):
+                    return
                 self.manager.update_motion_path_settings(updates)
             except Exception:
                 pass
@@ -183,48 +196,41 @@ class MotionPathBrushBase(object):
                 interactions.cancel()
         except Exception:
             pass
-        try:
-            from ..fcurves.brush import stop_active_brush
+        import sys
 
-            stop_active_brush()
-        except Exception:
-            pass
-        try:
-            from ..fcurves.grab_brush import stop_active_grab_brush
-
-            stop_active_grab_brush()
-        except Exception:
-            pass
-        try:
-            from .smooth_brush import (
-                active_motion_path_smooth_brush,
-                stop_active_motion_path_smooth_brush,
-            )
-
-            active_smooth = active_motion_path_smooth_brush()
-            if active_smooth is not None and active_smooth is not self:
-                stop_active_motion_path_smooth_brush()
-        except Exception:
-            pass
-        try:
-            from .grab_brush import (
-                active_motion_path_grab_brush,
-                stop_active_motion_path_grab_brush,
-            )
-
-            active_grab = active_motion_path_grab_brush()
-            if active_grab is not None and active_grab is not self:
-                stop_active_motion_path_grab_brush()
-        except Exception:
-            pass
-        try:
-            from .foot_pin import active_foot_pin, stop_active_foot_pin
-
-            active_pin = active_foot_pin()
-            if active_pin is not None and active_pin is not self:
-                stop_active_foot_pin()
-        except Exception:
-            pass
+        for mod_name, active_fn, stop_fn in (
+            ("mobu_tools_manager.fcurves.brush", None, "stop_active_brush"),
+            ("mobu_tools_manager.fcurves.grab_brush", None, "stop_active_grab_brush"),
+            (
+                "mobu_tools_manager.motion_path.smooth_brush",
+                "active_motion_path_smooth_brush",
+                "stop_active_motion_path_smooth_brush",
+            ),
+            (
+                "mobu_tools_manager.motion_path.grab_brush",
+                "active_motion_path_grab_brush",
+                "stop_active_motion_path_grab_brush",
+            ),
+            (
+                "mobu_tools_manager.motion_path.foot_pin",
+                "active_foot_pin",
+                "stop_active_foot_pin",
+            ),
+        ):
+            mod = sys.modules.get(mod_name)
+            if mod is None:
+                continue
+            try:
+                if active_fn is not None:
+                    getter = getattr(mod, active_fn, None)
+                    active_inst = getter() if callable(getter) else None
+                    if active_inst is None or active_inst is self:
+                        continue
+                stopper = getattr(mod, stop_fn, None)
+                if callable(stopper):
+                    stopper()
+            except Exception:
+                pass
 
     def start(self):
         if self.active:
@@ -444,6 +450,63 @@ class MotionPathBrushBase(object):
         except Exception:
             return False
 
+    def _cursor_in_overlay_rect(self, global_pos):
+        if global_pos is None or self._overlay_rect is None:
+            return True
+        rx, ry, rw, rh = self._overlay_rect
+        gx, gy = float(global_pos[0]), float(global_pos[1])
+        return (rx <= gx <= (rx + rw)) and (ry <= gy <= (ry + rh))
+
+    def _invalidate_motion_paths_cache(self):
+        self._cached_motion_paths = None
+        self._cached_motion_paths_key = None
+
+    def _request_throttled_eval(
+        self,
+        now=None,
+        force=False,
+        interval_s=0.033,
+        touches_playhead=True,
+    ):
+        if force:
+            if not self._stroke_dirty_eval:
+                return
+            self._stroke_dirty_eval = False
+            try:
+                self.context.evaluation.request_fcurve()
+                self.context.evaluation.request()
+            except Exception:
+                pass
+            return
+
+        if not touches_playhead:
+            self._stroke_dirty_eval = True
+            try:
+                self.context.evaluation.request()
+            except Exception:
+                pass
+            return
+
+        if now is None:
+            import time as _time
+
+            now = _time.perf_counter()
+        if (now - self._last_eval_time) >= float(interval_s):
+            self._last_eval_time = now
+            self._stroke_dirty_eval = False
+            try:
+                self.context.evaluation.request_fcurve()
+                self.context.evaluation.request()
+            except Exception:
+                pass
+        else:
+            self._stroke_dirty_eval = True
+            try:
+                # EvaluationScheduler coalesces trailing fcurve refresh if user stops mid-drag
+                self.context.evaluation.request_fcurve()
+            except Exception:
+                pass
+
     def _sync_app_visibility(self):
         active_now = is_application_active()
         if active_now != self._app_active:
@@ -563,13 +626,27 @@ class MotionPathBrushBase(object):
     def should_pass_through(self, payload):
         event_type = payload.get("type")
         button = payload.get("button")
+        raw_cursor = payload.get("cursor")
+        if raw_cursor is None:
+            raw_cursor = payload.get("global_pos")
         if not self._is_stroking() and event_type in (
             "mouse_press",
             "mouse_move",
             "mouse_release",
             "context_menu",
+            "wheel",
         ):
             if self._cursor_over_control_bar(self._payload_cursor(payload)):
+                return True
+            if raw_cursor is not None and not self._cursor_in_overlay_rect(raw_cursor):
+                if event_type == "mouse_press":
+                    self._native_drag_active = True
+                    self._native_drag_button = button
+                    self._schedule_live_camera_refresh()
+                elif event_type == "mouse_release" and self._native_drag_active:
+                    self._native_drag_active = False
+                    self._native_drag_button = None
+                    self._schedule_projection_refresh(20)
                 return True
         if event_type in ("key_press", "key_release"):
             key = str(payload.get("key") or "").upper()
@@ -717,6 +794,7 @@ class MotionPathBrushBase(object):
         self._screen_points = screen
         self._display_screen_points = display_screen
         self._ghost_screen_points = ghost
+        self._invalidate_motion_paths_cache()
 
     def _active_time_bounds(self):
         if not self.window_enabled:
@@ -762,19 +840,35 @@ class MotionPathBrushBase(object):
         return " | P: PinEnds"
 
     def _build_overlay_motion_paths(self):
-        return build_motion_path_overlay_payload(
+        time_bounds = self._active_time_bounds()
+        cache_key = (
+            self._is_stroking(),
+            time_bounds,
+            bool(self.lock_selected),
+            bool(self.loop_pin_endpoints),
+            self._last_local_time,
+        )
+        if (
+            self._cached_motion_paths is not None
+            and self._cached_motion_paths_key == cache_key
+        ):
+            return self._cached_motion_paths
+        payload = build_motion_path_overlay_payload(
             self.targets,
             self._screen_points,
             ghost_screen_by_target=(
                 self._ghost_screen_points if self._is_stroking() else None
             ),
-            time_bounds=self._active_time_bounds(),
+            time_bounds=time_bounds,
             lock_selected=self.lock_selected,
             pin_endpoints=self._effective_pin_endpoints,
             current_ticks=self._last_local_time,
             palette=self.palette,
             display_screen_by_target=self._display_screen_points,
         )
+        self._cached_motion_paths = payload
+        self._cached_motion_paths_key = cache_key
+        return payload
 
     def _handle_common_hotkey(self, key, shift_down=False):
         if key in ("X", "Y", "Z"):

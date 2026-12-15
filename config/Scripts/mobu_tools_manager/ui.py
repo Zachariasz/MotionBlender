@@ -18,7 +18,15 @@ class ManagerWindow(QtWidgets.QWidget):
     def __init__(self, manager):
         super(ManagerWindow, self).__init__()
         self.manager = manager
-        self.setWindowTitle("MotionBuilder Tools Manager")
+        manifest = getattr(manager, "bundle_manifest", None)
+        if isinstance(manifest, dict):
+            title = "MotionBuilder Tools Manager — %s v%s" % (
+                manifest.get("bundle_name", "Bundle"),
+                manifest.get("bundle_version", "1.0.0"),
+            )
+        else:
+            title = "MotionBuilder Tools Manager"
+        self.setWindowTitle(title)
         self.setObjectName("motionbuilder_tools_manager")
         self.resize(980, 650)
         self._building = False
@@ -49,6 +57,9 @@ class ManagerWindow(QtWidgets.QWidget):
         buttons = QtWidgets.QHBoxLayout()
         self.favorites_button = QtWidgets.QPushButton("Quick Favorites...")
         self.export_button = QtWidgets.QPushButton("Export Diagnostics")
+        has_feature = getattr(self.manager, "has_feature", None)
+        if callable(has_feature) and not has_feature("ui.quick_favorites"):
+            self.favorites_button.setVisible(False)
         for button in (
             self.favorites_button,
             self.export_button,
@@ -57,6 +68,13 @@ class ManagerWindow(QtWidgets.QWidget):
         layout.addLayout(buttons)
 
         self._build_interaction_settings(layout)
+        manifest = getattr(self.manager, "bundle_manifest", None)
+        if isinstance(manifest, dict) and callable(has_feature):
+            transform_ids = getattr(
+                self.manager, "TRANSFORM_FEATURES", {}
+            ).values()
+            if not any(has_feature(fid) for fid in transform_ids):
+                self.interaction_settings_group.setVisible(False)
 
         self.details = QtWidgets.QPlainTextEdit()
         self.details.setReadOnly(True)
@@ -68,6 +86,7 @@ class ManagerWindow(QtWidgets.QWidget):
 
     def _build_interaction_settings(self, parent_layout):
         group = QtWidgets.QGroupBox("Interaction Settings")
+        self.interaction_settings_group = group
         grid = QtWidgets.QGridLayout(group)
         self.precision_modifier = QtWidgets.QComboBox()
         self.precision_modifier.addItems(("Shift", "Control", "Alt"))
@@ -201,7 +220,9 @@ class ManagerWindow(QtWidgets.QWidget):
         try:
             self.tree.clear()
             categories = {}
-            for feature in FEATURES:
+            catalog_fn = getattr(self.manager, "catalog_features", None)
+            features = catalog_fn() if callable(catalog_fn) else FEATURES
+            for feature in features:
                 haystack = " ".join(
                     (feature.name, feature.id, feature.category, " ".join(feature.files))
                 ).lower()
@@ -214,9 +235,14 @@ class ManagerWindow(QtWidgets.QWidget):
                     categories[feature.category] = parent
                     self.tree.addTopLevelItem(parent)
                 status = self.manager.feature_status(feature.id)
-                state = "Loaded" if status["loaded"] else (
-                    "Compiled" if status["compiled"] else "Lazy"
-                )
+                if status.get("hotkey_conflicts") and not status["enabled"]:
+                    state = "Conflict (disabled)"
+                elif status["loaded"]:
+                    state = "Loaded"
+                elif status["compiled"]:
+                    state = "Compiled"
+                else:
+                    state = "Lazy"
                 total = status.get("last_total_ms")
                 item = QtWidgets.QTreeWidgetItem(
                     (
@@ -283,6 +309,22 @@ class ManagerWindow(QtWidgets.QWidget):
             lines.extend(
                 "  - " + path for path in feature.implementation_files
             )
+        if status.get("hotkey_conflicts"):
+            lines.append("")
+            lines.append("Detected hotkey conflicts in active keyboard profile:")
+            for conflict in status["hotkey_conflicts"]:
+                actions_desc = ", ".join(
+                    "%s%s"
+                    % (
+                        item.get("action", ""),
+                        " (%s)" % item["script"] if item.get("script") else "",
+                    )
+                    for item in conflict.get("actions", ())
+                )
+                lines.append(
+                    "  - %s conflicts with %s"
+                    % (conflict.get("binding", ""), actions_desc)
+                )
         if status.get("last_error"):
             lines.extend(("", "Last error:", status["last_error"][-3000:]))
         self.details.setPlainText("\n".join(lines))
@@ -351,7 +393,10 @@ class ManagerWindow(QtWidgets.QWidget):
 
     def _edit_shortcut(self):
         feature = self.selected_feature()
-        if feature is None or feature.action_slot is None:
+        is_bundled = isinstance(
+            getattr(self.manager, "bundle_manifest", None), dict
+        )
+        if feature is None or (feature.action_slot is None and not is_bundled):
             QtWidgets.QMessageBox.information(
                 self, "Shortcut", "This feature has no ActionScript shortcut slot."
             )
@@ -360,7 +405,7 @@ class ManagerWindow(QtWidgets.QWidget):
         value, accepted = QtWidgets.QInputDialog.getText(
             self,
             "Edit MotionBuilder Shortcut",
-            "MotionBuilder binding(s), separated by |:",
+            "Shortcut (e.g. Q, Shift+Q, Alt+G, or {NONE:Q*DN}). Leave empty to clear:",
             QtWidgets.QLineEdit.Normal,
             current,
         )
@@ -373,17 +418,52 @@ class ManagerWindow(QtWidgets.QWidget):
                 self,
                 "Shortcut Conflict",
                 self.manager.shortcut_conflict_message(error)
-                + "\n\nReplace existing binding(s)? This clears them from the previous action.",
+                + "\n\nOverride this shortcut for %s?" % feature.name,
                 QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
                 QtWidgets.QMessageBox.No,
             )
             if choice == QtWidgets.QMessageBox.Yes:
-                self.manager.edit_shortcut(feature.id, str(value), True)
+                try:
+                    self.manager.edit_shortcut(feature.id, str(value), True)
+                except Exception as exc:
+                    QtWidgets.QMessageBox.warning(
+                        self, "Edit Shortcut Error", str(exc)
+                    )
+        except Exception as exc:
+            QtWidgets.QMessageBox.warning(
+                self, "Edit Shortcut Error", str(exc)
+            )
 
     def _reset_shortcut(self):
         feature = self.selected_feature()
-        if feature and feature.action_slot is not None:
-            self.manager.reset_shortcut(feature.id)
+        is_bundled = isinstance(
+            getattr(self.manager, "bundle_manifest", None), dict
+        )
+        if feature and (feature.action_slot is not None or is_bundled):
+            try:
+                self.manager.reset_shortcut(feature.id)
+            except ShortcutConflict as error:
+                choice = QtWidgets.QMessageBox.question(
+                    self,
+                    "Shortcut Conflict",
+                    self.manager.shortcut_conflict_message(error)
+                    + "\n\nOverride this shortcut for %s?" % feature.name,
+                    QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
+                    QtWidgets.QMessageBox.No,
+                )
+                if choice == QtWidgets.QMessageBox.Yes:
+                    try:
+                        self.manager.edit_shortcut(
+                            feature.id, feature.default_shortcut, True
+                        )
+                    except Exception as exc:
+                        QtWidgets.QMessageBox.warning(
+                            self, "Reset Shortcut Error", str(exc)
+                        )
+            except Exception as exc:
+                QtWidgets.QMessageBox.warning(
+                    self, "Reset Shortcut Error", str(exc)
+                )
 
     def _show_quick_favorites_editor(self):
         editor = self._quick_favorites_editor

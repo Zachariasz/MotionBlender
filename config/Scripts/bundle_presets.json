@@ -1,0 +1,119 @@
+{
+  "motion_path_suite": {
+    "bundle_name": "MotionBlender_MotionPath_Suite",
+    "bundle_version": "1.0.0",
+    "hotkeys_mode": "safe",
+    "menu_title": "Motion Blender",
+    "features": [
+      "viewer.motion_path_smooth_brush",
+      "viewer.motion_path_grab_brush",
+      "viewer.motion_path_time_offset",
+      "viewer.rotation_motion_path",
+      "viewer.foot_pin"
+    ]
+  },
+  "fcurves_cleanup_pack": {
+    "bundle_name": "MotionBlender_FCurves_Cleanup",
+    "bundle_version": "1.0.0",
+    "hotkeys_mode": "safe",
+    "menu_title": "Motion Blender",
+    "features": [
+      "fcurves.smooth_brush",
+      "fcurves.grab_brush",
+      "fcurves.smooth_keys",
+      "fcurves.flatten_keys",
+      "fcurves.warp_curve",
+      "fcurves.feather_neighbors",
+      "fcurves.contact_lock",
+      "fcurves.knee_pop_soften",
+      "fcurves.limb_pop_sculpt",
+      "fcurves.sync_loop_tangents"
+    ]
+  },
+  "foot_grounding_pack": {
+    "bundle_name": "MotionBlender_FootGrounding",
+    "bundle_version": "1.0.0",
+    "hotkeys_mode": "safe",
+    "menu_title": "Motion Blender",
+    "features": [
+      "viewer.foot_pin",
+      "fcurves.contact_lock",
+      "fcurves.knee_pop_soften",
+      "fcurves.limb_pop_sculpt"
+    ]
+  },
+  "dynamic_parenting_pack": {
+    "bundle_name": "MotionBlender_DynamicParenting",
+    "bundle_version": "1.0.0",
+    "hotkeys_mode": "safe",
+    "menu_title": "Motion Blender",
+    "features": [
+      "objects.parent_child_constraint",
+      "objects.parent_child_manage",
+      "objects.parent_child_timeline_keys"
+    ]
+  },
+  "story_export_pack": {
+    "bundle_name": "MotionBlender_Story_Export",
+    "bundle_version": "1.0.0",
+    "hotkeys_mode": "safe",
+    "menu_title": "Motion Blender",
+    "features": [
+      "story.insert_current_take",
+      "story.reset_selected_clips",
+      "story.move_selected_clips_to_zero",
+      "scene.export_fbx"
+    ]
+  },
+  "blender_transforms_pack": {
+    "bundle_name": "MotionBlender_Transforms",
+    "bundle_version": "1.0.0",
+    "hotkeys_mode": "safe",
+    "menu_title": "Motion Blender",
+    "features": [
+      "transform.move_camera_plane",
+      "transform.rotate_mouse_orbit",
+      "transform.scale_mouse_distance",
+      "transform.reset_translation",
+      "transform.reset_rotation",
+      "transform.reset_scale",
+      "transform.precision",
+      "ui.quick_favorites"
+    ]
+  },
+  "BonesStudioPack_01": {
+    "bundle_name": "CustomToolsPackX",
+    "bundle_version": "1.0.0",
+    "hotkeys_mode": "safe",
+    "menu_title": "Motion Blender",
+    "include_topbar_menu": true,
+    "features": [
+      "fcurves.select_displayed_keys",
+      "fcurves.infinite_repetition",
+      "pose.paste_selected",
+      "pose.copy_selected",
+      "fcurves.apply_filter",
+      "fcurves.sync_loop_tangents",
+      "fcurves.feather_neighbors",
+      "fcurves.smooth_keys",
+      "fcurves.brush",
+      "fcurves.smooth_brush",
+      "fcurves.grab_brush",
+      "viewer.motion_path_brush",
+      "viewer.motion_path_smooth_brush",
+      "viewer.motion_path_grab_brush",
+      "viewer.foot_pin",
+      "viewer.rotation_motion_path",
+      "fcurves.flatten_keys",
+      "fcurves.warp_curve",
+      "fcurves.contact_lock",
+      "fcurves.knee_pop_soften",
+      "fcurves.limb_pop_sculpt",
+      "ui.quick_favorites",
+      "fcurves.tangents_menu",
+      "ui.motion_blender_topbar_menu",
+      "input.block_alt_menu_focus",
+      "pickers.hand"
+    ]
+  }
+}

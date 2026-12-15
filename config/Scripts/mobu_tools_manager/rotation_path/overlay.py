@@ -36,21 +36,38 @@ def _enum(container, nested_name, name):
     return getattr(nested, name)
 
 
+_SHIBOKEN_IS_VALID = False
+
+
+def _get_shiboken_is_valid():
+    global _SHIBOKEN_IS_VALID
+    fn = _SHIBOKEN_IS_VALID
+    if fn is False:
+        try:
+            from shiboken6 import isValid as fn
+        except ImportError:
+            try:
+                from shiboken2 import isValid as fn
+            except ImportError:
+                fn = None
+        _SHIBOKEN_IS_VALID = fn
+    return fn
+
+
 def valid_widget(widget):
     if widget is None:
         return False
-    try:
+    is_valid = _get_shiboken_is_valid()
+    if is_valid is not None:
         try:
-            from shiboken6 import isValid
-        except ImportError:
-            from shiboken2 import isValid
-        return bool(isValid(widget))
-    except Exception:
-        try:
-            widget.rect()
-            return True
+            return bool(is_valid(widget))
         except Exception:
-            return False
+            pass
+    try:
+        widget.rect()
+        return True
+    except Exception:
+        return False
 
 
 def sweep_stale_rotation_path_widgets(exclude_widgets=()):
@@ -140,6 +157,7 @@ class RotationPathOverlayWidget(object):
         self.QtWidgets = QtWidgets
         self.payload = ()
         self.brush_state = {}
+        self._hud_metrics_cache = None
 
         flags = (
             _enum(QtCore.Qt, "WindowType", "Tool")
@@ -230,6 +248,7 @@ class RotationPathOverlayWidget(object):
     def destroy(self):
         self.payload = ()
         self.brush_state = {}
+        self._hud_metrics_cache = None
         if valid_widget(self.widget):
             try:
                 self.widget.hide()
@@ -298,13 +317,19 @@ class RotationPathOverlayWidget(object):
 
         hud_text = self.brush_state.get("text")
         if hud_text:
+            hud_str = str(hud_text)
             font = painter.font()
             font.setPointSize(9)
             font.setBold(False)
             painter.setFont(font)
-            metrics = painter.fontMetrics()
-            tw = metrics.horizontalAdvance(str(hud_text)) + 16
-            th = metrics.height() + 8
+            cached = self._hud_metrics_cache
+            if cached is not None and cached[0] == hud_str:
+                tw, th = cached[1], cached[2]
+            else:
+                metrics = painter.fontMetrics()
+                tw = metrics.horizontalAdvance(hud_str) + 16
+                th = metrics.height() + 8
+                self._hud_metrics_cache = (hud_str, tw, th)
             bx = 12
             by = max(12, int(widget_rect.height()) - th - 12)
             bg_rect = QtCore.QRectF(bx, by, min(tw, max(80, widget_rect.width() - 24)), th)
@@ -316,7 +341,7 @@ class RotationPathOverlayWidget(object):
                 bg_rect.adjusted(8, 0, -8, 0),
                 _enum(QtCore.Qt, "AlignmentFlag", "AlignVCenter")
                 | _enum(QtCore.Qt, "AlignmentFlag", "AlignLeft"),
-                str(hud_text),
+                hud_str,
             )
 
     def _paint_track(self, painter, QtCore, QtGui, item):
@@ -468,8 +493,19 @@ class RotationPathOverlayWidget(object):
         if key_points:
             fill_c = _qcolor(QtGui, KEY_MARKER_FILL)
             stroke_c = _qcolor(QtGui, KEY_MARKER_STROKE)
-            for kp in key_points:
+            n_kp = len(key_points)
+            last_kx = None
+            last_ky = None
+            for kp_i, kp in enumerate(key_points):
+                kx, ky = float(kp[0]), float(kp[1])
+                if 0 < kp_i < n_kp - 1 and last_kx is not None:
+                    dx = kx - last_kx
+                    dy = ky - last_ky
+                    if (dx * dx + dy * dy) < 12.25:
+                        continue
                 _draw_diamond(painter, QtCore, QtGui, kp, 3.6, fill_c, stroke_c)
+                last_kx = kx
+                last_ky = ky
 
         glitch_markers = item.get("glitch_markers", ())
         if glitch_markers:
@@ -669,6 +705,8 @@ class RotationPathControlBar(object):
         ):
             layout.addWidget(btn)
 
+        self._last_state = None
+        self._last_geometry = None
         self.widget.adjustSize()
 
     def _make_btn(self, text, tooltip, cb_key, no_focus):
@@ -691,6 +729,32 @@ class RotationPathControlBar(object):
     ):
         if not valid_widget(self.widget):
             return
+        em = str(edit_mode or "view").lower()
+        gm = str(settings.get("grab_mode", "swing")).lower()
+        color_mode = settings.get("color_mode", "track")
+        thresh = float(settings.get("glitch_threshold_deg", 8.0))
+        win_en = bool(settings.get("window_enabled", True))
+        win_fr = int(settings.get("window_frames", 30))
+        state_key = (
+            tuple(str(t) for t in (track_labels or ())),
+            bool(pinned),
+            em,
+            gm,
+            bool(has_loop),
+            bool(loop_pin_endpoints),
+            settings.get("display_mode"),
+            settings.get("space_mode"),
+            settings.get("aim_axis"),
+            color_mode,
+            thresh,
+            win_en,
+            win_fr,
+        )
+        if state_key == self._last_state:
+            return
+        self._last_state = state_key
+        self._last_geometry = None
+
         if not track_labels:
             title = "RotPath: (select bone)"
         elif len(track_labels) == 1:
@@ -702,11 +766,9 @@ class RotationPathControlBar(object):
             title = "RotPath: %d bones" % len(track_labels)
         self.title_label.setText(title)
 
-        em = str(edit_mode or "view").lower()
         self.btn_edit.setText(EDIT_MODE_LABELS.get(em, "View"))
         self._set_active_prop(self.btn_edit, em != "view")
 
-        gm = str(settings.get("grab_mode", "swing")).lower()
         self.btn_grab_mode.setText(GRAB_MODE_LABELS.get(gm, "Swing"))
         self.btn_grab_mode.setVisible(em == "grab")
         self._set_active_prop(self.btn_grab_mode, gm == "twist")
@@ -725,20 +787,18 @@ class RotationPathControlBar(object):
         self.btn_aim.setText(
             AIM_AXIS_LABELS.get(settings.get("aim_axis"), "Auto")
         )
-        color_mode = settings.get("color_mode", "track")
         self.btn_color.setText(COLOR_MODE_LABELS.get(color_mode, "Track"))
         self._set_dynamic_prop(self.btn_color, "glitch", color_mode == "glitch")
         self._set_active_prop(self.btn_color, color_mode == "angular_speed")
 
-        thresh = float(settings.get("glitch_threshold_deg", 8.0))
         self.btn_glitch_thresh.setText("%g°" % thresh)
         self.btn_glitch_thresh.setVisible(color_mode == "glitch")
         self._set_dynamic_prop(
             self.btn_glitch_thresh, "glitch", color_mode == "glitch"
         )
 
-        if settings.get("window_enabled", True):
-            self.btn_window.setText("±%df" % int(settings.get("window_frames", 30)))
+        if win_en:
+            self.btn_window.setText("±%df" % win_fr)
         else:
             self.btn_window.setText("Full")
 
@@ -749,7 +809,14 @@ class RotationPathControlBar(object):
 
     @staticmethod
     def _set_dynamic_prop(button, prop_name, is_active):
-        button.setProperty(str(prop_name), "true" if is_active else "false")
+        prop_key = str(prop_name)
+        desired = "true" if is_active else "false"
+        try:
+            if button.property(prop_key) == desired:
+                return
+        except Exception:
+            pass
+        button.setProperty(prop_key, desired)
         try:
             style = button.style()
             if style is not None:
@@ -766,13 +833,17 @@ class RotationPathControlBar(object):
         if not valid_widget(self.widget) or rect is None:
             return
         rx, ry, rw, _rh = (int(v) for v in rect)
-        self.widget.adjustSize()
-        bw = self.widget.width()
-        bh = self.widget.height()
+        hint = self.widget.sizeHint()
+        bw = int(hint.width()) if hint.isValid() and hint.width() > 0 else self.widget.width()
+        bh = int(hint.height()) if hint.isValid() and hint.height() > 0 else self.widget.height()
         margin_x = 12
         margin_y = 34
         x = max(rx + 8, rx + rw - bw - margin_x)
         y = ry + margin_y
+        geom = (x, y, bw, bh)
+        if geom == self._last_geometry:
+            return
+        self._last_geometry = geom
         self.widget.setGeometry(x, y, bw, bh)
 
     def raise_top(self):

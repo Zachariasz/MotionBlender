@@ -4,6 +4,7 @@ from __future__ import absolute_import
 
 import bisect
 import math
+import sys
 
 from ..fcurves.contact_lock import (
     IDENTITY_MAT3,
@@ -41,6 +42,7 @@ AXIS_ORDER = ("x", "y", "z")
 AXIS_INDEX = {"x": 0, "y": 1, "z": 2}
 EPSILON = 1e-6
 MAX_DISPLAY_SAMPLES = 600
+MAX_SWEEP_SAMPLES = 24
 MIN_VIEWPORT_WIDTH = 80
 MIN_VIEWPORT_HEIGHT = 60
 _FALLBACK_VIEWER_SURFACE_NAMES = ("viewer", "3d viewer", "viewport")
@@ -59,21 +61,38 @@ GRAB_PALETTE = (
 )
 
 
+_SHIBOKEN_IS_VALID = False
+
+
+def _get_shiboken_is_valid():
+    global _SHIBOKEN_IS_VALID
+    fn = _SHIBOKEN_IS_VALID
+    if fn is False:
+        try:
+            from shiboken6 import isValid as fn
+        except ImportError:
+            try:
+                from shiboken2 import isValid as fn
+            except ImportError:
+                fn = None
+        _SHIBOKEN_IS_VALID = fn
+    return fn
+
+
 def valid_widget(widget):
     if widget is None:
         return False
-    try:
+    is_valid = _get_shiboken_is_valid()
+    if is_valid is not None:
         try:
-            from shiboken6 import isValid
-        except ImportError:
-            from shiboken2 import isValid
-        return bool(isValid(widget))
-    except Exception:
-        try:
-            widget.rect()
-            return True
+            return bool(is_valid(widget))
         except Exception:
-            return False
+            pass
+    try:
+        widget.rect()
+        return True
+    except Exception:
+        return False
 
 
 def local_cursor_in_rect(global_cursor, rect):
@@ -100,6 +119,9 @@ def current_local_time_ticks(context):
 
 
 def _fb_time_class():
+    mod = sys.modules.get("pyfbsdk")
+    if mod is not None:
+        return getattr(mod, "FBTime", None)
     try:
         from pyfbsdk import FBTime
 
@@ -128,6 +150,9 @@ def _evaluate_curve_at(curve, time_ticks, fallback):
 
 
 def _tangent_mode_enum():
+    mod = sys.modules.get("pyfbsdk")
+    if mod is not None:
+        return getattr(mod, "FBTangentMode", None)
     try:
         from pyfbsdk import FBTangentMode
 
@@ -387,6 +412,11 @@ class TrajectoryTarget(object):
         self.display_parent_mat3_by_index = None
         self.display_world_residual_by_index = None
         self.display_world_positions = []
+        self._active_stroke_snapshot = None
+        self._stroke_auto_tan_applied = {ax: set() for ax in AXIS_ORDER}
+        self._last_dirty_grid_indices = None
+        self._last_dirty_display_spans = ()
+        self._last_dirty_time_span = None
         self.recompute_display_world_positions()
 
     def _sample_axis_linear(self, axis, time_ticks):
@@ -622,6 +652,7 @@ class TrajectoryTarget(object):
                 float(res[1]) + float(w_vec[1]),
                 float(res[2]) + float(w_vec[2]),
             ]
+        return (lo_idx, hi_idx)
 
     def _project_points(self, view_proj_values, rect, points):
         if view_proj_values is None or rect is None or not points:
@@ -655,6 +686,57 @@ class TrajectoryTarget(object):
         )
         return self._project_points(view_proj_values, rect, points)
 
+    def update_projected_slices(
+        self,
+        view_proj_values,
+        rect,
+        prev_grid_screen,
+        prev_display_screen,
+    ):
+        """Incrementally reproject only grid/display indices dirtied by the last update."""
+        dirty_grid = self._last_dirty_grid_indices
+        dirty_disp = self._last_dirty_display_spans
+        if (
+            prev_grid_screen is None
+            or len(prev_grid_screen) != len(self.world_positions)
+            or dirty_grid is None
+        ):
+            grid_out = self.project(view_proj_values, rect)
+        else:
+            grid_out = list(prev_grid_screen)
+            if dirty_grid:
+                idx_list = sorted(dirty_grid)
+                sub_pts = [self.world_positions[i] for i in idx_list]
+                proj_sub = self._project_points(view_proj_values, rect, sub_pts)
+                for i, p2d in zip(idx_list, proj_sub):
+                    grid_out[i] = p2d
+
+        if (
+            prev_display_screen is None
+            or len(prev_display_screen) != len(self.display_world_positions)
+            or not dirty_disp
+        ):
+            disp_out = self.project_display(view_proj_values, rect)
+        else:
+            disp_out = list(prev_display_screen)
+            for lo_i, hi_i in dirty_disp:
+                if hi_i >= lo_i:
+                    sub_pts = self.display_world_positions[lo_i : hi_i + 1]
+                    disp_out[lo_i : hi_i + 1] = self._project_points(
+                        view_proj_values,
+                        rect,
+                        sub_pts,
+                    )
+        return grid_out, disp_out
+
+    def dirty_span_contains_time(self, time_ticks):
+        if time_ticks is None:
+            return True
+        span = self._last_dirty_time_span
+        if span is None:
+            return True
+        return int(span[0]) <= int(time_ticks) <= int(span[1])
+
     def _all_stroke_tangent_indices(self, axis):
         """Return in-range key indices plus immediate left/right boundary neighbors."""
         captured = self.translation_curves.get(axis)
@@ -673,25 +755,16 @@ class TrajectoryTarget(object):
         return tuple(sorted(indices))
 
     def capture_stroke_snapshot(self):
-        """Capture immutable local/world/value/tangent state at stroke start."""
+        """Capture lightweight stroke baseline; key tangents are captured lazily on first touch."""
         axis_values = {}
         axis_tangents = {}
-        for axis, captured in self.translation_curves.items():
-            curve = captured.curve
+        for axis in self.translation_curves:
             key_vals = {}
-            key_tans = {}
             for key_idx in sorted(set(self.key_index_map[axis].values())):
                 key_vals[key_idx] = float(self.axis_key_values[axis][key_idx])
-            for key_idx in self._all_stroke_tangent_indices(axis):
-                if captured.cubic_flags.get(key_idx, False):
-                    tan_state = _capture_axis_tangent_state(
-                        curve, key_idx, True
-                    )
-                    if tan_state is not None:
-                        key_tans[key_idx] = tan_state
             axis_values[axis] = key_vals
-            axis_tangents[axis] = key_tans
-        return {
+            axis_tangents[axis] = {}
+        snap = {
             "world_positions": [list(p) for p in self.world_positions],
             "display_world_positions": [
                 list(p) for p in self.display_world_positions
@@ -700,6 +773,26 @@ class TrajectoryTarget(object):
             "axis_values": axis_values,
             "axis_tangents": axis_tangents,
         }
+        self._active_stroke_snapshot = snap
+        self._stroke_auto_tan_applied = {ax: set() for ax in AXIS_ORDER}
+        return snap
+
+    def _capture_lazy_stroke_tangents(self, axis, captured, candidate_indices):
+        snap = self._active_stroke_snapshot
+        if snap is None:
+            return
+        axis_tans = snap.get("axis_tangents")
+        if axis_tans is None:
+            return
+        key_tans = axis_tans.setdefault(axis, {})
+        curve = captured.curve
+        total = len(captured.times)
+        for idx in candidate_indices:
+            if 0 <= idx < total and idx not in key_tans:
+                if captured.cubic_flags.get(idx, False):
+                    tan_state = _capture_axis_tangent_state(curve, idx, True)
+                    if tan_state is not None:
+                        key_tans[idx] = tan_state
 
     @staticmethod
     def _set_curve_key_value(curve, idx, value):
@@ -782,8 +875,26 @@ class TrajectoryTarget(object):
             is_loop_axis = (
                 self.axis_loop_modes.get(axis) is not None and key_count >= 3
             )
+            if self._active_stroke_snapshot is not None:
+                lazy_candidates = set()
+                for key_idx, _new_val, _pos in writes:
+                    lazy_candidates.add(key_idx)
+                    if key_idx - 1 >= 0:
+                        lazy_candidates.add(key_idx - 1)
+                    if key_idx + 1 < key_count:
+                        lazy_candidates.add(key_idx + 1)
+                    if is_loop_axis and key_idx in (
+                        0,
+                        1,
+                        key_count - 2,
+                        key_count - 1,
+                    ):
+                        lazy_candidates.update((0, 1, key_count - 2, key_count - 1))
+                self._capture_lazy_stroke_tangents(axis, captured, lazy_candidates)
+
             tangent_indices = set()
             sync_loop_tan = False
+            applied_auto_set = self._stroke_auto_tan_applied.setdefault(axis, set())
             token = _begin_curve_edit(curve)
             try:
                 for key_idx, new_val, _pos in writes:
@@ -821,8 +932,13 @@ class TrajectoryTarget(object):
                     tangent_indices.discard(key_count - 1)
                 if auto_tangents and tangent_indices:
                     for t_idx in sorted(tangent_indices):
-                        if captured.cubic_flags.get(t_idx, False):
+                        if (
+                            t_idx not in applied_auto_set
+                            and captured.cubic_flags.get(t_idx, False)
+                        ):
                             self._set_auto_tangent(curve, t_idx, tan_enum)
+                            if self._active_stroke_snapshot is not None:
+                                applied_auto_set.add(t_idx)
                 if (
                     auto_tangents
                     and sync_loop_tan
@@ -847,6 +963,7 @@ class TrajectoryTarget(object):
         recompute_positions = set(touched_positions)
         if any(len(self.key_index_map[ax]) < len(self.grid_times) for ax in AXIS_ORDER):
             recompute_positions = set(range(len(self.grid_times)))
+        self._last_dirty_grid_indices = recompute_positions
 
         for pos in recompute_positions:
             t_ticks = self.grid_times[pos]
@@ -865,25 +982,43 @@ class TrajectoryTarget(object):
             ]
 
         # Re-evaluate dense cubic display samples spanning affected keys +/- 2 neighbors
+        display_spans = []
+        dirty_time_span = None
         if touched_positions:
             grid_len = len(self.grid_times)
             min_pos = max(0, min(touched_positions) - 2)
             max_pos = min(grid_len - 1, max(touched_positions) + 2)
-            self.recompute_display_world_positions(
+            span0 = self.recompute_display_world_positions(
                 self.grid_times[min_pos],
                 self.grid_times[max_pos],
+            )
+            if span0 is not None:
+                display_spans.append(span0)
+            dirty_time_span = (
+                int(self.grid_times[min_pos]),
+                int(self.grid_times[max_pos]),
             )
             if self.has_loop and grid_len >= 3 and any(
                 p in (0, 1, grid_len - 2, grid_len - 1) for p in touched_positions
             ):
-                self.recompute_display_world_positions(
+                sp_a = self.recompute_display_world_positions(
                     self.grid_times[0],
                     self.grid_times[min(2, grid_len - 1)],
                 )
-                self.recompute_display_world_positions(
+                sp_b = self.recompute_display_world_positions(
                     self.grid_times[max(0, grid_len - 3)],
                     self.grid_times[grid_len - 1],
                 )
+                if sp_a is not None:
+                    display_spans.append(sp_a)
+                if sp_b is not None:
+                    display_spans.append(sp_b)
+                dirty_time_span = (
+                    int(self.grid_times[0]),
+                    int(self.grid_times[grid_len - 1]),
+                )
+        self._last_dirty_display_spans = tuple(display_spans)
+        self._last_dirty_time_span = dirty_time_span
         return True
 
     def restore_stroke_snapshot(self, snapshot):
@@ -918,6 +1053,9 @@ class TrajectoryTarget(object):
             finally:
                 _end_curve_edit(curve, token)
 
+        self._stroke_auto_tan_applied = {ax: set() for ax in AXIS_ORDER}
+        if self._active_stroke_snapshot is snapshot:
+            self._active_stroke_snapshot = None
         self.local_positions = [list(p) for p in snapshot.get("local_positions", ())]
         self.world_positions = [list(p) for p in snapshot.get("world_positions", ())]
         if snapshot.get("display_world_positions"):
@@ -927,6 +1065,10 @@ class TrajectoryTarget(object):
         else:
             self.recompute_display_world_positions()
         return restored_any
+
+    def finish_stroke(self):
+        self._active_stroke_snapshot = None
+        self._stroke_auto_tan_applied = {ax: set() for ax in AXIS_ORDER}
 
 
 def _resolve_take_and_layer(context):
@@ -1034,15 +1176,8 @@ def _model_or_ancestor_has_active_constraint(scene, model, chain):
     return False
 
 
-def _scene_has_active_hik_or_story(scene):
-    characters = getattr(scene, "Characters", None)
-    if characters:
-        for ch in characters:
-            try:
-                if bool(getattr(ch, "ActiveInput", False)):
-                    return True
-            except Exception:
-                continue
+def _story_has_active_tracks(scene):
+    del scene
     try:
         from pyfbsdk import FBStory
 
@@ -1057,6 +1192,449 @@ def _scene_has_active_hik_or_story(scene):
     except Exception:
         pass
     return False
+
+
+def _scene_has_active_hik_or_story(scene):
+    characters = getattr(scene, "Characters", None)
+    if characters:
+        for ch in characters:
+            try:
+                if bool(getattr(ch, "ActiveInput", False)):
+                    return True
+            except Exception:
+                continue
+    return _story_has_active_tracks(scene)
+
+
+def _is_hik_control_rig_effector(model):
+    """Return True for HIK Control Rig effectors (inputs to HIK, not driven by HIK)."""
+    try:
+        from pyfbsdk import FBModelMarker
+
+        if isinstance(model, FBModelMarker):
+            return True
+    except Exception:
+        pass
+    name = str(getattr(model, "Name", "") or "")
+    return name.endswith("Effector") or name.endswith("EffectorAux1") or name.endswith("EffectorAux2")
+
+
+def _layer_has_animated_weight(lyr):
+    weight_prop = getattr(lyr, "PropertyList", None)
+    if weight_prop is None:
+        return False
+    w_prop = weight_prop.Find("Weight")
+    if (
+        w_prop is not None
+        and callable(getattr(w_prop, "IsAnimated", None))
+        and w_prop.IsAnimated()
+    ):
+        anode = w_prop.GetAnimationNode()
+        if (
+            anode is not None
+            and getattr(anode, "FCurve", None) is not None
+            and len(anode.FCurve.Keys) > 0
+        ):
+            return True
+    return False
+
+
+def _resolve_fast_layer_plan(take, target):
+    """Build a safe, non-mutating layer evaluation plan for fast FCurve world-space.
+
+    Returns ``(ok, active_idx, layers_to_eval, use_captured_active, needs_probe)``.
+    NEVER inspects ``.FCurve``/``.KeyCount``/``.IsKey()`` on any Override or
+    OverridePassthrough layer (strictly obeying MotionBuilder Override safety).
+    """
+    if take is None:
+        return False, 0, (), False, False
+    try:
+        from pyfbsdk import FBLayerMode
+
+        additive_mode = getattr(FBLayerMode, "kFBLayerModeAdditive", None)
+    except Exception:
+        return False, 0, (), False, False
+    if additive_mode is None:
+        return False, 0, (), False, False
+    try:
+        layer_count = int(take.GetLayerCount())
+        active_idx = int(take.GetCurrentLayer())
+    except Exception:
+        return False, 0, (), False, False
+    if layer_count <= 0:
+        return False, 0, (), False, False
+
+    unmuted = []
+    for li in range(layer_count):
+        try:
+            lyr = take.GetLayer(li)
+            if lyr is None or bool(getattr(lyr, "Mute", False)):
+                continue
+            if _layer_has_animated_weight(lyr):
+                return False, active_idx, (), False, False
+            is_additive = (li == 0) or (getattr(lyr, "LayerMode", None) == additive_mode)
+            weight = float(getattr(lyr, "Weight", 100.0)) / 100.0
+            unmuted.append((li, weight, is_additive))
+        except Exception:
+            return False, active_idx, (), False, False
+
+    if not unmuted:
+        return False, active_idx, (), False, False
+
+    # Case 1: All unmuted layers are BaseAnimation + Additive (zero Override layers).
+    if all(is_add for _li, _w, is_add in unmuted):
+        return (
+            True,
+            active_idx,
+            tuple((li, w) for li, w, _is_add in unmuted),
+            False,
+            False,
+        )
+
+    # Case 2: Active layer is a 100%-weight Override/OverridePassthrough with all 3
+    # axes already safely captured in `target.translation_curves`, and every unmuted
+    # layer above it is purely Additive. Lower layers are fully overridden.
+    active_entry = next((item for item in unmuted if item[0] == active_idx), None)
+    if (
+        active_entry is not None
+        and active_idx > 0
+        and not active_entry[2]
+        and active_entry[1] >= 0.999
+        and len(getattr(target, "translation_curves", {}) or {}) == 3
+    ):
+        above = [(li, w, is_add) for li, w, is_add in unmuted if li > active_idx]
+        if all(is_add for _li, _w, is_add in above):
+            return (
+                True,
+                active_idx,
+                tuple((li, w) for li, w, _is_add in above),
+                True,
+                True,
+            )
+
+    # Case 3: Active layer is BaseAnimation or Additive, and unmuted Override layers
+    # exist elsewhere in the take (often keying other body parts, not this model).
+    # Sum ONLY Base + Additive layers (never touching Override FCurves) and require
+    # 2-frame live verification to confirm no Override layer drives this model.
+    if active_entry is not None and active_entry[2]:
+        additive_only = tuple((li, w) for li, w, is_add in unmuted if is_add)
+        if additive_only:
+            return True, active_idx, additive_only, False, True
+
+    return False, active_idx, (), False, False
+
+
+def _curve_is_varying(curve):
+    """Return True only when an FCurve has >= 2 keys with non-constant values."""
+    if curve is None:
+        return False
+    try:
+        key_count = len(curve.Keys)
+    except Exception:
+        return True
+    if key_count <= 1:
+        return False
+    try:
+        first_val = float(curve.KeyGetValue(0))
+        for idx in range(1, key_count):
+            if abs(float(curve.KeyGetValue(idx)) - first_val) > 1e-5:
+                return True
+        return False
+    except Exception:
+        return True
+
+
+def _chain_has_real_keys_on_layers(take, chain, safe_layers):
+    """Return True if any ancestor model has varying keyframes on any safe layer."""
+    if not chain:
+        return False
+    saved_layer = None
+    try:
+        saved_layer = int(take.GetCurrentLayer())
+        for li, _w in safe_layers:
+            take.SetCurrentLayer(li)
+            for anc in chain:
+                for prop_name in ("Translation", "Rotation", "Scaling"):
+                    prop = getattr(anc, prop_name, None)
+                    if prop is None:
+                        continue
+                    anode = (
+                        prop.GetAnimationNode()
+                        if callable(getattr(prop, "GetAnimationNode", None))
+                        else None
+                    )
+                    if anode is None or not getattr(anode, "Nodes", None):
+                        continue
+                    for idx in range(len(anode.Nodes)):
+                        curve = getattr(anode.Nodes[idx], "FCurve", None)
+                        if _curve_is_varying(curve):
+                            return True
+    except Exception:
+        return True
+    finally:
+        if saved_layer is not None:
+            try:
+                take.SetCurrentLayer(saved_layer)
+            except Exception:
+                pass
+    return False
+
+
+def _choose_probe_index(union_times, now_i, total_local):
+    """Pick one distant frame index to confirm FCurve prediction against live MB."""
+    n_pts = len(union_times)
+    if n_pts < 2:
+        return None
+    now_t = union_times[now_i]
+    now_v = total_local[now_i]
+    best_idx = None
+    best_score = (-1.0, -1)
+    for idx in (0, n_pts - 1, n_pts // 2, n_pts // 3, (2 * n_pts) // 3):
+        if idx == now_i or idx < 0 or idx >= n_pts:
+            continue
+        dt = abs(union_times[idx] - now_t)
+        if dt <= 0:
+            continue
+        dv = max(
+            abs(total_local[idx][0] - now_v[0]),
+            abs(total_local[idx][1] - now_v[1]),
+            abs(total_local[idx][2] - now_v[2]),
+        )
+        score = (1.0 if dv > 0.5 else 0.0, dt)
+        if score > best_score:
+            best_score = score
+            best_idx = idx
+    return best_idx
+
+
+def _mat3_max_diff(m1, m2):
+    return max(
+        abs(float(m1[r][c]) - float(m2[r][c]))
+        for r in range(3)
+        for c in range(3)
+    )
+
+
+def _try_populate_additive_fast(context, target, parent, chain):
+    """Fast O(N) multi-layer FCurve world-space evaluation with live verification.
+
+    Supports Additive stacks, 100%-weight active Override layers, and scenes with
+    active HIK/Story/Override layers elsewhere. Never inspects unverified Override
+    FCurves. Verified against live world position at the current frame (and a
+    second distant probe frame whenever HIK/Story/Override layers are active);
+    automatically falls back to the sweep on any mismatch > 0.05 cm.
+    """
+    model = target.model
+    scene = getattr(context, "scene", None)
+    system = getattr(context, "system", None)
+    player = getattr(context, "player_control", None)
+    if model is None or scene is None or system is None:
+        return False
+    if _has_non_zero_pivots(model):
+        return False
+    if _model_or_ancestor_has_active_constraint(scene, model, chain):
+        return False
+
+    take, _layer_idx, _layer_obj = _resolve_take_and_layer(context)
+    (
+        ok_layers,
+        active_idx,
+        layers_to_eval,
+        use_captured_active,
+        needs_probe,
+    ) = _resolve_fast_layer_plan(take, target)
+    if not ok_layers:
+        return False
+
+    story_active = _story_has_active_tracks(scene)
+    hik_active = _scene_has_active_hik_or_story(scene)
+    if story_active or (hik_active and not _is_hik_control_rig_effector(model)):
+        needs_probe = True
+
+    if layers_to_eval and _chain_has_real_keys_on_layers(take, chain, layers_to_eval):
+        return False
+    if chain and use_captured_active:
+        # Parent may have keys on lower/override layers; require live probe check.
+        needs_probe = True
+
+    fb_time_cls = _fb_time_class()
+    if fb_time_cls is None:
+        return False
+
+    if parent is not None:
+        parent_mat3, parent_pos = _read_world_mat3_and_pos(parent)
+        if parent_mat3 is None:
+            return False
+        parent_inv = _mat3_inverse(parent_mat3)
+    else:
+        parent_mat3 = IDENTITY_MAT3
+        parent_inv = IDENTITY_MAT3
+        parent_pos = (0.0, 0.0, 0.0)
+
+    _m_now, w_now = _read_world_mat3_and_pos(model)
+    if w_now is None:
+        return False
+
+    now_ticks = int(system.LocalTime.Get())
+    union_times = sorted(
+        set(target.grid_times) | set(target.display_times) | {now_ticks}
+    )
+    time_to_pos = {t: i for i, t in enumerate(union_times)}
+    fb_times = [fb_time_cls(int(t)) for t in union_times]
+    n_pts = len(union_times)
+
+    total_local = [[0.0, 0.0, 0.0] for _ in range(n_pts)]
+    active_local = [[0.0, 0.0, 0.0] for _ in range(n_pts)]
+
+    if use_captured_active:
+        for ax_i, axis in enumerate(AXIS_ORDER):
+            captured = target.translation_curves.get(axis)
+            curve = captured.curve if captured is not None else None
+            if curve is None:
+                continue
+            for i, fbt in enumerate(fb_times):
+                v = float(curve.Evaluate(fbt))
+                active_local[i][ax_i] = v
+                total_local[i][ax_i] += v
+
+    if layers_to_eval:
+        saved_layer = int(take.GetCurrentLayer())
+        try:
+            for li, weight in layers_to_eval:
+                if weight == 0.0:
+                    continue
+                take.SetCurrentLayer(li)
+                trans_prop = getattr(model, "Translation", None)
+                anode = trans_prop.GetAnimationNode() if trans_prop is not None else None
+                if anode is None or len(anode.Nodes) < 3:
+                    continue
+                for ax in range(3):
+                    curve = getattr(anode.Nodes[ax], "FCurve", None)
+                    if curve is None or len(curve.Keys) == 0:
+                        continue
+                    if not use_captured_active and li == active_idx:
+                        for i, fbt in enumerate(fb_times):
+                            v = float(curve.Evaluate(fbt))
+                            active_local[i][ax] = v
+                            total_local[i][ax] += weight * v
+                    else:
+                        for i, fbt in enumerate(fb_times):
+                            total_local[i][ax] += weight * float(curve.Evaluate(fbt))
+        except Exception:
+            return False
+        finally:
+            try:
+                take.SetCurrentLayer(saved_layer)
+            except Exception:
+                pass
+
+    # Live-frame verification guard at current time (0 Goto calls).
+    now_i = time_to_pos[now_ticks]
+    w_pred_vec = _mat3_mul_vec(parent_mat3, total_local[now_i])
+    w_pred_now = (
+        parent_pos[0] + w_pred_vec[0],
+        parent_pos[1] + w_pred_vec[1],
+        parent_pos[2] + w_pred_vec[2],
+    )
+    if max(abs(w_pred_now[k] - w_now[k]) for k in range(3)) > 0.05:
+        return False
+
+    # Secondary distant-frame live guard when HIK/Story/Override layers are present.
+    if needs_probe:
+        probe_i = _choose_probe_index(union_times, now_i, total_local)
+        if probe_i is not None:
+            if player is None:
+                return False
+            saved_time = getattr(system, "LocalTime", None)
+            probe_ok = False
+            try:
+                player.Goto(fb_times[probe_i])
+                scene.Evaluate()
+                _mp, w_probe = _read_world_mat3_and_pos(model)
+                if w_probe is not None:
+                    parent_still_static = True
+                    if parent is not None:
+                        p_mat_probe, p_pos_probe = _read_world_mat3_and_pos(parent)
+                        if (
+                            p_mat_probe is None
+                            or p_pos_probe is None
+                            or max(
+                                abs(p_pos_probe[k] - parent_pos[k])
+                                for k in range(3)
+                            )
+                            > 0.05
+                            or _mat3_max_diff(p_mat_probe, parent_mat3) > 1e-3
+                        ):
+                            parent_still_static = False
+                    if parent_still_static:
+                        wp_vec = _mat3_mul_vec(parent_mat3, total_local[probe_i])
+                        w_pred_probe = (
+                            parent_pos[0] + wp_vec[0],
+                            parent_pos[1] + wp_vec[1],
+                            parent_pos[2] + wp_vec[2],
+                        )
+                        if (
+                            max(
+                                abs(w_pred_probe[k] - w_probe[k])
+                                for k in range(3)
+                            )
+                            <= 0.05
+                        ):
+                            probe_ok = True
+            except Exception:
+                probe_ok = False
+            finally:
+                if saved_time is not None:
+                    try:
+                        player.Goto(saved_time)
+                        scene.Evaluate()
+                    except Exception:
+                        pass
+            if not probe_ok:
+                return False
+
+    # Build grid world positions and per-sample world residuals relative to active layer
+    grid_world = []
+    grid_res = []
+    for t_ticks in target.grid_times:
+        u_i = time_to_pos[t_ticks]
+        w_vec = _mat3_mul_vec(parent_mat3, total_local[u_i])
+        w_pt = [
+            parent_pos[0] + w_vec[0],
+            parent_pos[1] + w_vec[1],
+            parent_pos[2] + w_vec[2],
+        ]
+        a_vec = _mat3_mul_vec(parent_mat3, active_local[u_i])
+        res = (
+            w_pt[0] - a_vec[0],
+            w_pt[1] - a_vec[1],
+            w_pt[2] - a_vec[2],
+        )
+        grid_world.append(w_pt)
+        grid_res.append(res)
+
+    disp_res = []
+    for t_ticks in target.display_times:
+        u_i = time_to_pos[t_ticks]
+        w_vec = _mat3_mul_vec(parent_mat3, total_local[u_i])
+        w_pt0 = parent_pos[0] + w_vec[0]
+        w_pt1 = parent_pos[1] + w_vec[1]
+        w_pt2 = parent_pos[2] + w_vec[2]
+        a_vec = _mat3_mul_vec(parent_mat3, active_local[u_i])
+        disp_res.append((w_pt0 - a_vec[0], w_pt1 - a_vec[1], w_pt2 - a_vec[2]))
+
+    target.set_world_space_data(
+        grid_world,
+        parent_inv_by_index=None,
+        static_parent_inv=parent_inv,
+        parent_mat3_by_index=None,
+        static_parent_mat3=parent_mat3,
+        world_residual_by_index=grid_res,
+        static_world_offset=(0.0, 0.0, 0.0),
+        display_parent_mat3_by_index=None,
+        display_world_residual_by_index=disp_res,
+    )
+    return True
 
 
 def _can_use_fast_local_to_world(context, model, parent, chain):
@@ -1074,6 +1652,116 @@ def _can_use_fast_local_to_world(context, model, parent, chain):
         if _scene_has_active_hik_or_story(scene):
             return False
     return True
+
+
+def _select_sweep_anchor_times(
+    sorted_times,
+    now_ticks=None,
+    max_samples=MAX_SWEEP_SAMPLES,
+    frame_ticks=None,
+):
+    """Select evenly-spaced sweep anchors plus dense samples around the playhead."""
+    n_total = len(sorted_times)
+    if n_total <= max_samples:
+        return sorted_times
+    indices = {0, n_total - 1}
+    if now_ticks is not None:
+        now_int = int(now_ticks)
+        pos = bisect.bisect_left(sorted_times, now_int)
+        if pos >= n_total:
+            pos = n_total - 1
+        elif pos > 0 and abs(sorted_times[pos - 1] - now_int) < abs(
+            sorted_times[pos] - now_int
+        ):
+            pos = pos - 1
+        indices.add(pos)
+        if frame_ticks is not None and int(frame_ticks) > 0:
+            ft = int(frame_ticks)
+            win_lo = now_int - 20 * ft
+            win_hi = now_int + 20 * ft
+            lo_i = bisect.bisect_left(sorted_times, win_lo)
+            hi_i = bisect.bisect_right(sorted_times, win_hi)
+            win_count = hi_i - lo_i
+            if win_count > 0:
+                stride = max(1, win_count // 20)
+                for idx in range(lo_i, hi_i, stride):
+                    indices.add(idx)
+    step = float(n_total - 1) / float(max(1, max_samples - 1))
+    for k in range(max_samples):
+        indices.add(min(n_total - 1, int(round(k * step))))
+    return [sorted_times[i] for i in sorted(indices)]
+
+
+def _interp_mat3(m0, m1, u):
+    inv_u = 1.0 - u
+    return (
+        (
+            inv_u * m0[0][0] + u * m1[0][0],
+            inv_u * m0[0][1] + u * m1[0][1],
+            inv_u * m0[0][2] + u * m1[0][2],
+        ),
+        (
+            inv_u * m0[1][0] + u * m1[1][0],
+            inv_u * m0[1][1] + u * m1[1][1],
+            inv_u * m0[1][2] + u * m1[1][2],
+        ),
+        (
+            inv_u * m0[2][0] + u * m1[2][0],
+            inv_u * m0[2][1] + u * m1[2][1],
+            inv_u * m0[2][2] + u * m1[2][2],
+        ),
+    )
+
+
+def _catmull_rom_vec3(times, residuals, seg_idx, t_ticks):
+    """Non-uniform cubic Hermite (Catmull-Rom) interpolation for smooth world residuals."""
+    n_anc = len(times)
+    t0 = float(times[seg_idx])
+    t1 = float(times[seg_idx + 1])
+    dt = t1 - t0
+    if dt <= 1e-9:
+        return residuals[seg_idx]
+    u = max(0.0, min(1.0, (float(t_ticks) - t0) / dt))
+    r0 = residuals[seg_idx]
+    r1 = residuals[seg_idx + 1]
+    if n_anc <= 2:
+        inv_u = 1.0 - u
+        return (
+            inv_u * r0[0] + u * r1[0],
+            inv_u * r0[1] + u * r1[1],
+            inv_u * r0[2] + u * r1[2],
+        )
+    if seg_idx > 0:
+        span0 = float(times[seg_idx + 1] - times[seg_idx - 1])
+        rp = residuals[seg_idx - 1]
+        m0 = (
+            ((r1[0] - rp[0]) / span0) * dt,
+            ((r1[1] - rp[1]) / span0) * dt,
+            ((r1[2] - rp[2]) / span0) * dt,
+        )
+    else:
+        m0 = (r1[0] - r0[0], r1[1] - r0[1], r1[2] - r0[2])
+    if seg_idx + 2 < n_anc:
+        span1 = float(times[seg_idx + 2] - times[seg_idx])
+        rn = residuals[seg_idx + 2]
+        m1 = (
+            ((rn[0] - r0[0]) / span1) * dt,
+            ((rn[1] - r0[1]) / span1) * dt,
+            ((rn[2] - r0[2]) / span1) * dt,
+        )
+    else:
+        m1 = (r1[0] - r0[0], r1[1] - r0[1], r1[2] - r0[2])
+    u2 = u * u
+    u3 = u2 * u
+    h00 = 2.0 * u3 - 3.0 * u2 + 1.0
+    h10 = u3 - 2.0 * u2 + u
+    h01 = -2.0 * u3 + 3.0 * u2
+    h11 = u3 - u2
+    return (
+        h00 * r0[0] + h10 * m0[0] + h01 * r1[0] + h11 * m1[0],
+        h00 * r0[1] + h10 * m0[1] + h01 * r1[1] + h11 * m1[1],
+        h00 * r0[2] + h10 * m0[2] + h01 * r1[2] + h11 * m1[2],
+    )
 
 
 def _populate_world_space(context, targets):
@@ -1134,6 +1822,8 @@ def _populate_world_space(context, targets):
             )
             continue
 
+        if _try_populate_additive_fast(context, target, parent, chain):
+            continue
         sweep_targets.append((target, parent))
 
     if not sweep_targets:
@@ -1146,6 +1836,16 @@ def _populate_world_space(context, targets):
     sorted_times = sorted(union_times)
     if not sorted_times:
         return
+
+    now_ticks = current_local_time_ticks(context)
+    sweep_ft = frame_ticks_for_context(context)
+    anchor_times = _select_sweep_anchor_times(
+        sorted_times,
+        now_ticks=now_ticks,
+        max_samples=MAX_SWEEP_SAMPLES,
+        frame_ticks=sweep_ft,
+    )
+    use_anchor_interp = len(anchor_times) < len(sorted_times)
 
     grid_world = {
         t: [[0.0, 0.0, 0.0] for _ in t.grid_times]
@@ -1171,20 +1871,29 @@ def _populate_world_space(context, targets):
         t: [(0.0, 0.0, 0.0)] * len(t.display_times)
         for t, _p in sweep_targets
     }
+    anchor_samples = (
+        {t: [] for t, _p in sweep_targets}
+        if use_anchor_interp
+        else None
+    )
 
     fb_time_cls = _fb_time_class()
     saved_time = None
     try:
         if system is not None:
             saved_time = getattr(system, "LocalTime", None)
-        for t_ticks in sorted_times:
-            fb_t = fb_time_cls(int(t_ticks)) if fb_time_cls is not None else int(t_ticks)
+        for t_ticks in anchor_times:
+            fb_t = (
+                fb_time_cls(int(t_ticks))
+                if fb_time_cls is not None
+                else int(t_ticks)
+            )
             player.Goto(fb_t)
             scene.Evaluate()
             for target, parent in sweep_targets:
                 g_idx = target.grid_index_by_time.get(t_ticks)
                 d_idx = target.display_index_by_time.get(t_ticks)
-                if g_idx is None and d_idx is None:
+                if not use_anchor_interp and g_idx is None and d_idx is None:
                     continue
                 _m, w_pos = _read_world_mat3_and_pos(target.model)
                 if w_pos is None:
@@ -1207,6 +1916,10 @@ def _populate_world_space(context, targets):
                     float(w_pos[1]) - float(mapped[1]),
                     float(w_pos[2]) - float(mapped[2]),
                 )
+                if use_anchor_interp:
+                    anchor_samples[target].append(
+                        (int(t_ticks), p_mat3, p_inv, residual)
+                    )
                 if g_idx is not None:
                     grid_world[target][g_idx] = [
                         float(w_pos[0]),
@@ -1226,6 +1939,58 @@ def _populate_world_space(context, targets):
                 scene.Evaluate()
             except Exception:
                 pass
+
+    if use_anchor_interp:
+        for target, _parent in sweep_targets:
+            samples = anchor_samples[target]
+            if not samples:
+                continue
+            a_times = [s[0] for s in samples]
+            a_mats = [s[1] for s in samples]
+            a_invs = [s[2] for s in samples]
+            a_res = [s[3] for s in samples]
+            a_time_set = set(a_times)
+
+            def _interp_at(t_ticks):
+                if t_ticks <= a_times[0]:
+                    return a_mats[0], a_invs[0], a_res[0]
+                if t_ticks >= a_times[-1]:
+                    return a_mats[-1], a_invs[-1], a_res[-1]
+                pos = bisect.bisect_right(a_times, t_ticks) - 1
+                pos = max(0, min(len(a_times) - 2, pos))
+                t0 = a_times[pos]
+                t1 = a_times[pos + 1]
+                u = (
+                    float(t_ticks - t0) / float(t1 - t0)
+                    if t1 > t0
+                    else 0.0
+                )
+                mat3 = _interp_mat3(a_mats[pos], a_mats[pos + 1], u)
+                inv3 = _mat3_inverse(mat3)
+                res = _catmull_rom_vec3(a_times, a_res, pos, t_ticks)
+                return mat3, inv3, res
+
+            for g_idx, t_ticks in enumerate(target.grid_times):
+                if t_ticks in a_time_set:
+                    continue
+                p_mat3, p_inv, res = _interp_at(t_ticks)
+                l_eval = target._evaluate_local_at(t_ticks)
+                mapped = _mat3_mul_vec(p_mat3, l_eval)
+                grid_world[target][g_idx] = [
+                    float(res[0]) + float(mapped[0]),
+                    float(res[1]) + float(mapped[1]),
+                    float(res[2]) + float(mapped[2]),
+                ]
+                grid_inv[target][g_idx] = p_inv
+                grid_mat3[target][g_idx] = p_mat3
+                grid_res[target][g_idx] = res
+
+            for d_idx, t_ticks in enumerate(target.display_times):
+                if t_ticks in a_time_set:
+                    continue
+                p_mat3, _p_inv, res = _interp_at(t_ticks)
+                disp_mat3[target][d_idx] = p_mat3
+                disp_res[target][d_idx] = res
 
     for target, _parent in sweep_targets:
         target.set_world_space_data(
@@ -1261,6 +2026,7 @@ def capture_motion_path_targets(context):
             "translation",
             layer_obj,
             is_override,
+            capture_tangents=False,
         )
         if not translation_curves:
             continue

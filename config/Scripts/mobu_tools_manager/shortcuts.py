@@ -132,13 +132,92 @@ def keyboard_actions(text):
     return actions
 
 
+_FRIENDLY_MODIFIERS = {
+    "NONE": "NONE",
+    "SHIFT": "SHFT",
+    "SHFT": "SHFT",
+    "CTRL": "CTRL",
+    "CONTROL": "CTRL",
+    "ALT": "ALT",
+}
+_MODIFIER_COMBOS = {
+    frozenset(): "NONE",
+    frozenset(("SHFT",)): "SHFT",
+    frozenset(("CTRL",)): "CTRL",
+    frozenset(("ALT",)): "ALT",
+    frozenset(("CTRL", "SHFT")): "CTSH",
+    frozenset(("ALT", "SHFT")): "ALSH",
+    frozenset(("CTRL", "ALT")): "CTAL",
+    frozenset(("CTRL", "ALT", "SHFT")): "CTAS",
+}
+_FRIENDLY_KEY_ALIASES = {
+    "RIGHT": "RGHT",
+    "LEFT": "LEFT",
+    "UP": "UP",
+    "DOWN": "DOWN",
+    "ESC": "ESC",
+    "ESCAPE": "ESC",
+    "SPACE": "SPCE",
+    "SPACEBAR": "SPCE",
+    "ENTER": "ENTR",
+    "RETURN": "ENTR",
+    "TAB": "TAB",
+    "BACKSPACE": "BKSP",
+    "DELETE": "DEL",
+    "DEL": "DEL",
+    "INSERT": "INS",
+    "HOME": "HOME",
+    "END": "END",
+    "PGUP": "PGUP",
+    "PAGEUP": "PGUP",
+    "PGDN": "PGDN",
+    "PAGEDOWN": "PGDN",
+}
+
+
+def _parse_friendly_binding(value):
+    """Convert human-friendly shortcuts like 'Q', 'Shift+Q', 'Ctrl+Alt+F5' to MB syntax."""
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    parts = [part.strip() for part in raw.split("+") if part.strip()]
+    if not parts:
+        return ""
+    modifiers = set()
+    for part in parts[:-1]:
+        mapped = _FRIENDLY_MODIFIERS.get(part.upper())
+        if mapped is None or mapped == "NONE":
+            return None
+        modifiers.add(mapped)
+    key_raw = parts[-1].upper()
+    key = _FRIENDLY_KEY_ALIASES.get(key_raw, key_raw)
+    if not key:
+        return None
+    if not (
+        (len(key) == 1 and (key.isalnum() or key in "`-=[]\\;',./"))
+        or re.match(r"^F([1-9]|1[0-2])$", key)
+        or key in _FRIENDLY_KEY_ALIASES.values()
+    ):
+        return None
+    mod_token = _MODIFIER_COMBOS.get(frozenset(modifiers))
+    if not mod_token:
+        return None
+    return "{%s:%s*DN}" % (mod_token, key)
+
+
 def normalize_binding(binding):
     value = binding.strip()
     if not value:
         return ""
-    if not (value.startswith("{") and value.endswith("}")):
-        raise ValueError("binding must use MotionBuilder syntax, e.g. {SHFT:F*DN}")
-    return value.upper()
+    if value.startswith("{") and value.endswith("}"):
+        return value.upper()
+    converted = _parse_friendly_binding(value)
+    if converted:
+        return converted
+    raise ValueError(
+        "binding must use a key shortcut (e.g. Q, Shift+Q, Alt+G) or "
+        "MotionBuilder syntax (e.g. {SHFT:F*DN})"
+    )
 
 
 def find_conflicts(text, binding, exclude_action=None):
@@ -286,14 +365,25 @@ class NativeActionDispatcher(object):
         self.active = False
         self.restore_attempts = 0
         self.last_error = None
+        self._action_cache_key = None
+        self._action_cache_names = frozenset()
 
     def action_exists(self, action_name):
         if not self.keyboard_path or not os.path.isfile(self.keyboard_path):
             return False
         try:
-            return str(action_name).lower() in keyboard_actions(
-                read_text(self.keyboard_path)
+            st = os.stat(self.keyboard_path)
+            cache_key = (
+                self.keyboard_path,
+                getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9)),
+                int(st.st_size),
             )
+            if cache_key != self._action_cache_key:
+                self._action_cache_names = frozenset(
+                    keyboard_actions(read_text(self.keyboard_path)).keys()
+                )
+                self._action_cache_key = cache_key
+            return str(action_name).lower() in self._action_cache_names
         except Exception:
             return False
 
@@ -489,3 +579,178 @@ def find_keyboard_profile(user_config_path, install_config_path, profile_name):
             if name == profile_name:
                 return path
     return None
+
+
+def _resolve_action_script_entry_path(scripts_root, entry_value):
+    value = str(entry_value or "").strip()
+    if not value:
+        return ""
+    normalized = value.replace("/", os.sep)
+    if os.path.isabs(normalized):
+        return os.path.abspath(normalized)
+    if scripts_root:
+        return os.path.abspath(os.path.join(scripts_root, normalized))
+    return normalized
+
+
+def is_managed_action_script_entry(scripts_root, entry_value, feature_id=None):
+    """Return True only when an ActionScript slot points to our generated wrapper.
+
+    Protects third-party/user scripts in ``ActionScript.txt`` from ever being
+    treated as manager-owned slots.
+    """
+    raw = str(entry_value or "").strip()
+    if not raw:
+        return False
+    norm = raw.replace("\\", "/").lower()
+    if "mobu_tools_manager/generated_actions/" not in norm:
+        return False
+    if not feature_id:
+        return True
+    resolved = _resolve_action_script_entry_path(scripts_root, raw)
+    if not resolved or not os.path.isfile(resolved):
+        return False
+    try:
+        content = read_text(resolved)
+    except Exception:
+        return False
+    quoted_double = 'dispatch("%s")' % feature_id
+    quoted_single = "dispatch('%s')" % feature_id
+    return quoted_double in content or quoted_single in content
+
+
+def find_free_action_slot(action_script_text, preferred_slot=None):
+    """Return an unoccupied ActionScript slot number without overwriting foreign scripts."""
+    slots = action_script_slots(action_script_text)
+    if preferred_slot is not None and preferred_slot in slots:
+        if not slots[preferred_slot]:
+            return int(preferred_slot)
+    for slot in sorted(slots):
+        if not slots[slot]:
+            return int(slot)
+    return None
+
+
+def ensure_user_action_script(user_scripts_root, install_config_path=None):
+    """Ensure ``UserConfigPath/Scripts/ActionScript.txt`` exists without touching Program Files."""
+    target = os.path.join(os.path.abspath(user_scripts_root), "ActionScript.txt")
+    if os.path.isfile(target):
+        return target
+    os.makedirs(os.path.dirname(target), exist_ok=True)
+    if install_config_path:
+        template = os.path.join(
+            os.path.abspath(install_config_path), "Scripts", "ActionScript.txt"
+        )
+        if os.path.isfile(template):
+            shutil.copy2(template, target)
+            return target
+    lines = ["[ScriptFiles]\n"]
+    for slot in range(1, 101):
+        lines.append("Script%d = \n" % slot)
+    atomic_write(target, "".join(lines))
+    return target
+
+
+def ensure_writable_keyboard_profile(keyboard_path, user_config_path):
+    """Copy a read-only install-dir Keyboard profile into ``UserConfigPath/Keyboard`` before editing."""
+    if not keyboard_path or not os.path.isfile(keyboard_path):
+        return keyboard_path
+    if not user_config_path:
+        return keyboard_path
+    abs_keyboard = os.path.abspath(keyboard_path)
+    user_keyboard_dir = os.path.abspath(os.path.join(user_config_path, "Keyboard"))
+    try:
+        inside_user = (
+            os.path.commonpath([abs_keyboard, user_keyboard_dir])
+            == user_keyboard_dir
+        )
+    except ValueError:
+        inside_user = False
+    if inside_user:
+        return abs_keyboard
+    os.makedirs(user_keyboard_dir, exist_ok=True)
+    destination = os.path.join(user_keyboard_dir, os.path.basename(abs_keyboard))
+    if not os.path.isfile(destination):
+        shutil.copy2(abs_keyboard, destination)
+    return destination
+
+
+def write_generated_action_wrapper(scripts_root, feature_id, filename=None):
+    """Create a 2-line dispatch wrapper under ``mobu_tools_manager/generated_actions``."""
+    safe_name = filename or (
+        "Bundle_%s.py" % re.sub(r"[^A-Za-z0-9_]+", "_", str(feature_id))
+    )
+    wrapper_dir = os.path.join(
+        os.path.abspath(scripts_root), "mobu_tools_manager", "generated_actions"
+    )
+    os.makedirs(wrapper_dir, exist_ok=True)
+    wrapper_path = os.path.join(wrapper_dir, safe_name)
+    content = (
+        "from mobu_tools_manager import dispatch\n"
+        'dispatch("%s")\n' % str(feature_id).replace('"', '\\"')
+    )
+    atomic_write(wrapper_path, content)
+    return wrapper_path
+
+
+def detect_resident_shortcut_conflicts(
+    keyboard_text,
+    resident_bindings_by_feature,
+    action_script_text="",
+    scripts_root="",
+):
+    """Return list of conflicts between bundled resident hotkeys and existing keyboard bindings.
+
+    Ignores bindings belonging to already-managed ActionScript slots for the
+    same feature so re-installing or full installs do not false-positive.
+    """
+    if not keyboard_text or not resident_bindings_by_feature:
+        return []
+    slots = action_script_slots(action_script_text) if action_script_text else {}
+    script_action_re = re.compile(r"^action\.global\.script(\d+)$", re.IGNORECASE)
+    conflicts = []
+    for feature_id, raw_bindings in sorted(resident_bindings_by_feature.items()):
+        for raw in raw_bindings or ():
+            try:
+                normalized = normalize_binding(raw)
+            except ValueError:
+                continue
+            if not normalized:
+                continue
+            matched_actions = find_conflicts(keyboard_text, normalized)
+            if not matched_actions:
+                continue
+            filtered = []
+            for action_name in matched_actions:
+                match = script_action_re.match(action_name)
+                if match:
+                    slot = int(match.group(1))
+                    entry = slots.get(slot, "")
+                    if is_managed_action_script_entry(
+                        scripts_root, entry, feature_id=feature_id
+                    ):
+                        continue
+                    filtered.append(
+                        {
+                            "action": action_name,
+                            "slot": slot,
+                            "script": entry,
+                        }
+                    )
+                else:
+                    filtered.append(
+                        {
+                            "action": action_name,
+                            "slot": None,
+                            "script": "",
+                        }
+                    )
+            if filtered:
+                conflicts.append(
+                    {
+                        "feature_id": feature_id,
+                        "binding": normalized,
+                        "actions": filtered,
+                    }
+                )
+    return conflicts

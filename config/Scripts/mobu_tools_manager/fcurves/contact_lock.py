@@ -222,7 +222,15 @@ class ContactKeySnapshot(object):
 class CapturedAxisCurve(object):
     """Captured immutable snapshot of a single axis FCurve (Translation or Rotation)."""
 
-    def __init__(self, prop, node, curve, channel_kind, axis):
+    def __init__(
+        self,
+        prop,
+        node,
+        curve,
+        channel_kind,
+        axis,
+        capture_tangents=True,
+    ):
         self.property = prop
         self.node = node
         self.curve = curve
@@ -255,6 +263,21 @@ class CapturedAxisCurve(object):
 
         self.cubic_flags = {}
         self.tangents = {}
+        if not capture_tangents:
+            has_interp_getter = callable(getattr(curve, "KeyGetInterpolation", None))
+            for idx in range(key_count):
+                if has_interp_getter:
+                    self.cubic_flags[idx] = _is_cubic_key(curve, idx, None)
+                else:
+                    try:
+                        key_obj = curve.Keys[idx]
+                    except Exception:
+                        key_obj = None
+                    self.cubic_flags[idx] = _is_cubic_key(curve, idx, key_obj)
+            self.original_weight_modes = ()
+            self.original_curve_tcb = ()
+            return
+
         weight_modes = []
         tcb_states = []
         for idx, snap in enumerate(self.keys):
@@ -497,7 +520,14 @@ def _curve_for_node(node, layer):
     return curve
 
 
-def _capture_vector_property(context, prop, channel_kind, layer, is_override):
+def _capture_vector_property(
+    context,
+    prop,
+    channel_kind,
+    layer,
+    is_override,
+    capture_tangents=True,
+):
     if prop is None:
         return {}
     try:
@@ -537,7 +567,14 @@ def _capture_vector_property(context, prop, channel_kind, layer, is_override):
                 continue
         except Exception:
             continue
-        captured[axis] = CapturedAxisCurve(prop, subnode, curve, channel_kind, axis)
+        captured[axis] = CapturedAxisCurve(
+            prop,
+            subnode,
+            curve,
+            channel_kind,
+            axis,
+            capture_tangents=capture_tangents,
+        )
     return captured
 
 
@@ -947,18 +984,216 @@ def _resolve_character_floor_offset_y(context, model, world_y_samples=None):
     return 0.0
 
 
+def _try_populate_contact_target_fast(context, target, parent, chain):
+    """Fast O(N) multi-layer FCurve world-space evaluation for ContactTargetModel."""
+    try:
+        from ..motion_path.trajectory import (
+            _chain_has_real_keys_on_layers,
+            _choose_probe_index,
+            _fb_time_class,
+            _is_hik_control_rig_effector,
+            _mat3_max_diff,
+            _model_or_ancestor_has_active_constraint,
+            _resolve_fast_layer_plan,
+            _resolve_take_and_layer,
+            _scene_has_active_hik_or_story,
+            _story_has_active_tracks,
+        )
+    except Exception:
+        return False
+
+    model = target.model
+    scene = getattr(context, "scene", None)
+    system = getattr(context, "system", None)
+    player = getattr(context, "player_control", None)
+    if model is None or scene is None or system is None:
+        return False
+    if _has_non_zero_pivots(model):
+        return False
+    if _model_or_ancestor_has_active_constraint(scene, model, chain):
+        return False
+
+    take, _layer_idx, _layer_obj = _resolve_take_and_layer(context)
+    (
+        ok_layers,
+        _active_idx,
+        layers_to_eval,
+        use_captured_active,
+        needs_probe,
+    ) = _resolve_fast_layer_plan(take, target)
+    if not ok_layers:
+        return False
+
+    story_active = _story_has_active_tracks(scene)
+    hik_active = _scene_has_active_hik_or_story(scene)
+    if story_active or (hik_active and not _is_hik_control_rig_effector(model)):
+        needs_probe = True
+
+    if layers_to_eval and _chain_has_real_keys_on_layers(take, chain, layers_to_eval):
+        return False
+    if chain and use_captured_active:
+        needs_probe = True
+
+    fb_time_cls = _fb_time_class()
+    if fb_time_cls is None:
+        return False
+
+    if parent is not None:
+        parent_mat3, parent_pos = _read_world_mat3_and_pos(parent)
+        if parent_mat3 is None:
+            return False
+        parent_inv = _mat3_inverse(parent_mat3)
+    else:
+        parent_mat3 = IDENTITY_MAT3
+        parent_inv = IDENTITY_MAT3
+        parent_pos = (0.0, 0.0, 0.0)
+
+    _m_now, w_now = _read_world_mat3_and_pos(model)
+    if w_now is None:
+        return False
+
+    try:
+        now_ticks = int(system.LocalTime.Get())
+    except Exception:
+        return False
+
+    union_times = sorted(set(target.grid_times) | {now_ticks})
+    time_to_pos = {t: i for i, t in enumerate(union_times)}
+    fb_times = [fb_time_cls(int(t)) for t in union_times]
+    n_pts = len(union_times)
+    total_local = [[0.0, 0.0, 0.0] for _ in range(n_pts)]
+
+    if use_captured_active:
+        for ax_i, axis in enumerate(AXIS_ORDER):
+            captured = target.translation_curves.get(axis)
+            curve = captured.curve if captured is not None else None
+            if curve is None:
+                continue
+            for i, fbt in enumerate(fb_times):
+                total_local[i][ax_i] += float(curve.Evaluate(fbt))
+
+    if layers_to_eval:
+        saved_layer = int(take.GetCurrentLayer())
+        try:
+            for li, weight in layers_to_eval:
+                if weight == 0.0:
+                    continue
+                take.SetCurrentLayer(li)
+                trans_prop = getattr(model, "Translation", None)
+                anode = trans_prop.GetAnimationNode() if trans_prop is not None else None
+                if anode is None or len(anode.Nodes) < 3:
+                    continue
+                for ax in range(3):
+                    curve = getattr(anode.Nodes[ax], "FCurve", None)
+                    if curve is None or len(curve.Keys) == 0:
+                        continue
+                    for i, fbt in enumerate(fb_times):
+                        total_local[i][ax] += weight * float(curve.Evaluate(fbt))
+        except Exception:
+            return False
+        finally:
+            try:
+                take.SetCurrentLayer(saved_layer)
+            except Exception:
+                pass
+
+    now_i = time_to_pos[now_ticks]
+    w_pred_vec = _mat3_mul_vec(parent_mat3, total_local[now_i])
+    w_pred_now = (
+        parent_pos[0] + w_pred_vec[0],
+        parent_pos[1] + w_pred_vec[1],
+        parent_pos[2] + w_pred_vec[2],
+    )
+    if max(abs(w_pred_now[k] - w_now[k]) for k in range(3)) > 0.05:
+        return False
+
+    if needs_probe:
+        probe_i = _choose_probe_index(union_times, now_i, total_local)
+        if probe_i is not None:
+            if player is None:
+                return False
+            saved_time = getattr(system, "LocalTime", None)
+            probe_ok = False
+            try:
+                player.Goto(fb_times[probe_i])
+                scene.Evaluate()
+                _mp, w_probe = _read_world_mat3_and_pos(model)
+                if w_probe is not None:
+                    parent_still_static = True
+                    if parent is not None:
+                        p_mat_probe, p_pos_probe = _read_world_mat3_and_pos(parent)
+                        if (
+                            p_mat_probe is None
+                            or p_pos_probe is None
+                            or max(abs(p_pos_probe[k] - parent_pos[k]) for k in range(3))
+                            > 0.05
+                            or _mat3_max_diff(p_mat_probe, parent_mat3) > 1e-3
+                        ):
+                            parent_still_static = False
+                    if parent_still_static:
+                        wp_vec = _mat3_mul_vec(parent_mat3, total_local[probe_i])
+                        w_pred_probe = (
+                            parent_pos[0] + wp_vec[0],
+                            parent_pos[1] + wp_vec[1],
+                            parent_pos[2] + wp_vec[2],
+                        )
+                        if max(abs(w_pred_probe[k] - w_probe[k]) for k in range(3)) <= 0.05:
+                            probe_ok = True
+            except Exception:
+                probe_ok = False
+            finally:
+                if saved_time is not None:
+                    try:
+                        player.Goto(saved_time)
+                        scene.Evaluate()
+                    except Exception:
+                        pass
+            if not probe_ok:
+                return False
+
+    wx, wy, wz = [], [], []
+    for t_ticks in target.grid_times:
+        u_i = time_to_pos[t_ticks]
+        w_vec = _mat3_mul_vec(parent_mat3, total_local[u_i])
+        wx.append(parent_pos[0] + w_vec[0])
+        wy.append(parent_pos[1] + w_vec[1])
+        wz.append(parent_pos[2] + w_vec[2])
+    target.set_world_space_data(
+        {"x": wx, "y": wy, "z": wz},
+        parent_inv_by_index=None,
+        static_parent_inv=parent_inv,
+    )
+    return True
+
+
 def _populate_world_space_for_targets(context, targets):
     """Populate world-space position samples & parent inverse matrices for targets.
 
     - Root models with zero pivots/offsets use the zero-cost identity fast path.
     - Models under a static parent hierarchy compute exact world positions and
       parent inverse matrices in O(N) without stepping the timeline.
+    - Multi-layer stacks and constant-key ancestor hierarchies use fast FCurve
+      composition with live verification.
     - Models under an animated parent hierarchy (e.g. LeftToeBase under LeftFoot)
       sample world transforms in one timeline pass and restore LocalTime cleanly.
     """
     if not targets:
         return
     scene = getattr(context, "scene", None)
+    try:
+        from ..motion_path.trajectory import (
+            _has_multiple_unmuted_layers,
+            _model_or_ancestor_has_active_constraint,
+            _scene_has_active_hik_or_story,
+        )
+
+        multi_layer = _has_multiple_unmuted_layers(context)
+        hik_or_story = _scene_has_active_hik_or_story(scene) if scene is not None else False
+    except Exception:
+        _model_or_ancestor_has_active_constraint = None
+        multi_layer = False
+        hik_or_story = False
+
     animated_targets = []
 
     for target in targets:
@@ -969,8 +1204,20 @@ def _populate_world_space_for_targets(context, targets):
         chain = _ancestor_chain(model, scene)
         has_pivots = _has_non_zero_pivots(model)
         parent_animated = any(_model_has_animated_trs(p) for p in chain)
+        has_constraint = (
+            _model_or_ancestor_has_active_constraint(scene, model, chain)
+            if (scene is not None and callable(_model_or_ancestor_has_active_constraint))
+            else False
+        )
+        can_single_layer_static = (
+            not multi_layer
+            and not hik_or_story
+            and not has_constraint
+            and not parent_animated
+            and not has_pivots
+        )
 
-        if parent is None and not has_pivots:
+        if can_single_layer_static and parent is None:
             # Verify whether model world pos already equals local pos (root fast path)
             _m, w_now = _read_world_mat3_and_pos(model)
             if w_now is None:
@@ -983,7 +1230,7 @@ def _populate_world_space_for_targets(context, targets):
             ):
                 continue
 
-        if not parent_animated and not has_pivots:
+        if can_single_layer_static:
             # Static parent (e.g. offset/rotated Ctrl:Reference): O(N) with 0 timeline steps
             if parent is not None:
                 parent_mat3, _parent_pos = _read_world_mat3_and_pos(parent)
@@ -1021,6 +1268,9 @@ def _populate_world_space_for_targets(context, targets):
                 parent_inv_by_index=None,
                 static_parent_inv=parent_inv,
             )
+            continue
+
+        if _try_populate_contact_target_fast(context, target, parent, chain):
             continue
 
         # Animated parent or rotating pivots: needs timeline evaluation pass

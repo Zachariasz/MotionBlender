@@ -28,21 +28,38 @@ from .view_sync import (
 from .view_transform import FCurveViewTransform
 
 
+_SHIBOKEN_IS_VALID = False
+
+
+def _get_shiboken_is_valid():
+    global _SHIBOKEN_IS_VALID
+    fn = _SHIBOKEN_IS_VALID
+    if fn is False:
+        try:
+            from shiboken6 import isValid as fn
+        except ImportError:
+            try:
+                from shiboken2 import isValid as fn
+            except ImportError:
+                fn = None
+        _SHIBOKEN_IS_VALID = fn
+    return fn
+
+
 def _valid_widget(widget):
     if widget is None:
         return False
-    try:
+    is_valid = _get_shiboken_is_valid()
+    if is_valid is not None:
         try:
-            from shiboken6 import isValid
-        except ImportError:
-            from shiboken2 import isValid
-        return bool(isValid(widget))
-    except Exception:
-        try:
-            widget.rect()
-            return True
+            return bool(is_valid(widget))
         except Exception:
-            return False
+            pass
+    try:
+        widget.rect()
+        return True
+    except Exception:
+        return False
 
 
 MIN_RADIUS_PX = 10
@@ -297,6 +314,15 @@ class FCurveSmoothBrushController(object):
             self.manager, "update_fcurves_settings"
         ):
             try:
+                current = (
+                    self.manager.fcurves_settings()
+                    if hasattr(self.manager, "fcurves_settings")
+                    else None
+                )
+                if isinstance(current, dict) and all(
+                    current.get(k) == v for k, v in updates.items()
+                ):
+                    return
                 self.manager.update_fcurves_settings(dict(updates))
             except Exception:
                 pass
@@ -952,7 +978,7 @@ class FCurveSmoothBrushController(object):
                 highlights.extend(curve_highlights)
         return tuple(highlights)
 
-    def _update_overlay(self, repaint_immediately=False, highlights=None):
+    def _update_overlay(self, repaint_immediately=False, highlights=None, sync_bar=True):
         if self._overlay is None or self._overlay_rect is None:
             return
         local_x, local_y = _local_cursor_in_rect(
@@ -1013,7 +1039,8 @@ class FCurveSmoothBrushController(object):
             self._overlay.show()
             if repaint_immediately:
                 self._overlay.repaint()
-        self._sync_control_bar()
+        if sync_bar:
+            self._sync_control_bar()
 
     def _adjust_radius(self, delta_px):
         new_radius = int(
@@ -1186,12 +1213,14 @@ class FCurveSmoothBrushController(object):
                 _changed, step_highlights = self._apply_brush_at(
                     self._cursor_global
                 )
-                self._update_overlay(highlights=step_highlights)
+                self._update_overlay(highlights=step_highlights, sync_bar=False)
                 return True
+            refreshed = False
             if self._transform_dirty and not self._sync.syncing:
                 self._ensure_transform(force=True)
                 self._refresh_curve_cache()
-            self._update_overlay()
+                refreshed = True
+            self._update_overlay(sync_bar=refreshed)
             return True
 
         if event_type == "key_release":
@@ -1216,18 +1245,21 @@ def toggle_brush(
         previous.stop()
         if previous.surface is surface:
             return None
-    try:
-        from .grab_brush import stop_active_grab_brush
+    import sys
 
-        stop_active_grab_brush()
-    except Exception:
-        pass
-    try:
-        from ..motion_path import stop_all_motion_path_brushes
-
-        stop_all_motion_path_brushes()
-    except Exception:
-        pass
+    for mod_name, stop_fn in (
+        ("mobu_tools_manager.fcurves.grab_brush", "stop_active_grab_brush"),
+        ("mobu_tools_manager.motion_path", "stop_all_motion_path_brushes"),
+    ):
+        mod = sys.modules.get(mod_name)
+        if mod is None:
+            continue
+        try:
+            stopper = getattr(mod, stop_fn, None)
+            if callable(stopper):
+                stopper()
+        except Exception:
+            pass
     controller = FCurveSmoothBrushController(
         context,
         surface,

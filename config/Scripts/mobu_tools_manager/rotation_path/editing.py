@@ -73,7 +73,12 @@ class RotationEditTarget(object):
 
         self.rotation_curves = (
             _capture_vector_property(
-                context, self.property, "rotation", layer_obj, is_override
+                context,
+                self.property,
+                "rotation",
+                layer_obj,
+                is_override,
+                capture_tangents=False,
             )
             if self.property is not None
             else {}

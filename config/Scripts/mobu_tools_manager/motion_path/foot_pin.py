@@ -203,12 +203,12 @@ def _capture_curve_snapshot(captured):
             interp = curve.Keys[idx].Interpolation
         except Exception:
             interp = None
-        tan_state = _capture_axis_tangent_state(curve, idx, True)
         keys_by_time[t_ticks] = {
             "value": val,
             "selected": sel,
             "interp": interp,
-            "tangent": tan_state,
+            "tangent": None,
+            "tan_captured": False,
         }
         ordered_times.append(t_ticks)
     return {
@@ -217,8 +217,52 @@ def _capture_curve_snapshot(captured):
     }
 
 
-def _restore_curve_snapshot(curve, curve_snap, inserted_times, tangent_mode_enum):
+def _expand_dirty_snap_times(curve_snap, touched_times):
+    """Return existing snapshot key timestamps affected directly or as immediate neighbors."""
+    if curve_snap is None or not touched_times:
+        return set()
+    snap_times = curve_snap["times"]
+    n_snap = len(snap_times)
+    if n_snap == 0:
+        return set()
+    dirty = set()
+    for raw_t in touched_times:
+        t_int = int(raw_t)
+        pos = bisect.bisect_left(snap_times, t_int)
+        if pos < n_snap:
+            dirty.add(snap_times[pos])
+            if snap_times[pos] == t_int and pos + 1 < n_snap:
+                dirty.add(snap_times[pos + 1])
+        if pos > 0:
+            dirty.add(snap_times[pos - 1])
+    return dirty
+
+
+def _ensure_curve_snap_tangents(curve, curve_snap, existing_map, dirty_times):
+    """Lazily capture tangent state only for existing keys about to be affected."""
+    if curve_snap is None or not dirty_times:
+        return
+    keys_dict = curve_snap["keys"]
+    for t_ticks in dirty_times:
+        rec = keys_dict.get(int(t_ticks))
+        if rec is None or rec.get("tan_captured"):
+            continue
+        idx = existing_map.get(int(t_ticks))
+        if idx is not None:
+            rec["tangent"] = _capture_axis_tangent_state(curve, idx, True)
+            rec["tan_captured"] = True
+
+
+def _restore_curve_snapshot(
+    curve,
+    curve_snap,
+    inserted_times,
+    tangent_mode_enum,
+    dirty_times=None,
+):
     if curve_snap is None:
+        return
+    if dirty_times is not None and not inserted_times and not dirty_times:
         return
     token = _begin_curve_edit(curve)
     try:
@@ -233,7 +277,14 @@ def _restore_curve_snapshot(curve, curve_snap, inserted_times, tangent_mode_enum
                     _delete_curve_key_index(curve, idx)
 
         time_map = _curve_time_map(curve)
-        for t_ticks, rec in curve_snap["keys"].items():
+        keys_dict = curve_snap["keys"]
+        target_times = (
+            keys_dict.keys()
+            if dirty_times is None
+            else (t for t in dirty_times if t in keys_dict)
+        )
+        for t_ticks in target_times:
+            rec = keys_dict[t_ticks]
             idx = time_map.get(int(t_ticks))
             if idx is None:
                 idx = _add_curve_key(curve, int(t_ticks), rec["value"])
@@ -302,9 +353,22 @@ class FootPinTarget(TrajectoryTarget):
             )
             if dense_grid and tuple(dense_grid) != tuple(self.grid_times):
                 self._rebuild_grid_arrays(dense_grid)
-        self.orig_rotations = self._compute_rotations()
+        self._orig_rotations = None
         self._preview_inserted_times = {}
+        self._preview_dirty_times = {}
+        self._preview_dirty_tracked = False
+        self._preview_clean = True
         self._extra_transforms = {}
+
+    @property
+    def orig_rotations(self):
+        if self._orig_rotations is None:
+            self._orig_rotations = self._compute_rotations()
+        return self._orig_rotations
+
+    @orig_rotations.setter
+    def orig_rotations(self, value):
+        self._orig_rotations = value
 
     def _rebuild_grid_arrays(self, grid_times):
         self.grid_times = tuple(sorted(set(int(t) for t in grid_times)))
@@ -467,12 +531,19 @@ class FootPinTarget(TrajectoryTarget):
         for axis, captured in self.rotation_curves.items():
             curves_snap[("rotation", axis)] = _capture_curve_snapshot(captured)
         self._preview_inserted_times = {}
+        self._preview_dirty_times = {}
+        self._preview_dirty_tracked = True
+        self._preview_clean = True
         return {
             "curves": curves_snap,
             "world_positions": [list(p) for p in self.world_positions],
             "local_positions": [list(p) for p in self.local_positions],
             "display_world_positions": [list(p) for p in self.display_world_positions],
-            "orig_rotations": [list(r) for r in self.orig_rotations],
+            "orig_rotations": (
+                [list(r) for r in self._orig_rotations]
+                if self._orig_rotations is not None
+                else None
+            ),
             "axis_key_values": {
                 ax: list(vals) for ax, vals in self.axis_key_values.items()
             },
@@ -484,8 +555,13 @@ class FootPinTarget(TrajectoryTarget):
     def restore_pin_snapshot(self, snapshot):
         if not snapshot:
             return False
+        if getattr(self, "_preview_dirty_tracked", False) and getattr(
+            self, "_preview_clean", False
+        ):
+            return True
         tan_enum = _tangent_mode_enum()
         curves_snap = snapshot.get("curves") or {}
+        use_diff = bool(getattr(self, "_preview_dirty_tracked", False))
         for key, curve_snap in curves_snap.items():
             kind, axis = key
             captured = (
@@ -496,9 +572,18 @@ class FootPinTarget(TrajectoryTarget):
             if captured is None:
                 continue
             inserted = self._preview_inserted_times.get(key)
-            _restore_curve_snapshot(captured.curve, curve_snap, inserted, tan_enum)
+            dirty = self._preview_dirty_times.get(key, ()) if use_diff else None
+            _restore_curve_snapshot(
+                captured.curve,
+                curve_snap,
+                inserted,
+                tan_enum,
+                dirty_times=dirty,
+            )
 
         self._preview_inserted_times = {}
+        self._preview_dirty_times = {}
+        self._preview_clean = True
         self.axis_key_values = {
             ax: list(vals)
             for ax, vals in (snapshot.get("axis_key_values") or {}).items()
@@ -513,7 +598,7 @@ class FootPinTarget(TrajectoryTarget):
         ]
         return True
 
-    def _sync_cached_axis_values_from_curves(self):
+    def _sync_cached_axis_values_from_curves(self, min_ticks=None, max_ticks=None):
         for axis in AXIS_ORDER:
             captured = self.translation_curves.get(axis)
             if captured is None:
@@ -526,7 +611,23 @@ class FootPinTarget(TrajectoryTarget):
                 else self.fallback_local[AXIS_INDEX[axis]]
                 for t in captured.times
             ]
-        for pos, t_ticks in enumerate(self.grid_times):
+        n_grid = len(self.grid_times)
+        if min_ticks is not None and max_ticks is not None and n_grid > 0:
+            lo_g = max(0, bisect.bisect_left(self.grid_times, int(min_ticks)) - 2)
+            hi_g = min(
+                n_grid - 1,
+                bisect.bisect_right(self.grid_times, int(max_ticks)) + 1,
+            )
+            span_lo = self.grid_times[lo_g]
+            span_hi = self.grid_times[hi_g]
+        else:
+            lo_g = 0
+            hi_g = n_grid - 1
+            span_lo = None
+            span_hi = None
+
+        for pos in range(lo_g, hi_g + 1):
+            t_ticks = self.grid_times[pos]
             new_local = self._evaluate_local_at(t_ticks)
             self.local_positions[pos] = new_local
             w_vec = _mat3_mul_vec(self.parent_mat3_at(pos), new_local)
@@ -536,7 +637,7 @@ class FootPinTarget(TrajectoryTarget):
                 float(res[1]) + float(w_vec[1]),
                 float(res[2]) + float(w_vec[2]),
             ]
-        self.recompute_display_world_positions()
+        self.recompute_display_world_positions(span_lo, span_hi)
 
     def apply_pin_plan(self, plan, snapshot, auto_tangents=True, context=None):
         """Restore snapshot, insert required sparse/anchor keys, write values & tangents."""
@@ -597,21 +698,39 @@ class FootPinTarget(TrajectoryTarget):
             plan.pinned_world_by_time.keys()
         )
 
+        curves_snap = (snapshot or {}).get("curves") or {}
+        touched_trans_times = (
+            insert_times
+            | write_times
+            | set(plan.flat_boundary_sides.keys())
+            | (falloff_only_times if auto_tangents else set())
+        )
+        self._preview_clean = False
+        self._preview_dirty_tracked = True
+
         for ax_i, axis in enumerate(AXIS_ORDER):
             captured = self.translation_curves.get(axis)
             if captured is None:
                 continue
             curve = captured.curve
             ckey = ("translation", axis)
+            curve_snap = curves_snap.get(ckey)
             inserted = self._preview_inserted_times.setdefault(ckey, set())
+            dirty_set = self._preview_dirty_times.setdefault(ckey, set())
+            dirty_existing = _expand_dirty_snap_times(curve_snap, touched_trans_times)
             token = _begin_curve_edit(curve)
             try:
                 existing_map = _curve_time_map(curve)
+                if dirty_existing:
+                    _ensure_curve_snap_tangents(
+                        curve, curve_snap, existing_map, dirty_existing
+                    )
+                    dirty_set.update(dirty_existing)
                 for t in sorted(insert_times):
                     if t not in existing_map:
                         _add_curve_key(curve, t, orig_local_by_t[t][ax_i])
                         inserted.add(int(t))
-                time_map = _curve_time_map(curve)
+                time_map = _curve_time_map(curve) if len(inserted) > 0 else existing_map
                 for t in sorted(write_times):
                     idx = time_map.get(t)
                     if idx is not None:
@@ -655,6 +774,12 @@ class FootPinTarget(TrajectoryTarget):
             target_rot_by_t = {}
             target_rot_by_t.update(falloff_rot)
             target_rot_by_t.update(pinned_rot)
+            touched_rot_times = (
+                rot_insert_times
+                | rot_write_times
+                | set(plan.flat_boundary_sides.keys())
+                | (rot_falloff_only if auto_tangents else set())
+            )
 
             for ax_i, axis in enumerate(AXIS_ORDER):
                 captured = self.rotation_curves.get(axis)
@@ -662,15 +787,23 @@ class FootPinTarget(TrajectoryTarget):
                     continue
                 curve = captured.curve
                 ckey = ("rotation", axis)
+                curve_snap = curves_snap.get(ckey)
                 inserted = self._preview_inserted_times.setdefault(ckey, set())
+                dirty_set = self._preview_dirty_times.setdefault(ckey, set())
+                dirty_existing = _expand_dirty_snap_times(curve_snap, touched_rot_times)
                 token = _begin_curve_edit(curve)
                 try:
                     existing_map = _curve_time_map(curve)
+                    if dirty_existing:
+                        _ensure_curve_snap_tangents(
+                            curve, curve_snap, existing_map, dirty_existing
+                        )
+                        dirty_set.update(dirty_existing)
                     for t in sorted(rot_insert_times):
                         if t not in existing_map:
                             _add_curve_key(curve, t, orig_rot_by_t[t][ax_i])
                             inserted.add(int(t))
-                    time_map = _curve_time_map(curve)
+                    time_map = _curve_time_map(curve) if len(inserted) > 0 else existing_map
                     for t in sorted(rot_write_times):
                         idx = time_map.get(t)
                         if idx is not None:
@@ -691,13 +824,25 @@ class FootPinTarget(TrajectoryTarget):
                 finally:
                     _end_curve_edit(curve, token)
 
-        self._sync_cached_axis_values_from_curves()
+        dirty_bounds_src = touched_trans_times or needed_times
+        if dirty_bounds_src:
+            d_min = min(dirty_bounds_src)
+            d_max = max(dirty_bounds_src)
+            for dirty_s in self._preview_dirty_times.values():
+                if dirty_s:
+                    d_min = min(d_min, min(dirty_s))
+                    d_max = max(d_max, max(dirty_s))
+            self._sync_cached_axis_values_from_curves(min_ticks=d_min, max_ticks=d_max)
+        else:
+            self._sync_cached_axis_values_from_curves()
         return True
 
     def commit_pin_snapshot(self, context=None):
         """Finalize committed preview keys and refresh target grids for next stroke."""
         had_insertions = any(bool(s) for s in self._preview_inserted_times.values())
         self._preview_inserted_times = {}
+        self._preview_dirty_times = {}
+        self._preview_clean = True
         if had_insertions:
             # Refresh CapturedCurve wrappers and grid arrays cleanly
             new_trans = {}
@@ -708,6 +853,7 @@ class FootPinTarget(TrajectoryTarget):
                     captured.curve,
                     "translation",
                     axis,
+                    capture_tangents=False,
                 )
             self.translation_curves = new_trans
             new_rot = {}
@@ -718,6 +864,7 @@ class FootPinTarget(TrajectoryTarget):
                     captured.curve,
                     "rotation",
                     axis,
+                    capture_tangents=False,
                 )
             self.rotation_curves = new_rot
 
@@ -760,7 +907,7 @@ class FootPinTarget(TrajectoryTarget):
                 _populate_world_space(context, (self,))
             else:
                 self.recompute_display_world_positions()
-        self.orig_rotations = self._compute_rotations()
+        self._orig_rotations = None
 
 
 def _capture_single_or_multi_curves(
@@ -773,7 +920,7 @@ def _capture_single_or_multi_curves(
 ):
     """Capture animated XYZ FCurves, allowing 1-key or empty additive layer curves."""
     captured = _capture_vector_property(
-        context, prop, channel_kind, layer, is_override
+        context, prop, channel_kind, layer, is_override, capture_tangents=False
     )
     if captured and not allow_empty:
         return captured
@@ -811,7 +958,9 @@ def _capture_single_or_multi_curves(
             continue
         if key_count < 1 and not allow_empty:
             continue
-        out[axis] = CapturedAxisCurve(prop, subnode, curve, channel_kind, axis)
+        out[axis] = CapturedAxisCurve(
+            prop, subnode, curve, channel_kind, axis, capture_tangents=False
+        )
     return out
 
 
@@ -1753,6 +1902,13 @@ class FootPinController(MotionPathBrushBase):
                 painted = self._painted_by_target.get(target) or set()
                 if not painted:
                     continue
+                orig_rots = (
+                    snap["orig_rotations"]
+                    if snap.get("orig_rotations") is not None
+                    else (target.orig_rotations if self.lock_rotation else ())
+                )
+                if self.lock_rotation and snap.get("orig_rotations") is None:
+                    snap["orig_rotations"] = [list(r) for r in orig_rots]
                 plan = compute_brush_pin_plan(
                     grid_times=target.grid_times,
                     orig_world_positions=snap["world_positions"],
@@ -1762,7 +1918,7 @@ class FootPinController(MotionPathBrushBase):
                     floor_snap_range=self.floor_snap_range,
                     falloff_frames=self.falloff_frames,
                     frame_ticks=frame_ticks,
-                    orig_rotations=snap["orig_rotations"],
+                    orig_rotations=orig_rots,
                     lock_rotation=self.lock_rotation,
                     existing_times=target.existing_translation_times(),
                     parent_animated=target.parent_animated,
@@ -1793,6 +1949,13 @@ class FootPinController(MotionPathBrushBase):
                 snap = self._staged_snapshots.get(target)
                 if snap is None:
                     continue
+                orig_rots = (
+                    snap["orig_rotations"]
+                    if snap.get("orig_rotations") is not None
+                    else (target.orig_rotations if self.lock_rotation else ())
+                )
+                if self.lock_rotation and snap.get("orig_rotations") is None:
+                    snap["orig_rotations"] = [list(r) for r in orig_rots]
                 plan = compute_click_range_pin_plan(
                     grid_times=target.grid_times,
                     orig_world_positions=snap["world_positions"],
@@ -1805,7 +1968,7 @@ class FootPinController(MotionPathBrushBase):
                     floor_y_offset=target.floor_y_offset,
                     falloff_frames=self.falloff_frames,
                     orig_world_sampler=lambda t, _tgt=target: self._snapshot_world_at(_tgt, t),
-                    orig_rotations=snap["orig_rotations"],
+                    orig_rotations=orig_rots,
                     orig_rot_sampler=lambda t, _tgt=target: _tgt._evaluate_rot_at(t),
                     lock_rotation=self.lock_rotation,
                     existing_times=target.existing_translation_times(),
@@ -2348,7 +2511,7 @@ class FootPinController(MotionPathBrushBase):
             return None
         return self._timeline_overlay.update(self._build_timeline_overlay_state())
 
-    def _update_overlay(self, repaint_immediately=False):
+    def _update_overlay(self, repaint_immediately=False, sync_bar=True):
         self._update_timeline_overlay()
         if self._overlay is None or self._overlay_rect is None:
             return
@@ -2491,7 +2654,8 @@ class FootPinController(MotionPathBrushBase):
             self._overlay.show()
             if repaint_immediately:
                 self._overlay.repaint()
-        self._sync_control_bar()
+        if sync_bar:
+            self._sync_control_bar()
 
     def should_pass_through(self, payload):
         event_type = payload.get("type")
@@ -2997,8 +3161,10 @@ class FootPinController(MotionPathBrushBase):
                     return True
 
         if event_type == "mouse_move":
+            sync_bar_on_move = False
             if self._dragging_timeline_handle is not None:
                 self._update_timeline_handle_drag(self._cursor_global)
+                sync_bar_on_move = True
             elif self._axis_move_axis is not None:
                 shift_now = bool(payload.get("shift"))
                 if shift_now != self._axis_precision_active:
@@ -3007,10 +3173,11 @@ class FootPinController(MotionPathBrushBase):
                     self._rebase_axis_segment(self._cursor_global, shift_now)
                 elif not self._axis_numeric.active:
                     self._apply_axis_move_current()
+                sync_bar_on_move = self._axis_move_axis == "y"
             elif self.mode == "brush" and self.painting:
                 self._paint_brush_at(self._cursor_global)
+                sync_bar_on_move = True
             elif self.mode == "click_range" and self.dragging_click and self.staged:
-                self._sync_camera_and_projection()
                 hit = self._raycast_cursor_to_floor(self._cursor_global)
                 if (
                     hit is not None
@@ -3036,7 +3203,7 @@ class FootPinController(MotionPathBrushBase):
                 else:
                     self._hovered_timeline_handle = None
                 self._sync_camera_and_projection()
-            self._update_overlay()
+            self._update_overlay(sync_bar=sync_bar_on_move)
             return True
 
         if event_type == "key_release":

@@ -2,34 +2,62 @@
 
 from __future__ import absolute_import
 
+import importlib
 import json
 import os
 import shutil
 import tempfile
 import time
 
-from .fcurves.settings import (
-    DEFAULTS as FCURVES_DEFAULTS,
-    validate_fcurves_settings,
+
+def _identity_dict(value=None):
+    return dict(value) if isinstance(value, dict) else {}
+
+
+def _load_optional_settings(module_name, defaults_attr="DEFAULTS", validator_attr=None):
+    """Import subpackage settings gracefully so partial bundles never fail on missing modules."""
+    try:
+        module = importlib.import_module("." + module_name, package=__package__)
+    except ImportError:
+        return {}, _identity_dict
+    defaults = getattr(module, defaults_attr, {})
+    validator = (
+        getattr(module, validator_attr, _identity_dict)
+        if validator_attr
+        else _identity_dict
+    )
+    if not callable(validator):
+        validator = _identity_dict
+    return defaults, validator
+
+
+FCURVES_DEFAULTS, validate_fcurves_settings = _load_optional_settings(
+    "fcurves.settings", "DEFAULTS", "validate_fcurves_settings"
 )
-from .interactions.policy import DEFAULTS as INTERACTION_DEFAULTS
-from .motion_path.settings import (
-    DEFAULTS as MOTION_PATH_DEFAULTS,
-    validate_motion_path_settings,
+INTERACTION_DEFAULTS, _validate_interaction_unused = _load_optional_settings(
+    "interactions.policy", "DEFAULTS", None
 )
-from .motion_paths.timing_math import (
-    DEFAULTS as MOTION_PATH_TIME_OFFSET_DEFAULTS,
-    validate_motion_path_time_offset_settings,
+MOTION_PATH_DEFAULTS, validate_motion_path_settings = _load_optional_settings(
+    "motion_path.settings", "DEFAULTS", "validate_motion_path_settings"
 )
-from .quick_favorites.settings import (
-    DEFAULTS as QUICK_FAVORITES_DEFAULTS,
-    validate_quick_favorites_settings,
+MOTION_PATH_TIME_OFFSET_DEFAULTS, validate_motion_path_time_offset_settings = (
+    _load_optional_settings(
+        "motion_paths.timing_math",
+        "DEFAULTS",
+        "validate_motion_path_time_offset_settings",
+    )
 )
-from .rotation_path.settings import (
-    DEFAULTS as ROTATION_PATH_DEFAULTS,
-    validate_rotation_path_settings,
+QUICK_FAVORITES_DEFAULTS, validate_quick_favorites_settings = (
+    _load_optional_settings(
+        "quick_favorites.settings", "DEFAULTS", "validate_quick_favorites_settings"
+    )
 )
-from .story.settings import DEFAULTS as STORY_DEFAULTS
+ROTATION_PATH_DEFAULTS, validate_rotation_path_settings = _load_optional_settings(
+    "rotation_path.settings", "DEFAULTS", "validate_rotation_path_settings"
+)
+STORY_DEFAULTS, _validate_story_unused = _load_optional_settings(
+    "story.settings", "DEFAULTS", None
+)
 
 
 SETTINGS_VERSION = 4
@@ -49,6 +77,7 @@ class SettingsStore(object):
             "initialized": False,
             "features": {},
             "bindings": {},
+            "allocated_slots": {},
             "active_profile": "",
             "interaction": dict(INTERACTION_DEFAULTS),
             "story": dict(STORY_DEFAULTS),
@@ -81,6 +110,8 @@ class SettingsStore(object):
                 merged["features"] = {}
             if not isinstance(merged.get("bindings"), dict):
                 merged["bindings"] = {}
+            if not isinstance(merged.get("allocated_slots"), dict):
+                merged["allocated_slots"] = {}
             interaction = dict(INTERACTION_DEFAULTS)
             if isinstance(merged.get("interaction"), dict):
                 interaction.update(merged["interaction"])
@@ -170,3 +201,20 @@ class SettingsStore(object):
 
     def set_binding(self, profile_name, feature_id, value):
         self.profile_bindings(profile_name)[feature_id] = value
+
+    def allocated_slot(self, feature_id):
+        slots = self.data.get("allocated_slots")
+        if not isinstance(slots, dict):
+            return None
+        value = slots.get(feature_id)
+        try:
+            return int(value) if value is not None else None
+        except (TypeError, ValueError):
+            return None
+
+    def set_allocated_slot(self, feature_id, slot):
+        slots = self.data.setdefault("allocated_slots", {})
+        if slot is None:
+            slots.pop(feature_id, None)
+        else:
+            slots[feature_id] = int(slot)

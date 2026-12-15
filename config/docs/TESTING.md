@@ -35,10 +35,10 @@ some imports still depend on how a test prepares its environment.
 
 ## Current offline suite
 
-As of 2026-11-22, there are 48 `test_*.py` modules. Most run under standard
+As of 2026-12-15, there are 69 `test_*.py` modules. Most run under standard
 Python (`py -m unittest discover -s tests -v`, where PySide-only UI tests skip
-cleanly), and the entire suite runs with zero skipped tests under
-MotionBuilder's Python (`mobupy.exe -m unittest discover -s tests`).
+cleanly), and PySide-dependent UI tests run under MotionBuilder's Python
+(`mobupy.exe -m unittest ...`).
 
 ### Core, lifecycle, and persistence
 
@@ -56,6 +56,7 @@ MotionBuilder's Python (`mobupy.exe -m unittest discover -s tests`).
 | `test_legacy_adapter.py` | Compile-once legacy execution, retained entrypoints, cached-bytecode re-execution. |
 | `test_settings.py` | Settings recovery, profile bindings, Story and Quick Favorites validation. |
 | `test_shortcuts.py` | Mapping preservation, multiple bindings, conflicts, backup/restore, native actions. |
+| `test_bundle_builder.py` | Selective bundle manifest filtering/merging, foreign `ActionScript.txt`/keyboard protection, dynamic slot allocation, `safe` hotkey conflict disabling, `Maya` keyboard mode runtime switch & `Shift+Q` Quick Favorites seeding, AST-closed ZIP building + `python -I` import check, and multi-version install/merge/uninstall. |
 
 ### Interaction, Viewer, FCurve, and HIK
 
